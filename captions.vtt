@@ -1,0 +1,292 @@
+WEBVTT
+
+00:00.350 --> 00:01.804
+It's six degrees outside.
+
+00:01.854 --> 00:05.234
+Your heat pump has been running for three hours straight.
+
+00:05.284 --> 00:06.137
+Is that normal?
+
+00:06.187 --> 00:07.160
+Is it keeping up?
+
+00:07.210 --> 00:09.326
+Or is something quietly going wrong?
+
+00:09.376 --> 00:11.733
+Your thermostat knows when it's running.
+
+00:11.783 --> 00:14.140
+It just never tells you what that means.
+
+00:15.083 --> 00:17.673
+This is HVAC Insight.
+
+00:18.617 --> 00:25.278
+For most homes, heating and cooling is the biggest slice of energy use, and the part we know the least about.
+
+00:25.328 --> 00:27.680
+The bill shows up weeks after the fact.
+
+00:27.730 --> 00:29.650
+The thermostat shows one number.
+
+00:29.700 --> 00:35.438
+And when you spend real money on insulation or air sealing, how would you ever know it worked?
+
+00:35.488 --> 00:37.655
+A mild winter can flatter a bad job.
+
+00:37.705 --> 00:39.687
+A brutal one can bury a good one.
+
+00:40.617 --> 00:44.072
+HVAC Insight is a program that runs on your own computer.
+
+00:44.122 --> 00:53.173
+It records what your thermostat is doing, and what the weather is doing outside, and then it does the math that turns those two things into answers.
+
+00:53.223 --> 00:54.341
+It only ever reads.
+
+00:54.391 --> 00:57.047
+It never sends a command to your thermostat.
+
+00:57.983 --> 00:59.239
+Here's how it works.
+
+00:59.289 --> 01:07.337
+Your thermostat reports temperature, humidity, settings, and, most important, the moments the heat pump switches on and off.
+
+01:07.387 --> 01:14.324
+That can come from the MRCOOL cloud, from Home Assistant, which covers most brands, or from exported files.
+
+01:14.374 --> 01:23.727
+Alongside it, the app gathers detailed local weather: temperature, wind, humidity, snow, and how much sunshine lands on each wall of your house.
+
+01:23.777 --> 01:26.600
+It all goes into a database on your machine.
+
+01:26.650 --> 01:30.192
+Every night, the analysis engine works back through it.
+
+01:30.242 --> 01:34.893
+And you read the results in a dashboard, on your computer or your phone.
+
+01:35.817 --> 01:38.901
+At the heart of it is a physical model of your house.
+
+01:38.951 --> 01:41.562
+Heat leaks out through the walls and ceiling.
+
+01:41.612 --> 01:44.283
+Wind pushes more of it out through the cracks.
+
+01:44.333 --> 01:47.062
+The sun pours some back in through the windows.
+
+01:47.112 --> 01:50.729
+Floors and walls soak up warmth, and give it back hours later.
+
+01:50.779 --> 01:53.212
+And the heat pump makes up the difference.
+
+01:53.262 --> 02:01.847
+By watching all of that, hour after hour, the app works out how leaky your house is, how long it holds its heat, and what the sun is worth to you.
+
+02:02.783 --> 02:04.098
+And it doesn't bluff.
+
+02:04.148 --> 02:08.452
+Answers come with a range, and a grade for how well the model fits.
+
+02:08.502 --> 02:13.781
+Days with gaps in the data, or a tag like guests or an open window, are set aside.
+
+02:13.831 --> 02:18.590
+If there isn't enough good data, it says so, and tells you what's missing.
+
+02:18.640 --> 02:21.579
+A first estimate appears after five good days.
+
+02:21.629 --> 02:23.853
+The full picture, after twenty one.
+
+02:24.783 --> 02:25.804
+Let's look inside.
+
+02:25.854 --> 02:30.977
+What you're seeing is the real program, running on a made-up house with simulated data.
+
+02:31.027 --> 02:36.506
+The first page answers the question you actually have: is it running, and is everything okay?
+
+02:36.556 --> 02:42.036
+Inside and outside temperature, today's run time, and the last twenty four hours at a glance.
+
+02:42.086 --> 02:44.355
+Each red mark is the heat pump running.
+
+02:44.405 --> 02:49.944
+Below that: how much heat the house loses, and whether tonight's low is going to be a problem.
+
+02:49.994 --> 02:55.533
+The color bar down the side is the temperature itself, marked with your own house's landmarks.
+
+02:56.816 --> 02:59.322
+Want to know what happened overnight last week?
+
+02:59.372 --> 03:02.149
+The timeline lets you zoom into any stretch of time.
+
+03:02.199 --> 03:09.054
+The Days page compares what each day actually took with what the weather says it should have taken, and flags the odd ones out.
+
+03:09.104 --> 03:11.229
+Tag them, and they stay out of the math.
+
+03:11.279 --> 03:14.926
+A data health page shows any gaps, so you know what you're trusting.
+
+03:16.182 --> 03:20.639
+This is the number that matters most: minutes of heating for every degree day.
+
+03:20.689 --> 03:22.257
+Lower means a tighter house.
+
+03:22.307 --> 03:30.577
+You get it for the whole day, and for nights only, with the sun out of the picture, which is the cleanest measure of insulation and air sealing.
+
+03:30.627 --> 03:35.892
+And the house is rated over a typical year, a bit like a fuel economy sticker for your home.
+
+03:37.148 --> 03:45.409
+Your windows are a free heater, and the app measures what they give you, using your house's own wall directions, and even the hills around it.
+
+03:45.459 --> 03:50.618
+Indoor and outdoor humidity reveal something else: how readily outside air is getting in.
+
+03:51.881 --> 03:58.871
+Add a few thermometers, and it shows which rooms run cold, which run warm, and suggests a setting for each zone.
+
+04:00.114 --> 04:02.729
+Cold weather is where a heat pump earns its keep.
+
+04:02.779 --> 04:10.667
+The app estimates the temperature where yours can no longer keep up, how long the house would stay warm if it stopped, and how the forecast looks.
+
+04:10.717 --> 04:18.224
+Turn on phone alerts, and it'll tell you when the house is falling behind, when the data connection drops, or when yesterday didn't add up.
+
+04:20.247 --> 04:22.324
+Should you turn it down at night?
+
+04:22.374 --> 04:27.995
+With a heat pump, the honest answer is: it depends on your house, and on how cold it is.
+
+04:28.045 --> 04:29.477
+So the app measures it.
+
+04:30.713 --> 04:34.728
+And the what-if planner lets you try an upgrade before you pay for it.
+
+04:34.778 --> 04:41.463
+Tighter air sealing, more insulation, a different setting: see roughly what each would be worth over a typical year.
+
+04:44.679 --> 04:45.944
+Then comes the payoff.
+
+04:45.994 --> 04:48.214
+Say you seal up the attic in December.
+
+04:48.264 --> 04:49.947
+You note it in the house log.
+
+04:49.997 --> 04:59.208
+The app learns how the house behaved before, works out what that old house would have used in the new weather, and compares that with what really happened.
+
+04:59.258 --> 05:00.941
+Not just, the bill was lower.
+
+05:00.991 --> 05:03.749
+A weather-adjusted answer, with how sure it is.
+
+05:05.012 --> 05:06.645
+It watches the machine, too.
+
+05:06.695 --> 05:09.589
+Is the heat pump delivering less than it used to?
+
+05:09.639 --> 05:11.092
+Taking longer to recover?
+
+05:11.142 --> 05:12.954
+Switching on and off too often?
+
+05:13.004 --> 05:18.242
+Those changes creep in slowly, which is exactly why something should be keeping records.
+
+05:19.478 --> 05:24.198
+Add a power monitor and see the electricity it really used, and what that cost.
+
+05:24.248 --> 05:26.493
+Or upload your electric bill as a PDF.
+
+05:26.543 --> 05:32.228
+It's read on your own computer, sent nowhere, and your price per kilowatt hour fills itself in.
+
+05:33.478 --> 05:35.353
+And this isn't just a winter tool.
+
+05:35.403 --> 05:50.068
+In summer, everything turns around: how much heat gets into the house, with humidity taken into account, how hot it can get before the air conditioning falls behind, what raising the setting saves, and whether the house is easier to cool than it was last year.
+
+05:51.878 --> 05:58.571
+Setting it up is a matter of choosing how your thermostat connects, telling it where the house is, and letting it run.
+
+05:58.621 --> 06:00.571
+It runs on a computer you leave on.
+
+06:00.621 --> 06:04.228
+It's been used on Windows; Mac and Linux haven't been tried yet.
+
+06:04.278 --> 06:05.600
+More than one heat pump?
+
+06:05.650 --> 06:09.828
+Each keeps its own history, and you still get a figure for the whole home.
+
+06:11.078 --> 06:12.641
+And it fits in your pocket.
+
+06:12.691 --> 06:15.508
+Reach it from your phone over a private network.
+
+06:15.558 --> 06:19.988
+The dashboard has no login, so it should never be put on the open internet.
+
+06:21.244 --> 06:23.587
+A straight word about where it stands.
+
+06:23.637 --> 06:28.120
+The MRCOOL connection has been tried on real equipment, in heating mode.
+
+06:28.170 --> 06:30.638
+It's unofficial, and could stop working.
+
+06:30.688 --> 06:37.564
+The other connections, the summer features, and multiple heat pumps have only been tested with simulated data.
+
+06:37.614 --> 06:40.334
+It's free, it's open source, and it's young.
+
+06:40.384 --> 06:42.474
+If you try it, report what breaks.
+
+06:43.411 --> 06:47.206
+Your house has been telling you how it performs all along.
+
+06:47.256 --> 06:50.321
+HVAC Insight writes it down, and does the math.

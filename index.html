@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HVAC Insight</title>
+<meta name="description" content="Find out how much heat your house loses, and whether the things you fix make a difference.">
+<style>
+  body { margin: 0; background: #0b1119; color: #eef2f7; font: 17px/1.55 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 40px; }
+  h1 { font-size: 30px; margin: 0; }
+  p { margin: 6px 0 18px; color: #b9c4d1; }
+  .screen { position: relative; }
+  video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 8px; }
+  button { position: absolute; top: 12px; right: 12px; font: inherit; font-weight: 600; cursor: pointer;
+           border: 0; border-radius: 999px; padding: 10px 18px; background: #f6a21e; color: #111; }
+  button[hidden] { display: none; }
+  a { color: #8fc1f0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>HVAC Insight</h1>
+  <p>Find out how much heat your house loses in winter and lets in during summer, and whether the things you fix make a difference.</p>
+  <div class="screen">
+    <video id="film" autoplay muted playsinline controls preload="auto" poster="poster.jpg">
+      <source src="hvac-insight.mp4" type="video/mp4">
+      <track id="subs" kind="captions" srclang="en" label="English" src="captions.vtt" default>
+    </video>
+    <button id="sound" type="button">Play with sound</button>
+  </div>
+  <p style="margin-top:18px">The video shows a made-up house with simulated data.
+    <a href="https://github.com/derekownsall/hvac-insight">Get the program and read how to install it on GitHub.</a></p>
+</main>
+<script>
+  // Browsers only let a page start a video without sound, so it starts muted with captions on.
+  const film = document.getElementById("film");
+  const button = document.getElementById("sound");
+  const subs = document.getElementById("subs");
+  button.addEventListener("click", () => {
+    film.currentTime = 0;
+    film.muted = false;
+    subs.track.mode = "disabled";
+    film.play();
+  });
+  film.addEventListener("volumechange", () => { button.hidden = !film.muted && film.volume > 0; });
+  film.play().catch(() => {});
+</script>
+</body>
+</html>
