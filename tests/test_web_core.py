@@ -6,6 +6,7 @@ import json
 import socket
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import pandas as pd
@@ -17,6 +18,7 @@ from hvac import config, db, runner
 from hvac.analysis import engine
 from hvac.analysis.daily import DAY_COLUMNS
 from hvac.analysis.stats import AnalysisResult
+from hvac.web import api_core
 from hvac.web import app as webapp
 
 START = "2027-01-04"
@@ -564,3 +566,28 @@ def test_the_web_package_never_talks_to_the_cloud():
     for path in (root / "static").glob("app.js"):
         js = path.read_text(encoding="utf-8")
         assert "innerHTML" not in js and not re.search(r"https?://", js.replace("http://localhost", ""))
+
+
+def test_now_compares_today_with_yesterday_only_when_yesterday_was_recorded(tmp_path, monkeypatch):
+    monkeypatch.setenv("HVAC_DATA", str(tmp_path))
+    c = db.connect()
+    config.set_setting(c, "tz", "UTC")
+    tz = ZoneInfo("UTC")
+    now = pd.Timestamp("2027-01-03 06:00", tz="UTC")
+    assert api_core._today(c, tz, now, None)["yesterday"] is None
+    start = int(pd.Timestamp("2027-01-02", tz="UTC").timestamp())
+    with c:
+        for i in range(0, 24 * 60, 5):   # running for the first ten minutes of every hour
+            c.execute("INSERT INTO sample(ts, mode, equipment_status) VALUES (?,1,?)", (start + i * 60, 1 if i % 60 < 10 else 0))
+    got = api_core._today(c, tz, now, None)["yesterday"]
+    c.close()
+    assert got["runtime_min"] == pytest.approx(240, abs=5) and got["by_now_min"] == pytest.approx(60, abs=5)
+
+
+def test_the_app_can_be_added_to_a_phone_home_screen():
+    from pathlib import Path
+
+    static = Path(webapp.__file__).parent / "static"
+    manifest = json.loads((static / "manifest.json").read_text(encoding="utf-8"))
+    for icon in manifest["icons"]:
+        assert (static / icon["src"].rsplit("/", 1)[1]).read_bytes().startswith(b"\x89PNG")

@@ -10,7 +10,7 @@ import io
 import math
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -133,7 +133,8 @@ def _today(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp, heard_s: i
     day = now.tz_convert(tz).date()
     a, b = local_day_bounds(day, tz)
     end = min(now, b).floor("min")
-    out = {"date": day.isoformat(), "runtime_min": 0.0, "coverage_pct": None, "elapsed_h": round(max(end - a, pd.Timedelta(0)) / pd.Timedelta(hours=1), 2)}
+    before = _yesterday(conn, tz, day, max(end - a, pd.Timedelta(0)))
+    out = {"date": day.isoformat(), "runtime_min": 0.0, "coverage_pct": None, "elapsed_h": round(max(end - a, pd.Timedelta(0)) / pd.Timedelta(hours=1), 2), "yesterday": before}
     if end - a < _ONE_MIN:
         return out
     samples = load_samples(conn, a, end)
@@ -145,6 +146,19 @@ def _today(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp, heard_s: i
     out["runtime_min"] = round(float(grid["run_frac"].fillna(0.0).sum()), 1)
     out["coverage_pct"] = round(float(grid["coverage"].mean()) * 100, 1)
     return out
+
+
+def _yesterday(conn: sqlite3.Connection, tz: ZoneInfo, today, elapsed: pd.Timedelta) -> dict | None:
+    """Yesterday's runtime, in all and up to this time of day; None unless nearly the whole day was recorded."""
+    a, b = local_day_bounds(today - timedelta(days=1), tz)
+    samples = load_samples(conn, a, b)
+    if len(samples) == 0:
+        return None
+    grid = state_on_grid(samples, "1min", a, b, gaps=load_gaps(conn, a, b))
+    if float(grid["coverage"].mean()) < 0.9:   # a half-recorded day would look like a quiet one
+        return None
+    run = grid["run_frac"].fillna(0.0)
+    return {"runtime_min": round(float(run.sum()), 1), "by_now_min": round(float(run[grid.index < a + elapsed].sum()), 1)}
 
 
 def _outdoor(conn: sqlite3.Connection, now: pd.Timestamp) -> dict | None:
@@ -196,6 +210,8 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
             "preset_id": row["preset_id"],
         }
         running_since = changed * 1000 if running else None
+        if running is False and row["status_changed_ts"] is not None:
+            state["idle_since"] = changed * 1000
     out = {
         "now": now_s * 1000,
         "tz": tz.key,

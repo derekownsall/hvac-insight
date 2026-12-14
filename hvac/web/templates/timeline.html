@@ -5,10 +5,15 @@
   <div id="tl-answer" class="answer"><p>Loading the readings.</p></div>
   <div class="controls">
     <span id="tl-ranges" class="seg" role="group" aria-label="How far back"></span>
-    <label>From <input type="date" id="tl-start"></label>
-    <label>to <input type="date" id="tl-end"></label>
-    <button id="tl-apply" type="button" class="btn">Show these dates</button>
-    <label title="The fitted thermal model's one-step prediction of the indoor reading (windows up to 45 days)"><input type="checkbox" id="tl-model"> Show the model's prediction</label>
+    <details class="dates">
+      <summary>Other dates and the model</summary>
+      <div>
+        <label>From <input type="date" id="tl-start"></label>
+        <label>to <input type="date" id="tl-end"></label>
+        <button id="tl-apply" type="button" class="btn">Show these dates</button>
+        <label title="The fitted thermal model's one-step prediction of the indoor reading (windows up to 45 days)"><input type="checkbox" id="tl-model"> Show the model's prediction</label>
+      </div>
+    </details>
   </div>
   <div id="tl-chart" class="figure tall"></div>
   <div class="details">

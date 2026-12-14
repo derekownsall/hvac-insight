@@ -239,13 +239,13 @@
         text('now-since', j.running_since ? 'Since ' + clock(j.running_since) + '.' : '');
       } else {
         status.replaceChildren(s.mode_name === 'off' ? 'No, the system is switched off.' : 'No, it is idle.');
-        text('now-since', s.mode_name === 'off' ? '' : 'Mode ' + s.mode_name + (s.hold_active ? ', holding the setting' : '') + '.');
+        text('now-since', s.mode_name === 'off' ? '' : [s.idle_since ? 'Stopped at ' + clock(s.idle_since) + '.' : '', s.hold_active ? 'Holding the setting.' : ''].join(' ').trim());
       }
       put('now-indoor', ...(s && fin(s.indoor_temp) ? N(s.indoor_temp, 1, '°F') : [h('span', { class: 'waiting' }, 'No reading yet.')]));
       text('now-setpoint', s ? 'Set to ' + num(s.setpoint, 0) + ' °F for ' + (s.mode_name === 'cool' ? 'cooling' : s.mode_name === 'off' ? 'nothing (off)' : 'heating') + (fin(s.indoor_rh) ? ', ' + num(s.indoor_rh, 0) + '% humidity.' : '.') : '');
       const o = j.outdoor;
       put('now-outdoor', ...(o && fin(o.temp) ? N(o.temp, 1, '°F') : [h('span', { class: 'waiting' }, 'No recent weather.')]));
-      text('now-outdoor-sub', o ? 'Wind ' + num(o.wind, 0) + ' mph, sun ' + num(o.ghi, 0) + ' W/m².' : 'Weather is fetched every hour once the location is set in Settings.');
+      text('now-outdoor-sub', o ? 'Wind ' + num(o.wind, 0) + ' mph' + (!fin(o.ghi) || !(o.sun_elevation > 0) ? '.' : o.ghi > 450 ? ', bright sun.' : o.ghi > 150 ? ', some sun.' : ', little sun.') : 'Weather is fetched every hour once the location is set in Settings.');
       rail(o && fin(o.temp) ? [{ temp: o.temp, label: 'now outside', kind: 'now' }] : [], { animate: first });
       first = false;
 
@@ -253,8 +253,10 @@
         put('now-today', h('span', { class: 'waiting' }, 'No readings today yet, so no runtime to count.'));
         text('now-today-sub', '');
       } else {
-        put('now-today', ...D(j.today.runtime_min), ' so far today.');
-        text('now-today-sub', 'Readings cover ' + num(j.today.coverage_pct, 0) + '% of the day so far.');
+        put('now-today', ...D(j.today.runtime_min));
+        const y = j.today.yesterday;
+        const gaps = j.today.coverage_pct < 95 ? 'Readings cover ' + num(j.today.coverage_pct, 0) + '% of today.' : '';
+        put('now-today-sub', ...(y ? ['By this time yesterday: ', ...D(y.by_now_min), '. All of yesterday: ', ...D(y.runtime_min), '.'] : ['So far today.']), gaps ? ' ' + gaps : '');
       }
       const p = j.power;   // present only with a power monitor
       document.getElementById('now-power').hidden = !p;
@@ -263,12 +265,14 @@
         else put('now-power-today', ...N(p.today_kwh, 1, 'kWh'), p.today_cost == null ? '' : ', about $' + num(p.today_cost, 2), ' so far (' + p.label.toLowerCase() + ').');
         text('now-power-sub', p.watts != null ? 'Drawing ' + num(p.watts, 0) + ' W now.' : p.last_reading ? 'Last power reading ' + stamp(p.last_reading) + '.' : '');
       }
+      document.getElementById('now-sun-card').hidden = j.sun.sun_saved_min == null;   // kWh/m² alone tells nobody anything
       text('now-sun', j.sun.sun_kwh == null ? 'No sun figure yet today.' : 'Sun so far today: ' + num(j.sun.sun_kwh, 2) + ' kWh/m².');
       text('now-sun-sub', j.sun.sun_saved_min == null ? '' : 'It saved about ' + num(j.sun.sun_saved_min, 0) + ' min of heating (same-day effect only).');
 
       hvacResult(document.getElementById('now-heatloss'), j.heat_loss, { keys: ['heat_loss_index'], before: 'About ', unit: 'min', after: ' of heating for each °F-day.', digits: 1, early: true });
       hvacResult(document.getElementById('now-normalyear'), j.normal_year, { keys: ['heating_hours'], before: 'About ', unit: 'h', after: ' of heating in a typical weather year.', digits: 0 });
       heatProgress(j.heat_progress);
+      document.getElementById('now-year').hidden = !!j.heat_progress;
 
       const cd = j.cold, ct = cd && cd.tonight, lim = cd && cd.limit;
       const cold = document.getElementById('now-cold');
@@ -294,6 +298,7 @@
     }
     await load();
     setInterval(load, 15000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });   // phone picked up again
     dayChart(serverNow);
     setInterval(() => dayChart(serverNow), 60000);
   }
@@ -1014,7 +1019,7 @@
         animation: false, grid: { left: 52, right: 16, top: 36, bottom: 44 }, tooltip: { trigger: 'item' },
         visualMap: [thermalMap(0, 0)],
         xAxis: { type: 'value', name: 'outdoor °F', scale: true, nameLocation: 'middle', nameGap: 26 },
-        yAxis: { type: 'value', name: 'share of the hour running', min: 0, max: 1.1 }, series,
+        yAxis: { type: 'value', name: 'share of the hour running', nameTextStyle: { align: 'left' }, min: 0, max: 1.1 }, series,
       });
     } else {
       emptyChart('cold-scatter');

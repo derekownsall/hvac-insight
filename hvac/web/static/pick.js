@@ -8,3 +8,8 @@
     location.reload();
   });
 })();
+/* On a phone the page tabs scroll sideways: bring the open one into view. */
+(function () {
+  const current = document.querySelector('.subnav a[aria-current]');
+  if (current) current.parentElement.scrollLeft = current.offsetLeft - current.parentElement.clientWidth / 2 + current.offsetWidth / 2;
+})();

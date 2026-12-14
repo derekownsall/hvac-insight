@@ -37,8 +37,10 @@
       <div class="meter-key"><span>0</span><span id="meter-early"></span><span id="meter-full"></span></div>
     </div>
     <p class="details">Minutes of heating it takes for each degree-day colder than the point where heating starts. Lower is a tighter house. More on the <a href="/performance">Performance</a> page.</p>
-    <h2 class="ask second">How much heating does a typical year need?</h2>
-    <div id="now-normalyear" class="answer"></div>
+    <div id="now-year">
+      <h2 class="ask second">How much heating does a typical year need?</h2>
+      <div id="now-normalyear" class="answer"></div>
+    </div>
   </section>
 
   <div class="side">
@@ -47,11 +49,11 @@
       <div class="answer"><p id="now-cold"></p><p id="now-cold-sub" class="more"></p></div>
       <p class="details">Details on the <a href="/cold">Cold weather</a> page.</p>
     </section>
-    <section>
+    <section id="now-sun-card" hidden>
       <h2 class="ask">How much did the sun help today?</h2>
       <div class="details"><p id="now-sun"></p><p id="now-sun-sub"></p></div>
     </section>
-    <section>
+    <section class="linkline">
       <h2 class="ask">Is data coming in?</h2>
       <div class="answer"><p id="now-link"></p><p id="now-link-sub" class="more"></p></div>
       <p class="details">This page refreshes every 15 seconds. <span id="now-updated"></span></p>

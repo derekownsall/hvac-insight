@@ -85,15 +85,15 @@ main { padding: 4px 32px 64px 44px; min-width: 0; max-width: 1180px; }
   .frame { display: block; }
   main { padding: 0 10px 48px; }
   section { padding: 16px 14px 8px; }
-  .rail { position: static; height: auto; min-height: 0; padding: 22px 16px 10px; border-bottom: 1px solid var(--rule); }
-  .rail-scale { height: 76px; }
-  .rail-bar { left: 0; right: 0; top: 16px; bottom: auto; width: auto; height: 10px; }
+  .rail { position: static; height: auto; min-height: 0; padding: 8px 16px 4px; border-bottom: 1px solid var(--rule); }
+  .rail-scale { height: 38px; }
+  .rail-bar { left: 0; right: 0; top: 4px; bottom: auto; width: auto; height: 6px; border-radius: 3px; }
   .rail-tick { left: auto; top: 0; transform: translateX(-50%); }
-  .rail-pin { left: auto; top: 11px; width: 0; height: 20px; border-top: 0; border-left: 2px solid var(--ink); transform: translateX(-1px); }
+  .rail-pin { left: auto; top: 0; width: 0; height: 14px; border-top: 0; border-left: 2px solid var(--ink); transform: translateX(-1px); }
   .rail-pin.kind-now { border-left-width: 3px; }
   .rail-pin.approx { border-left-style: dashed; }
   .rail-lead { display: none; }
-  .rail-label { left: auto; right: auto; top: 34px; padding: 0; white-space: nowrap; }
+  .rail-label { left: auto; right: auto; top: 18px; padding: 0; white-space: nowrap; }
   .rail-temp, .rail-text { display: inline; }
   .rail-temp, .rail-label.kind-now .rail-temp { font-size: var(--s1); }
 }
@@ -252,7 +252,7 @@ table.table, table.grid { border-collapse: collapse; width: 100%; font-variant-n
 .entry .controls label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; flex: 1 1 100%; }
 .entry .controls input[type=file] { max-width: 100%; }
 .raw { background: var(--surface); border: 1px solid var(--rule); padding: 10px; overflow: auto; max-height: 260px; white-space: pre-wrap; word-break: break-all; font-size: var(--s1); }
-.error { margin: 64px 32px; }
+main.error { margin: 64px 32px; }
 
 /* ---- older markup still used by some page scripts ------------------------------------------- */
 .sub { color: var(--ink-2); font-size: var(--s2); }
@@ -293,3 +293,34 @@ table.table, table.grid { border-collapse: collapse; width: 100%; font-variant-n
 
 .pick { margin-left: auto; display: flex; gap: 8px; align-items: center; }
 select[multiple] { min-height: 6.5em; }
+
+/* ---- daily use -------------------------------------------------------------------------------- */
+.reads .more .num { font-size: inherit; font-weight: 600; color: var(--ink); line-height: inherit; }
+.reads .more .unit { font-weight: 400; margin-left: .1em; }
+.cols .linkline { background: none; padding-top: 4px; }
+.linkline .ask { display: none; }
+#now-cards .linkline .answer { font-size: var(--s2); margin: 0; }
+#now-cards .linkline .details { font-size: var(--s1); margin: 4px 0 0; }
+.dates summary { cursor: pointer; color: var(--action); padding: 5px 0; }
+.dates[open] { flex: 1 1 100%; }
+.dates > div { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; padding-top: 6px; }
+
+/* phones: the menu sits at the bottom, where a thumb reaches it */
+@media (max-width: 760px) {
+  .top { padding: calc(10px + env(safe-area-inset-top)) 16px 8px; flex-wrap: nowrap; align-items: center; }
+  .top nav {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; width: auto; margin: 0; gap: 2px; overflow: visible;
+    justify-content: space-between; padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    background: var(--surface); border-top: 1px solid var(--rule);
+  }
+  .top nav a { flex: 1 1 0; text-align: center; padding: 11px 2px; font-size: var(--s2); }
+  .top nav a.active { box-shadow: none; }
+  .pick { font-size: var(--s1); }
+  body { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
+  .subnav { position: relative; -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent); mask-image: linear-gradient(90deg, #000 88%, transparent); padding-right: 48px; }
+  .side { display: flex; flex-direction: column; }
+  .cols > .side { order: -1; }
+  .side .linkline { order: 2; }
+  .seg { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
+  .seg button { white-space: nowrap; min-height: 40px; }
+}

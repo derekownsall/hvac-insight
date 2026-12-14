@@ -63,9 +63,9 @@
 
   function render() {
     if (!root) return;
-    const marks = shown();
-    const [lo, hi] = range(marks);
     const flat = horizontal();
+    const marks = shown().filter(m => !(flat && m.kind === 'design'));   // a phone shows today's numbers
+    const [lo, hi] = range(marks);
     root.classList.toggle('rail-flat', flat);
     const scale = root.querySelector('.rail-scale') || root.appendChild(el('div', 'rail-scale'));
     scale.setAttribute('aria-hidden', 'true');
@@ -111,7 +111,7 @@
       const pin = el('div', 'rail-pin kind-' + it.m.kind + (it.m.approx ? ' approx' : ''));
       along(pin, it.want);
       scale.append(pin);
-      if (flat) { it.label.style.left = it.at + 'px'; it.label.style.top = (34 + 20 * it.row) + 'px'; } else it.label.style.bottom = it.at + 'px';
+      if (flat) { it.label.style.left = it.at + 'px'; it.label.style.top = (18 + 18 * it.row) + 'px'; } else it.label.style.bottom = it.at + 'px';
       const mid = it.at + it.size / 2;
       if (Math.abs(mid - it.want) > 2) {
         const lead = el('div', 'rail-lead');
@@ -130,12 +130,12 @@
       }
     }
 
-    scale.style.height = flat ? (40 + 20 * Math.max(1, nRows)) + 'px' : '';
+    scale.style.height = flat ? (20 + 18 * Math.max(1, nRows)) + 'px' : '';
 
     // ticks every 10 °F (20 on a phone), hidden where a marker sits
-    const every = flat ? 20 : 10;
+    const every = 10;
     const busy = items.map(it => [Math.min(it.at, it.want) - 10, Math.max(it.at + it.size, it.want) + 10]);
-    for (let t = Math.ceil(lo / every) * every; t <= hi; t += every) {
+    for (let t = Math.ceil(lo / every) * every; t <= hi && !flat; t += every) {
       const d = pos(t);
       const tick = el('div', 'rail-tick', deg(t));
       along(tick, d);
