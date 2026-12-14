@@ -1,0 +1,16 @@
+/* The Setup page only. */
+.su-section { max-width: 60rem; margin-bottom: 2rem; }
+.su-section .details { color: var(--ink-2); max-width: 72ch; }
+.su-section [hidden] { display: none !important; }
+.su-form { max-width: 40rem; }
+.su-form fieldset { border: 0; border-top: 1px solid var(--rule); margin: 0 0 16px; padding: 8px 0 0; min-width: 0; }
+.su-form legend { font-weight: 600; padding: 0 8px 0 0; }
+.su-choice { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; cursor: pointer; }
+.su-choice input { flex: none; }
+.su-field { display: flex; flex-direction: column; gap: 4px; color: var(--ink-2); margin: 0 0 12px; }
+.su-field input, .su-field select, .su-field textarea { width: 100%; box-sizing: border-box; }
+.su-field .hint { font-size: var(--s1); }
+.su-results { list-style: none; padding: 0; max-width: 72ch; }
+.su-results li { padding: 2px 0 2px 12px; border-left: 3px solid var(--ok); margin-bottom: 6px; }
+.su-results li.su-bad { border-left-color: var(--problem); }
+#su-msg.status-problem, #su-csv-msg.status-problem { color: var(--problem); }

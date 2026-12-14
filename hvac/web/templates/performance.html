@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h1 class="ask">How much heat does the house lose?</h1>
+  <div id="perf-answer" class="answer"><p>Loading the fits.</p></div>
+  <div id="perf-scatter" class="figure"></div>
+  <div class="details">
+    <p id="perf-scatter-note"></p>
+    <p>Days with data gaps, a configuration change or an accepted tag are left out of the fits. Days and months are in {{ tz }}.</p>
+  </div>
+</section>
+<section>
+  <h2 class="ask">Is it getting better?</h2>
+  <div id="perf-trend-answer" class="answer"></div>
+  <p class="details">To see whether insulation or air sealing helped, watch the thermal model's heat loss (first chart). The baseline indexes move with the season's sun, so compare the same months year to year.</p>
+  <div id="perf-trends"></div>
+</section>
+<section>
+  <h2 class="ask">What does each model say?</h2>
+  <p class="details">The thermal model shows BTU/h once the rated heat-pump outputs are entered in <a href="/settings">Settings</a> and the fit has long cold runs; otherwise values relative to the air's heat capacity. Ranges are 90% intervals.</p>
+  <div id="perf-cards"></div>
+</section>
+{% endblock %}

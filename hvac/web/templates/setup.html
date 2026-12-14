@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="/static/setup.css">{% endblock %}
+{% block content %}
+<section class="su-section">
+  <h1 class="ask">How is the thermostat connected?</h1>
+  <p id="su-answer" class="answer"></p>
+  <p id="su-restart" class="status-caution" role="status" hidden>Saved. Restart HVAC Insight for the change to take effect.</p>
+  <p class="details">Every connection only reads. HVAC Insight never changes a setting on the thermostat.</p>
+
+  <form id="su-form" class="su-form" autocomplete="off">
+    <fieldset>
+      <legend>Thermostat</legend>
+      <label class="su-choice"><input type="radio" name="thermostat_source" value="smarthvac">
+        <span><strong>MRCOOL / SmartHVAC cloud</strong> (unofficial; it may stop working)</span></label>
+      <label class="su-choice"><input type="radio" name="thermostat_source" value="home_assistant">
+        <span><strong>Home Assistant</strong> (most other thermostats)</span></label>
+      <label class="su-choice"><input type="radio" name="thermostat_source" value="csv">
+        <span><strong>Imported files only</strong> (no live readings)</span></label>
+      <p id="su-smarthvac" class="details">The SmartHVAC sign-in is done on this computer with <code>python -m hvac login</code>,
+        never in the browser. <span id="su-signed"></span></p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Power monitor</legend>
+      <label class="su-choice"><input type="radio" name="power_source" value="none"><span><strong>None</strong></span></label>
+      <label class="su-choice"><input type="radio" name="power_source" value="home_assistant">
+        <span><strong>Home Assistant power sensors</strong></span></label>
+      <label class="su-choice"><input type="radio" name="power_source" value="shelly">
+        <span><strong>Shelly on this network</strong></span></label>
+    </fieldset>
+
+    <fieldset id="su-ha">
+      <legend>Home Assistant</legend>
+      <label class="su-field">Address
+        <input type="text" name="ha_url" spellcheck="false" maxlength="300" placeholder="http://homeassistant.local:8123"></label>
+      <label class="su-field">Long-lived access token
+        <input type="password" name="ha_token" autocomplete="new-password" spellcheck="false" maxlength="4096">
+        <span id="su-token-hint" class="hint"></span></label>
+      <p><button type="button" id="su-find" class="btn">Find my devices</button></p>
+      <label class="su-field su-need-thermostat">Thermostat <select name="ha_climate_entity"></select></label>
+      <label class="su-field su-need-power">Heat pump (outdoor unit) power <select name="ha_power_heat_pump"></select></label>
+      <label class="su-field su-need-power">Air handler power <select name="ha_power_air_handler"></select></label>
+      <label class="su-field su-need-power">Whole home power <select name="ha_power_whole_home"></select></label>
+    </fieldset>
+
+    <fieldset id="su-shelly">
+      <legend>Shelly</legend>
+      <label class="su-field">Address on your network
+        <input type="text" name="shelly_host" spellcheck="false" maxlength="260" placeholder="192.168.1.50"></label>
+      <label class="su-field">Channel measuring the heat pump
+        <input type="text" name="shelly_heat_pump_channel" maxlength="5" placeholder="0"></label>
+      <label class="su-field">Channel measuring the air handler
+        <input type="text" name="shelly_air_handler_channel" maxlength="5" placeholder="1">
+        <span class="hint">0 is the first clamp; a, b, c or total on a three-phase meter. Leave blank if not measured.</span></label>
+    </fieldset>
+
+    <p class="form-actions">
+      <button type="button" id="su-test" class="btn">Test connection</button>
+      <button type="submit" class="btn btn-primary">Save</button>
+    </p>
+  </form>
+  <p id="su-msg" role="status"></p>
+  <ul id="su-results" class="su-results"></ul>
+</section>
+
+<section class="su-section">
+  <h2 class="ask">Do you have past readings in a file?</h2>
+  <p class="details">An ecobee monthly report, or any CSV with a time column and temperature, mode, setpoints, running (or
+    runtime seconds) or humidity. Times without a zone are read in the time zone from Settings. Importing the same file
+    again adds nothing.</p>
+  <form id="su-csv" class="su-form">
+    <label class="su-field">CSV file <input type="file" name="file" accept=".csv,text/csv" required></label>
+    <label class="su-field">Layout
+      <select name="preset">
+        <option value="auto">Detect</option>
+        <option value="ecobee">ecobee monthly report</option>
+        <option value="generic">Generic columns</option>
+      </select></label>
+    <label class="su-choice"><input type="checkbox" name="celsius" value="true"><span>Temperatures are in °C (generic files)</span></label>
+    <label class="su-field"><span>Column names, only if not recognised (one <code>field=Column name</code> per line)</span>
+      <textarea name="mapping" rows="3" spellcheck="false" placeholder="indoor_temp=Room temperature"></textarea></label>
+    <p><button type="submit" class="btn">Import</button></p>
+  </form>
+  <p id="su-csv-msg" role="status"></p>
+</section>
+<script src="/static/setup.js"></script>
+{% endblock %}

@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h1 class="ask">What should the app know about the house?</h1>
+  <p class="details">Location and time zone drive the weather and the sun; the rated outputs turn the thermal model into BTU/h.</p>
+  <form id="settings-form" class="form form-grid" autocomplete="off"></form>
+  <p id="settings-msg" role="status"></p>
+</section>
+<section id="alerts-card">
+  <h2 class="ask">Do phone alerts reach you?</h2>
+  <p class="details">Save the ntfy topic above first, then send a test.</p>
+  <p><button type="button" id="alert-test" class="btn">Send test alert</button></p>
+  <p id="alert-msg" role="status"></p>
+  <h3>Recent alerts</h3>
+  <ul id="alert-list" class="details"></ul>
+</section>
+{% endblock %}

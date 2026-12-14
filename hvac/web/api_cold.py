@@ -1,0 +1,47 @@
+"""Cold weather page: how cold the heat pump can handle, how long the house holds without it, and whether the
+next 7 days of forecast are a problem.
+
+``GET /api/cold`` returns the two stored cold-limit estimates (empirical and from the thermal model, values with
+intervals and a grade, or the reason they refused), the 99 percent design temperature, the runtime-against-
+temperature scatter the empirical limit is read from, tonight's forecast low with the hold time, and the 7-day
+forecast table. Read-only: nothing here touches the thermostat; the forecast comes from the stored weather.
+"""
+from __future__ import annotations
+
+import sqlite3
+
+import pandas as pd
+from fastapi import APIRouter, Request
+
+from hvac.analysis import coldlimit, engine
+from hvac.web.app import db_session, now_utc, register_router, render_page, render_result
+
+router = APIRouter()
+
+WINDOW_DAYS = 90
+
+
+def build_cold(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
+    first = conn.execute("SELECT MIN(ts) FROM sample").fetchone()[0]
+    first_ts = None if first is None else pd.Timestamp(int(first), unit="s", tz="UTC")
+    baseline = engine._baseline(conn, now, first_ts)
+    start = max(now - pd.Timedelta(days=WINDOW_DAYS), baseline)
+    inp = engine._make_input(conn, start, now, baseline, engine._settings(conn))
+    page = coldlimit.cold_page(inp)
+    page["empirical"] = render_result(page["empirical"])
+    page["physical"] = render_result(page["physical"])
+    return page
+
+
+@router.get("/api/cold")
+def api_cold(request: Request):
+    with db_session(request) as conn:
+        return build_cold(conn, now_utc(request))
+
+
+@router.get("/cold", include_in_schema=False, name="page_cold")
+def page_cold(request: Request):
+    return render_page(request, "cold.html", "Cold weather")
+
+
+register_router(router, ("/cold", "Cold weather"))

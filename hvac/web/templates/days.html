@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h1 class="ask">How long did it run each day?</h1>
+  <div id="days-answer" class="answer"><p>Loading the days.</p></div>
+  <div class="controls"><span id="days-ranges" class="seg" role="group" aria-label="How far back"></span></div>
+  <div id="days-chart" class="figure"></div>
+  <div class="details"><p id="days-expected"></p><p id="days-note"></p></div>
+</section>
+<section>
+  <h2 class="ask">Which days are left out, and why?</h2>
+  <p class="details">Tag a day (guests, away, windows open) to leave it out of the analyses, or accept or dismiss a suggested tag.</p>
+  <div class="scroll"><table id="days-table" class="table"></table></div>
+  <p class="controls"><a class="btn" href="/api/export/days.csv" download>Download the days (CSV)</a> <a class="btn" href="/api/export/samples.csv" download>Download every reading (CSV)</a></p>
+</section>
+{% endblock %}

@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h1 class="ask">How cold can it get before the heat pump falls behind?</h1>
+  <div id="cold-answer" class="answer"><p>Loading.</p></div>
+  <div id="cold-scatter" class="figure"></div>
+  <div class="details">
+    <p id="cold-scatter-note"></p>
+    <div id="cold-cards"></div>
+    <p>Both limits are conservative: the heat the pump delivers is learned from its normal cycling, so its true full-speed limit may be colder. Days and times are in {{ tz }}.</p>
+  </div>
+</section>
+<section>
+  <h2 class="ask">Will tonight be a problem?</h2>
+  <div id="cold-tonight" class="answer"></div>
+</section>
+<section>
+  <h2 class="ask">What do the next 7 days look like?</h2>
+  <div id="cold-forecast-answer" class="answer"></div>
+  <div id="cold-forecast" class="figure"></div>
+  <p id="cold-forecast-note" class="details"></p>
+  <div id="cold-days" class="scroll details"></div>
+</section>
+{% endblock %}

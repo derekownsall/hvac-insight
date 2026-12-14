@@ -1,0 +1,190 @@
+"""Typical meteorological year (Finkelstein-Schafer), degree-day normals, design temperature.
+
+Time handling is split on purpose. Daily statistics (the FS inputs and the degree days)
+use calendar days in the `tz` setting (default America/New_York), per the project rule
+that "day" means a local day; a local day with fewer than 23 hourly temperatures
+(partial day at the edge of the data) is ignored, and each local day belongs to the month
+and year of its local date. The typical year itself is spliced from UTC hours: the
+chosen year's rows for each UTC month are re-stamped into 2001, so the output is always
+exactly 8760 UTC hourly rows (Feb 29 skipped).
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import date
+
+import numpy as np
+import pandas as pd
+
+from hvac import config
+from hvac.db import WEATHER_COLUMNS
+from hvac.weather import openmeteo, sun
+from hvac.weather.fetcher import ensure_location, latest_device_record, weather_point
+
+# daily statistic -> weight in the Finkelstein-Schafer sum (weights add up to 1)
+FS_WEIGHTS = {
+    "temp_mean": 0.20,
+    "temp_max": 0.10,
+    "temp_min": 0.10,
+    "dew_mean": 0.10,
+    "wind_mean": 0.10,
+    "ghi_total": 0.40,
+}
+MIN_YEARS = 2
+_BASE_F = 65.0
+DEFAULT_TZ = "America/New_York"
+MIN_HOURS_PER_DAY = 23  # fewer hourly temperatures than this (23 h DST days are fine): not a usable day
+
+
+def _local_days(index: pd.DatetimeIndex, tz: str) -> pd.DatetimeIndex:
+    return index.tz_convert(tz).tz_localize(None).normalize()
+
+
+def _daily(hourly: pd.DataFrame, tz: str) -> pd.DataFrame:
+    """Daily statistics over local days (`tz`) used by the FS statistic."""
+    def col(name: str) -> pd.Series:
+        return hourly[name] if name in hourly else pd.Series(np.nan, index=hourly.index)
+
+    days = _local_days(hourly.index, tz)
+    temp = col("temp").groupby(days)
+    out = pd.DataFrame(
+        {
+            "temp_mean": temp.mean(),
+            "temp_max": temp.max(),
+            "temp_min": temp.min(),
+            "dew_mean": col("dew_point").groupby(days).mean(),
+            "wind_mean": col("wind").groupby(days).mean(),
+            "ghi_total": col("ghi").groupby(days).sum(min_count=1),
+        }
+    )
+    out = out[col("temp").notna().groupby(days).sum().reindex(out.index) >= MIN_HOURS_PER_DAY]
+    out["year"] = out.index.year
+    out["month"] = out.index.month
+    return out
+
+
+def _cdf(sample: np.ndarray, x: np.ndarray) -> np.ndarray:
+    return np.searchsorted(np.sort(sample), x, side="right") / len(sample)
+
+
+def _fs(candidate: pd.DataFrame, month_all: pd.DataFrame) -> float:
+    """Weighted mean absolute CDF difference over the variables that have data."""
+    total, weight = 0.0, 0.0
+    for name, w in FS_WEIGHTS.items():
+        cand = candidate[name].dropna().to_numpy()
+        pool = month_all[name].dropna().to_numpy()
+        if len(cand) == 0 or len(pool) == 0:
+            continue
+        total += w * float(np.mean(np.abs(_cdf(cand, cand) - _cdf(pool, cand))))
+        weight += w
+    return total / weight if weight else np.inf
+
+
+def build_typical_year(hourly: pd.DataFrame, tz: str = DEFAULT_TZ) -> tuple[pd.DataFrame, dict[int, int]]:
+    """Pick, per calendar month, the year whose daily distribution is closest to the all-years one.
+
+    Returns (8760-row frame stamped in 2001, {month: chosen source year}). Feb 29 is never used.
+    Raises ValueError with fewer than two years of data or when a month has no complete candidate year.
+    """
+    if hourly.index.tz is None:
+        raise ValueError("hourly frame needs a tz-aware UTC index")
+    hourly = hourly.tz_convert("UTC").sort_index()
+    n_years = hourly.index.year.nunique()
+    if n_years < MIN_YEARS:
+        raise ValueError(f"need at least {MIN_YEARS} years of hourly weather, have {n_years}")
+    daily = _daily(hourly, tz)
+
+    chosen: dict[int, int] = {}
+    pieces = []
+    for month in range(1, 13):
+        in_month = daily[daily["month"] == month]
+        best_year, best_fs = None, np.inf
+        for year, cand in in_month.groupby("year"):
+            expected_days = pd.Period(f"{year}-{month:02d}").days_in_month
+            if len(cand) < expected_days:  # a partial month is not a candidate
+                continue
+            fs = _fs(cand, in_month)
+            if fs < best_fs:
+                best_year, best_fs = int(year), fs
+        if best_year is None:
+            raise ValueError(f"no complete year of data for month {month}")
+        chosen[month] = best_year
+        rows = hourly[(hourly.index.year == best_year) & (hourly.index.month == month)]
+        rows = rows[~((rows.index.month == 2) & (rows.index.day == 29))]
+        pieces.append(rows.set_axis(rows.index.map(lambda t: t.replace(year=2001))))
+
+    grid = pd.date_range("2001-01-01", "2002-01-01", freq="1h", tz="UTC", inclusive="left")
+    frame = pd.concat(pieces).reindex(grid).reindex(columns=WEATHER_COLUMNS)
+    frame.index.name = "ts"
+    return frame, chosen
+
+
+def design_temperature_99(hourly: pd.DataFrame) -> float:
+    """Temperature (F) that hourly readings are below only 1% of the time."""
+    return float(np.nanpercentile(hourly["temp"].to_numpy(dtype="float64"), 1))
+
+
+def normals(hourly: pd.DataFrame, tz: str = DEFAULT_TZ) -> dict:
+    """Annual HDD65/CDD65 (from local-day mean temperature), 99% design temperature, years covered.
+
+    Degree days are the mean per day scaled to 365 days, so leap years and a partial
+    first/last year do not distort the annual figure.
+    """
+    days = _local_days(hourly.index, tz)
+    usable = hourly["temp"].notna().groupby(days).sum() >= MIN_HOURS_PER_DAY
+    daily_mean = hourly["temp"].groupby(days).mean()[usable]
+    hdd = (_BASE_F - daily_mean).clip(lower=0).mean() * 365
+    cdd = (daily_mean - _BASE_F).clip(lower=0).mean() * 365
+    return {
+        "hdd65_annual": float(hdd),
+        "cdd65_annual": float(cdd),
+        "design_temp_99": design_temperature_99(hourly),
+        "years": [int(hourly.index.year.min()), int(hourly.index.year.max())],
+    }
+
+
+def store_typical_year(
+    conn: sqlite3.Connection, frame: pd.DataFrame, chosen: dict[int, int], normals_data: dict | None = None
+) -> None:
+    """Replace the typical_year table (and the normals_json setting when `normals_data` is given)."""
+    seconds = (frame.index - pd.Timestamp(0, unit="s", tz="UTC")) // pd.Timedelta(seconds=1)
+    values = frame.reindex(columns=WEATHER_COLUMNS).astype("float64").to_numpy()
+    rows = [
+        (int(ts), *[None if np.isnan(v) else float(v) for v in vals], chosen.get(month))
+        for ts, vals, month in zip(seconds, values, frame.index.month)
+    ]
+    names = ", ".join(WEATHER_COLUMNS)
+    marks = ", ".join("?" * (len(WEATHER_COLUMNS) + 2))
+    with conn:
+        conn.execute("DELETE FROM typical_year")
+        conn.executemany(f"INSERT INTO typical_year (ts, {names}, source_year) VALUES ({marks})", rows)
+    if normals_data is not None:
+        config.set_setting(conn, "normals_json", json.dumps(normals_data))
+
+
+def load_typical_year(conn: sqlite3.Connection) -> pd.DataFrame:
+    """The stored typical year (UTC index in 2001, weather columns); empty if none is stored."""
+    cols = ", ".join(WEATHER_COLUMNS)
+    rows = conn.execute(f"SELECT ts, {cols} FROM typical_year ORDER BY ts").fetchall()
+    if not rows:
+        return pd.DataFrame(columns=WEATHER_COLUMNS, index=pd.DatetimeIndex([], tz="UTC", name="ts"), dtype="float64")
+    frame = pd.DataFrame([tuple(r) for r in rows], columns=["ts", *WEATHER_COLUMNS]).astype("float64")
+    frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("ts").astype("int64"), unit="s", utc=True), name="ts")
+    return frame
+
+
+async def refresh_normals(conn: sqlite3.Connection, http, first_year: int = 1991, last_year: int = 2020) -> dict:
+    """Fetch the archive for first_year..last_year, build and store the typical year and normals.
+
+    Returns the normals dict. The long archive is used in memory only; it is not written to `weather`.
+    """
+    lat, lon = await ensure_location(conn, http, latest_device_record(conn))
+    point = weather_point(lat, lon)
+    hourly = await openmeteo.fetch_archive(http, *point, date(first_year, 1, 1), date(last_year, 12, 31))
+    hourly = sun.add_sun_columns(hourly, lat, lon, 60, *sun.house_geometry(conn))
+    tz = config.get_setting(conn, "tz") or DEFAULT_TZ
+    frame, chosen = build_typical_year(hourly, tz)
+    result = normals(hourly, tz)
+    store_typical_year(conn, frame, chosen, result)
+    return result

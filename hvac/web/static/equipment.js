@@ -1,0 +1,165 @@
+/* Equipment page. Self-contained (the shared app.js is not touched); text goes in with textContent only. */
+'use strict';
+(function () {
+  const h = (tag, attrs, ...kids) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) if (v != null && v !== false) e.setAttribute(k, v);
+    for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid.nodeType ? kid : String(kid));
+    return e;
+  };
+  const ok = v => typeof v === 'number' && isFinite(v);
+  const num = (v, d) => ok(v) ? v.toFixed(d).replace('-', '−') : '–';
+  const span = (cls, text) => h('span', { class: cls }, text);
+  const cap = s => s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+  const dayFmt = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  const day = iso => { try { return dayFmt.format(new Date(String(iso).slice(0, 10) + 'T00:00:00Z')); } catch (e) { return iso; } };
+  const charts = [];
+  window.addEventListener('resize', () => charts.forEach(c => c.resize()));
+
+  // colours from the page's tokens when part A's stylesheet defines them; the brief's values otherwise
+  function palette() {
+    const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const root = getComputedStyle(document.documentElement);
+    const pick = (name, light, darkv) => root.getPropertyValue(name).trim() || (dark ? darkv : light);
+    return {
+      ink: pick('--ink', '#1E2A36', '#E3E8EE'), ink2: pick('--ink-2', '#5B6878', '#98A4B3'),
+      rule: pick('--rule', '#CBD3DC', '#2C3642'), action: pick('--action', '#2F6FA6', '#7DB2E3'),
+      problem: pick('--problem', '#B3261E', '#FF8A80'),
+      cold: '#7A1F7E', warm: '#D9412B',   // the thermal scale, for the series that are a temperature
+    };
+  }
+  const C = palette();
+
+  function themed(option) {
+    const axis = a => Object.assign({}, a, {
+      axisLabel: { color: C.ink2 }, nameTextStyle: { color: C.ink2 }, axisLine: { lineStyle: { color: C.ink } },
+      splitLine: { show: a.type !== 'time', lineStyle: { color: C.rule } },
+    });
+    return Object.assign({}, option, { textStyle: { color: C.ink }, legend: option.legend && Object.assign({ textStyle: { color: C.ink2 } }, option.legend), xAxis: axis(option.xAxis), yAxis: axis(option.yAxis) });
+  }
+  function chart(holder, option, label) {
+    const box = h('div', { class: 'figure chart short tool-chart', role: 'img', 'aria-label': label });
+    holder.append(box);
+    const c = echarts.init(box);
+    charts.push(c);
+    c.setOption(themed(option));
+  }
+  const waiting = (box, text) => box.append(h('p', { class: 'waiting' }, (/^not enough data/i.test(text) ? cap(text) : 'Not enough data yet: ' + text) + '.'));
+  const markLines = markers => ({
+    silent: true, symbol: 'none', lineStyle: { type: 'dashed', color: C.ink2 },
+    label: { formatter: p => p.data.name, position: 'insideEndTop', color: C.ink2 },
+    data: markers.map(m => ({ xAxis: m.date, name: m.category === 'filter_change' ? 'filter' : 'maintenance' })),
+  });
+  const alarmPoints = (alarms, series, valueAt) => alarms.filter(a => a.series === series && a.method === 'bocpd')
+    .map(a => ({ name: 'change', coord: [a.date, valueAt(a.date)] })).filter(p => p.coord[1] != null);
+
+  // the answer: one sentence from whichever signs exist
+  function status(j) {
+    const r = j.result;
+    if (!r.ok) return [h('p', { class: 'waiting' }, cap(r.message || 'not enough data yet') + '. The checks fill in as heating days, setbacks and thermal-model fits accumulate.')];
+    const v = r.values;
+    const change = (p, what) => !ok(p) ? null : Math.abs(p) < 3 ? what + ' is about the same as at the start'
+      : what + ' is ' + num(Math.abs(p), 0) + '% ' + (p < 0 ? 'lower' : 'higher') + ' than at the start';
+    const parts = [change(v.recovery_change_pct, 'recovery after setbacks'), change(v.q17_change_pct, 'delivery at 17 °F')].filter(Boolean);
+    const out = [];
+    const drop = [v.recovery_change_pct, v.q17_change_pct].some(p => ok(p) && p <= -10);
+    if (parts.length) {
+      out.push(h('p', { class: 'answer' }, (drop ? 'Possibly not: ' : 'Yes, as far as the data shows: ') + parts.join(', and ') + ' (grade ' + r.grade + ', ' + r.n + ' points).'));
+    } else {
+      out.push(h('p', { class: 'answer' }, 'Not known yet: there is no earlier period to compare against (grade ' + r.grade + ').'));
+    }
+    const facts = [];
+    if (ok(v.recovery_latest)) facts.push(h('li', {}, 'Latest week: the house recovered ', span('num', num(v.recovery_latest, 2)), span('unit', ' °F an hour'), ' at 30 °F outdoors.'));
+    if (ok(v.q17_latest)) {
+      const iv = r.intervals.q17_latest;
+      facts.push(h('li', {}, 'Delivery at 17 °F: ' + num(v.q17_latest, 2) + ' (relative)' + (iv ? ', range ' + num(iv[0], 2) + ' to ' + num(iv[1], 2) : '') + '.'));
+    }
+    if (ok(v.short_cycles_per_day)) facts.push(h('li', {}, 'About ' + num(v.short_cycles_per_day, 1) + ' short cycles a day.'));
+    if (facts.length) out.push(h('ul', { class: 'tool-list' }, facts));
+    return out;
+  }
+
+  function alarms(j) {
+    const box = document.getElementById('eq-alarms');
+    if (!j.result.ok) return;
+    if (!j.alarms.length) { box.append(h('p', { class: 'status-ok' }, 'No change alarms.')); return; }
+    box.append(...j.alarms.map(a => h('p', { class: a.direction === 'down' ? 'status-caution' : '' },
+      cap(j.series_labels[a.series] || a.series) + ': a ' + (a.direction === 'down' ? 'drop' : 'rise') + ' around ' + day(a.date) + ' (' + a.method.toUpperCase() + '), noticed ' + day(a.detected) + '.' +
+      (a.direction === 'down' ? ' Check the filter and the outdoor coil.' : ' A rise is shown for information only; it is never sent as an alert.'))));
+  }
+
+  function recovery(j) {
+    const box = document.getElementById('eq-recovery');
+    if (!j.recovery.length) { waiting(box, j.refusals.recovery || 'no weekly recovery index yet'); return; }
+    const rows = j.recovery, at = d => (rows.find(r => r.week === d) || {}).index;
+    chart(box, {
+      animation: false, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 16, bottom: 28 },
+      xAxis: { type: 'time' }, yAxis: { type: 'value', scale: true, name: '°F/h' },
+      series: [
+        { name: 'low', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, data: rows.map(r => [r.week, r.lo]) },
+        { name: 'interval', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, areaStyle: { opacity: 0.15, color: C.action }, data: rows.map(r => [r.week, r.lo != null && r.hi != null ? r.hi - r.lo : null]) },
+        { name: 'Recovery at 30 °F', type: 'line', data: rows.map(r => [r.week, r.index]), itemStyle: { color: C.action }, lineStyle: { color: C.action },
+          markLine: markLines(j.markers), markPoint: { symbol: 'pin', itemStyle: { color: C.problem }, data: alarmPoints(j.alarms, 'recovery', at) } },
+      ],
+    }, 'Weekly recovery speed after setbacks, °F per hour at 30 °F');
+    if (j.refusals.recovery_trend) box.append(h('p', { class: 'details' }, 'Change detection: ' + j.refusals.recovery_trend + '.'));
+  }
+
+  function capacity(j) {
+    const box = document.getElementById('eq-capacity');
+    if (!j.capacity.length) { waiting(box, j.refusals.capacity || 'the thermal model has no fitted window yet'); return; }
+    const rows = j.capacity, band = (k, color) => [
+      { name: k + ' low', type: 'line', stack: k, symbol: 'none', lineStyle: { opacity: 0 }, data: rows.map(r => [r.t, r[k + '_lo']]) },
+      { name: k + ' range', type: 'line', stack: k, symbol: 'none', lineStyle: { opacity: 0 }, areaStyle: { opacity: 0.12, color }, data: rows.map(r => [r.t, r[k + '_lo'] != null && r[k + '_hi'] != null ? r[k + '_hi'] - r[k + '_lo'] : null]) },
+    ];
+    chart(box, {
+      animation: false, tooltip: { trigger: 'axis' }, legend: { data: ['At 17 °F', 'At 47 °F'], top: 0 }, grid: { left: 52, right: 16, top: 30, bottom: 28 },
+      xAxis: { type: 'time' }, yAxis: { type: 'value', scale: true, name: '°F/h' },
+      series: [...band('q_at_17', C.cold), ...band('q_at_47', C.warm),
+        { name: 'At 17 °F', type: 'line', data: rows.map(r => [r.t, r.q_at_17]), itemStyle: { color: C.cold }, lineStyle: { color: C.cold } },
+        { name: 'At 47 °F', type: 'line', data: rows.map(r => [r.t, r.q_at_47]), itemStyle: { color: C.warm }, lineStyle: { color: C.warm }, markLine: markLines(j.markers) }],
+    }, 'Heat-pump delivery at 17 and 47 °F per thermal-model window');
+    if (rows.some(r => r.anchored)) {
+      const last = rows[rows.length - 1];
+      box.append(h('p', { class: 'details' }, 'Tied to the rated capacities, the newest window gives about ' + num(last.btuh_at_17, 0) + ' BTU/h at 17 °F and ' + num(last.btuh_at_47, 0) + ' BTU/h at 47 °F. That scaling assumes the heat pump meets its rating in long cold runs, so it cannot show a loss by itself.'));
+    }
+    if (j.refusals.capacity_trend) box.append(h('p', { class: 'details' }, 'Change detection: ' + j.refusals.capacity_trend + '.'));
+  }
+
+  function cycles(j) {
+    const box = document.getElementById('eq-cycles'), c = j.cycle_health;
+    if (!c || !c.cycles) { waiting(box, j.refusals.cycles || 'no complete heating cycles yet'); return; }
+    box.append(h('p', { class: 'answer' }, span('num', num(c.short_per_day, 1)), ' short cycles a day (under ' + num(c.short_threshold_min, 0) + ' minutes): '
+      + c.short_cycles + ' of ' + c.cycles + ' heating cycles on ' + c.days + ' days. ' + c.long_mild_runs + ' ran over 2 hours with the outdoor temperature above 45 °F.'));
+    const days = Object.entries(c.short_by_day);
+    if (days.length > 1 && days.some(([, n]) => n > 0)) {
+      chart(box, {
+        animation: false, tooltip: { trigger: 'axis' }, grid: { left: 40, right: 16, top: 16, bottom: 28 },
+        xAxis: { type: 'time' }, yAxis: { type: 'value', name: 'short cycles', minInterval: 1 },
+        series: [{ name: 'Short cycles a day', type: 'bar', data: days, itemStyle: { color: C.ink2 }, markLine: markLines(j.markers) }],
+      }, 'Short heating cycles per day');
+    }
+    box.append(h('div', { class: 'table-scroll details' }, h('table', { class: 'table' },
+      h('caption', {}, 'Cycle length by outdoor temperature, minutes'),
+      h('thead', {}, h('tr', {}, ['Outdoor °F', 'Cycles', 'Mean', 'Median', '10th pct', '90th pct'].map(x => h('th', { scope: 'col' }, x)))),
+      h('tbody', {}, c.length_by_band.map(b => h('tr', {}, h('th', { scope: 'row' }, b.band), h('td', {}, b.n), h('td', {}, num(b.mean_min, 0)), h('td', {}, num(b.median_min, 0)), h('td', {}, num(b.p10_min, 0)), h('td', {}, num(b.p90_min, 0))))))));
+  }
+
+  function defrost(j) {
+    const box = document.getElementById('eq-defrost'), d = j.defrost;
+    if (!d || !d.heating_cycles) { waiting(box, j.refusals.cycles || 'no complete heating cycles yet'); return; }
+    box.append(h('p', { class: 'answer' }, span('num', num(d.share_pct, 1)), span('unit', '%'), ' of heating cycles look like defrosting: ' + d.cycles + ' of ' + d.heating_cycles + '.'),
+      h('p', { class: 'details' }, 'A cycle counts when it ran 20 minutes or more, outdoors was 20 to 45 °F and 70% humid or more, and the house cooled by 1 °F or more during the run. A clue, not a measurement.'));
+  }
+
+  async function main() {
+    const r = await fetch('/api/equipment');
+    if (!r.ok) throw new Error('the equipment checks could not be read (HTTP ' + r.status + ')');
+    const j = await r.json();
+    document.getElementById('eq-status').replaceChildren(...status(j));
+    alarms(j); recovery(j); capacity(j); cycles(j); defrost(j);
+  }
+  window.addEventListener('load', () => main().catch(err => {
+    document.getElementById('eq-status').replaceChildren(h('p', { class: 'status-problem' }, 'This page could not load: ' + err.message + '. Reload the page to try again.'));
+  }));
+})();

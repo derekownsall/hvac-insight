@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block content %}
+<div id="now-cards">
+<section>
+  <h1 class="ask">Is the heat pump running?</h1>
+  <div class="answer"><p id="now-status">Loading the latest reading.</p><p id="now-since" class="more"></p></div>
+</section>
+<section>
+  <h2 class="ask">How warm is it, inside and out?</h2>
+  <div class="pairs">
+    <div><span class="label">Inside</span><span id="now-indoor" class="answer"></span><p id="now-setpoint" class="more"></p></div>
+    <div><span class="label">Outside</span><span id="now-outdoor" class="answer"></span><p id="now-outdoor-sub" class="more"></p></div>
+  </div>
+</section>
+<section>
+  <h2 class="ask">How long has it run today?</h2>
+  <div class="answer"><p id="now-today"></p><p id="now-today-sub" class="more"></p></div>
+  <div class="details"><p id="now-sun"></p><p id="now-sun-sub"></p></div>
+</section>
+<section id="now-power" hidden>
+  <h2 class="ask">How much electricity has it used today?</h2>
+  <div class="answer"><p id="now-power-today"></p><p id="now-power-sub" class="more"></p></div>
+  <p class="details">Measured by the power monitor. More on the <a href="/power">Power and cost</a> page.</p>
+</section>
+<section>
+  <h2 class="ask">How much heat does the house lose?</h2>
+  <div id="now-heatloss" class="answer"></div>
+  <p class="details">Minutes of heating it takes for each degree-day colder than the point where heating starts. Lower is a tighter house. More on the <a href="/performance">Performance</a> page.</p>
+</section>
+<section>
+  <h2 class="ask">How much heating does a typical year need?</h2>
+  <div id="now-normalyear" class="answer"></div>
+</section>
+<section>
+  <h2 class="ask">Will tonight be a problem?</h2>
+  <div class="answer"><p id="now-cold"></p><p id="now-cold-sub" class="more"></p></div>
+  <p class="details">Details on the <a href="/cold">Cold weather</a> page.</p>
+</section>
+<section>
+  <h2 class="ask">Is data coming in?</h2>
+  <div class="answer"><p id="now-link"></p><p id="now-link-sub" class="more"></p></div>
+  <p class="details">This page refreshes every 15 seconds. <span id="now-updated"></span></p>
+</section>
+</div>
+{% endblock %}

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{ title }} - HVAC Insight</title>
+<link rel="stylesheet" href="/static/app.css">
+{% block head %}{% endblock %}
+<script src="/static/rail.js"></script>
+</head>
+<body data-page="{{ page }}" data-tz="{{ tz }}">
+<a class="skip" href="#main">Skip to the page</a>
+<header class="top">
+  <a class="brand" href="/">HVAC Insight</a>
+  <nav aria-label="Pages">{% for href, label in nav %}<a href="{{ href }}"{% if href == path %} class="active" aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav>
+</header>
+<div class="frame">
+<aside id="rail" class="rail" aria-label="Outdoor temperature scale, °F"></aside>
+<main id="main" tabindex="-1">
+<div id="banner" class="banner" role="status" hidden></div>
+{% block content %}{% endblock %}
+<noscript><p class="waiting">This page needs JavaScript to draw its numbers.</p></noscript>
+</main>
+</div>
+<script src="/static/echarts.min.js"></script>
+<script src="/static/theme.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

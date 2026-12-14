@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h1 class="ask">What has changed in the house?</h1>
+  <div id="log-answer" class="answer"></div>
+  <div class="controls"><label>Show <select id="log-filter"></select></label></div>
+  <div id="log-list"></div>
+</section>
+<section>
+  <h2 class="ask">Did you change something?</h2>
+  <p class="details">Record insulation, air sealing, filter changes and other work, so the analyses can compare before and after.</p>
+  <form id="log-form" class="form" autocomplete="off">
+    <label>Date <input type="date" name="date" required></label>
+    <label>Kind of change <select name="category" required></select></label>
+    <label class="grow">What you did <input type="text" name="title" maxlength="200" required></label>
+    <label class="full">Details <textarea name="details" rows="3" maxlength="10000"></textarea></label>
+    <div class="form-actions"><button type="submit" class="btn-primary">Add to the log</button> <span id="log-msg" role="status"></span></div>
+  </form>
+</section>
+{% endblock %}

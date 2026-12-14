@@ -1,0 +1,207 @@
+"""SQLite connection and schema (spec section 9). Timestamps are UTC Unix seconds."""
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from hvac import config
+
+SCHEMA_VERSION = 1
+
+# Value columns shared by `weather` and `typical_year` (units: see plan Global Constraints).
+WEATHER_COLUMNS = (
+    "temp rh dew_point pressure wind gust wind_dir cloud precip snowfall snow_depth "
+    "ghi direct diffuse dni sunshine_s wall_n wall_e wall_s wall_w sun_elevation sun_azimuth"
+).split()
+_WEATHER_SQL = ",\n    ".join(f"{c} REAL" for c in WEATHER_COLUMNS)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
+
+CREATE TABLE IF NOT EXISTS raw_event (
+    id INTEGER PRIMARY KEY,
+    received_at INTEGER NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('live', 'record', 'import')),
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sample (
+    ts INTEGER NOT NULL,
+    indoor_temp REAL,
+    indoor_rh REAL,
+    mode INTEGER,
+    heat_sp REAL,
+    cool_sp REAL,
+    equipment_status INTEGER,
+    stage INTEGER,
+    fan_running INTEGER,
+    aux_power INTEGER,
+    preset_id INTEGER,
+    hold_active INTEGER,
+    action_source TEXT,
+    status_changed_ts INTEGER,
+    raw_event_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_sample_ts ON sample(ts);
+
+CREATE TABLE IF NOT EXISTS cycle (
+    id INTEGER PRIMARY KEY,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER,
+    mode TEXT,
+    stage INTEGER,
+    aux INTEGER,
+    indoor_start REAL,
+    indoor_end REAL,
+    setpoint REAL,
+    off_before_s INTEGER,
+    out_temp REAL,
+    complete INTEGER,
+    defrost_suspected INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_cycle_start ON cycle(start_ts);
+
+CREATE TABLE IF NOT EXISTS weather (
+    ts INTEGER NOT NULL,
+    resolution TEXT NOT NULL CHECK (resolution IN ('15m', '1h')),
+    source TEXT NOT NULL CHECK (source IN ('obs', 'archive', 'forecast')),
+    @W@,
+    fetched_at INTEGER,
+    PRIMARY KEY (ts, resolution, source)
+);
+
+CREATE TABLE IF NOT EXISTS typical_year (
+    ts INTEGER PRIMARY KEY,
+    @W@,
+    source_year INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS day (
+    date TEXT PRIMARY KEY,
+    data_json TEXT,
+    coverage_pct REAL,
+    excluded_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS model_fit (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    window_start INTEGER,
+    window_end INTEGER,
+    params_json TEXT,
+    cov_json TEXT,
+    metrics_json TEXT,
+    grade TEXT,
+    created_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_model_fit_kind_end ON model_fit(kind, window_end);
+
+CREATE TABLE IF NOT EXISTS alert (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    message TEXT,
+    sent INTEGER DEFAULT 0,
+    muted INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS log_entry (
+    id INTEGER PRIMARY KEY,
+    date TEXT NOT NULL,
+    category TEXT,
+    title TEXT,
+    details TEXT,
+    auto INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS attachment (
+    id INTEGER PRIMARY KEY,
+    log_entry_id INTEGER NOT NULL REFERENCES log_entry(id) ON DELETE CASCADE,
+    filename TEXT,
+    path TEXT,
+    content_type TEXT,
+    size INTEGER,
+    uploaded_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS day_tag (
+    date TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    note TEXT,
+    suggested INTEGER,
+    accepted INTEGER,
+    PRIMARY KEY (date, tag)
+);
+
+CREATE TABLE IF NOT EXISTS gap (
+    id INTEGER PRIMARY KEY,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER,
+    cause TEXT
+);
+
+CREATE TABLE IF NOT EXISTS config_change (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    field TEXT,
+    old TEXT,
+    new TEXT
+);
+
+CREATE TABLE IF NOT EXISTS setting (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE TABLE IF NOT EXISTS room_sample (
+    ts INTEGER NOT NULL,
+    sensor_id TEXT,
+    temp REAL,
+    rh REAL
+);
+
+CREATE TABLE IF NOT EXISTS bill (
+    id INTEGER PRIMARY KEY,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    kwh REAL,
+    total REAL,
+    energy_charges REAL,
+    fixed_charges REAL,
+    price_per_kwh REAL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    added_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS power (
+    ts INTEGER NOT NULL,
+    circuit TEXT,
+    watts REAL
+);
+CREATE INDEX IF NOT EXISTS idx_power_circuit_ts ON power(circuit, ts);
+""".replace("@W@", _WEATHER_SQL)
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Create all tables if missing. Idempotent."""
+    with conn:
+        for statement in _split(_SCHEMA):
+            conn.execute(statement)
+        if conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 0:
+            conn.execute("INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
+
+
+def _split(script: str) -> list[str]:
+    return [s.strip() for s in script.split(";") if s.strip()]
+
+
+def connect(path: Path | None = None) -> sqlite3.Connection:
+    """Open the database (WAL, foreign keys on, Row factory) and migrate it."""
+    if path is None:
+        path = config.data_dir() / "hvac.sqlite3"
+    conn = sqlite3.connect(str(path), timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    migrate(conn)
+    return conn

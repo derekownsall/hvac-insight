@@ -1,0 +1,56 @@
+/* Before/after, What-if, Setbacks and Equipment: page-specific layout only. The shared vocabulary (.ask .answer .num
+   .unit .figure .details .waiting .status-* .btn .table) and the tokens come from app.css; the fallbacks here are the
+   brief's light values so these pages stay readable if a token is missing. */
+.tools section { margin: 0 0 2.5rem; }
+.tools .lede, .tools .details, .tools .answer, .tools .waiting, .tools .tool-list { max-width: 72ch; }
+.tools .lede { color: var(--ink-2, var(--muted, #5B6878)); }
+
+/* forms */
+.tool-forms { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 1rem 2rem; margin: 1rem 0; }
+.tool-form { display: flex; flex-direction: column; align-items: flex-start; gap: .35rem; }
+.tool-form label, .tool-fieldset label { color: var(--ink-2, var(--muted, #5B6878)); }
+.tool-form select { max-width: 100%; }
+.tool-form fieldset, .tool-fieldset { border: 0; border-top: 1px solid var(--rule, var(--line, #CBD3DC)); margin: .4rem 0; padding: .4rem 0 0; min-width: 0; }
+.tool-form fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; }
+.tool-form legend, .tool-fieldset legend { padding: 0 .4rem 0 0; font-weight: 600; }
+.tool-form button { margin-top: .5rem; }
+.tool-form-title { font-size: 1rem; margin: .2rem 0; }
+.tools .hint { color: var(--ink-2, var(--muted, #5B6878)); margin: .2rem 0 .6rem; }
+
+/* what-if */
+.tool-buttons { display: flex; flex-wrap: wrap; gap: .5rem; margin: .4rem 0 1.2rem; }
+.tool-buttons .preset { display: inline-flex; flex-direction: column; align-items: flex-start; text-align: left; }
+.preset-what { display: block; font-size: .8125rem; color: var(--ink-2, var(--muted, #5B6878)); font-variant-numeric: tabular-nums; }
+.tool-buttons .preset[aria-pressed="true"] { box-shadow: inset 0 -2px 0 var(--action, #2F6FA6); }
+.wi-sliders { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: .8rem 1.5rem; }
+.wi-slider { display: grid; grid-template-columns: 1fr 5ch; gap: .2rem .6rem; align-items: center; }
+.wi-slider label { grid-column: 1 / -1; }
+.wi-slider input[type=range] { width: 100%; accent-color: var(--action, #2F6FA6); }
+.wi-slider output { text-align: right; font-variant-numeric: tabular-nums; }
+.wi-setpoints { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .8rem; }
+.wi-setpoints input { width: 5.5em; }
+.tool-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0 .5rem; }
+
+/* results */
+.caveats { max-width: 72ch; padding-left: 1.2rem; color: var(--caution, var(--warn, #A36A00)); }
+.caveats li { margin: .2rem 0; }
+.tool-list { padding-left: 1.2rem; }
+.tool-list li { margin: .2rem 0; }
+.answer-more { max-width: 72ch; }
+.tools .range { color: var(--ink-2, var(--muted, #5B6878)); font-size: .8125rem; }
+.tools .table caption { text-align: left; color: var(--ink-2, var(--muted, #5B6878)); padding: 0 0 .3rem; caption-side: top; }
+.tools .cell-refusal { white-space: normal; min-width: 14em; color: var(--ink-2, var(--muted, #5B6878)); }
+.table-scroll { overflow-x: auto; max-width: 100%; }
+.tools section > .table, .tools #wi-results .table, .tools #cmp-status .table, .tools #cmp-params .table { display: block; overflow-x: auto; max-width: 100%; }
+
+/* charts: the containers need a size before ECharts draws */
+.tool-chart { width: 100%; height: 340px; }
+.tool-chart.short { height: 220px; }
+@media (max-width: 600px) {
+  .tool-chart { height: 280px; }
+  .tool-chart.short { height: 200px; }
+  .tool-actions .btn { flex: 1 1 100%; }
+}
+.tools .table th[scope=row] { text-align: left; font-weight: 400; white-space: normal; }
+.tools .table th[scope=col] { font-weight: 600; }
+.tools .table td .range { display: block; }

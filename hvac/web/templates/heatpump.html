@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="/static/heatpump.css">{% endblock %}
+{% block content %}
+<section class="hp-section">
+  <h1 class="ask">What heat pump is installed?</h1>
+  <p id="hp-answer" class="answer"></p>
+  <div id="hp-source" class="details"></div>
+  <table id="hp-table" class="table hp-table">
+    <thead><tr><th scope="col">Rating</th><th scope="col">Value</th><th scope="col">What it means for this house</th></tr></thead>
+    <tbody></tbody>
+  </table>
+</section>
+<section class="hp-section">
+  <h2 class="ask">Are these the right numbers?</h2>
+  <p id="hp-hint" class="details"></p>
+  <form id="hp-lookup" class="hp-form" autocomplete="off">
+    <label for="hp-model">Model number from the outdoor unit's label</label>
+    <div class="hp-row">
+      <input id="hp-model" name="model" type="text" spellcheck="false" maxlength="60" placeholder="for example MVP-24-HP-C-230A00-O" required>
+      <button type="submit" class="btn btn-primary">Look up certified ratings</button>
+    </div>
+  </form>
+  <p id="hp-msg" class="details" role="status"></p>
+  <div id="hp-pairings" hidden>
+    <p class="details">ENERGY STAR certifies an outdoor unit together with an indoor unit, and the ratings differ by pairing. Pick the indoor unit installed in the house (its model number is on the air handler's label).</p>
+    <div class="hp-scroll">
+      <table class="table hp-picker">
+        <thead><tr><th scope="col"><span class="hp-sr">Choose</span></th><th scope="col">Indoor unit</th><th scope="col">AHRI certificate</th><th scope="col">Heat at 47 / 17 / 5 °F (BTU/h)</th><th scope="col">Cooling (BTU/h)</th><th scope="col">SEER2</th><th scope="col">HSPF2</th><th scope="col">COP at 5 °F</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p><button id="hp-apply" type="button" class="btn" disabled>Use the chosen pairing's ratings</button></p>
+  </div>
+</section>
+<script src="/static/heatpump.js"></script>
+{% endblock %}

@@ -1,0 +1,110 @@
+{
+ "version": 0.6,
+ "generator": "Overpass API 0.7.62.1 084b4234",
+ "osm3s": {
+  "timestamp_osm_base": "2026-12-13T12:00:00Z",
+  "copyright": "The data included in this document is from www.openstreetmap.org. The data is made available under ODbL."
+ },
+ "elements": [
+  {
+   "type": "way",
+   "id": 1001,
+   "bounds": {
+    "minlat": 38.4499404,
+    "minlon": -84.9500927,
+    "maxlat": 38.4500596,
+    "maxlon": -84.9499073
+   },
+   "nodes": [
+    9010010,
+    9010011,
+    9010012,
+    9010013,
+    9010014
+   ],
+   "geometry": [
+    {
+     "lat": 38.4499835,
+     "lon": -84.9500927
+    },
+    {
+     "lat": 38.4499404,
+     "lon": -84.9499425
+    },
+    {
+     "lat": 38.4500165,
+     "lon": -84.9499073
+    },
+    {
+     "lat": 38.4500596,
+     "lon": -84.9500575
+    },
+    {
+     "lat": 38.4499835,
+     "lon": -84.9500927
+    }
+   ],
+   "tags": {
+    "building": "house",
+    "addr:housenumber": "123",
+    "addr:street": "Test Lane"
+   }
+  },
+  {
+   "type": "way",
+   "id": 2001,
+   "bounds": {
+    "minlat": 38.4495542,
+    "minlon": -84.951044,
+    "maxlat": 38.4501078,
+    "maxlon": -84.9491123
+   },
+   "nodes": [
+    9020010,
+    9020011
+   ],
+   "geometry": [
+    {
+     "lat": 38.4501078,
+     "lon": -84.951044
+    },
+    {
+     "lat": 38.4495542,
+     "lon": -84.9491123
+    }
+   ],
+   "tags": {
+    "highway": "residential",
+    "name": "Test Lane"
+   }
+  },
+  {
+   "type": "way",
+   "id": 2002,
+   "bounds": {
+    "minlat": 38.4498822,
+    "minlon": -84.9500586,
+    "maxlat": 38.449964,
+    "maxlon": -84.9499943
+   },
+   "nodes": [
+    9020020,
+    9020021
+   ],
+   "geometry": [
+    {
+     "lat": 38.449964,
+     "lon": -84.9499943
+    },
+    {
+     "lat": 38.4498822,
+     "lon": -84.9500586
+    }
+   ],
+   "tags": {
+    "highway": "service",
+    "service": "driveway"
+   }
+  }
+ ]
+}

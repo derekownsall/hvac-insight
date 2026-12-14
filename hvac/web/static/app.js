@@ -1,0 +1,992 @@
+/* HVAC Insight dashboard. Every page draws from the JSON API; text always goes in with textContent
+   (never as markup), so log notes and file names cannot inject markup.
+   Each page answers questions: an .answer sentence built from the API's numbers (the key number in .num),
+   a chart, then quieter details. Anything the API cannot answer yet is shown in a .waiting block that
+   names what is missing (the API's own reason). The rail (rail.js) gets each page's temperatures. */
+'use strict';
+(function () {
+  const TZ = document.body.dataset.tz || 'UTC';
+  const PAGE = document.body.dataset.page;
+
+  // ---- small helpers ------------------------------------------------------------------
+  function h(tag, attrs, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v === false || v == null) continue;
+      if (k === 'class') e.className = v;
+      else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+      else e.setAttribute(k, v === true ? '' : v);
+    }
+    for (const kid of kids.flat()) {
+      if (kid == null || kid === false) continue;
+      e.append(kid.nodeType ? kid : String(kid));
+    }
+    return e;
+  }
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const fin = v => typeof v === 'number' && isFinite(v);
+  const num = (v, d) => fin(v) ? Number(v).toLocaleString('en-US', { minimumFractionDigits: d == null ? 1 : d, maximumFractionDigits: d == null ? 1 : d }).replace(/^-/, '−') : '–';
+  const text = (id, s) => { const e = document.getElementById(id); if (e) e.textContent = s; return e; };
+  const clean = kids => kids.flat().filter(k => k != null && k !== false);
+  const add = (el, ...kids) => { el.append(...clean(kids)); return el; };
+  const fill = (el, ...kids) => { el.replaceChildren(...clean(kids)); return el; };
+  const put = (id, ...kids) => { const e = document.getElementById(id); if (e) e.replaceChildren(...kids.flat().filter(k => k != null && k !== false)); return e; };
+  const cssVar = (name, fb) => (getComputedStyle(document.documentElement).getPropertyValue(name) || '').trim() || fb;
+  const C = {
+    ink: cssVar('--ink', '#1E2A36'), ink2: cssVar('--ink-2', '#5B6878'), rule: cssVar('--rule', '#CBD3DC'), action: cssVar('--action', '#2F6FA6'),
+    ok: cssVar('--ok', '#2E7D4F'), caution: cssVar('--caution', '#A36A00'), problem: cssVar('--problem', '#B3261E'),
+    warm: '#D9412B', sun: '#F6A21E',
+  };
+  const Thermal = window.Thermal || { stops: ['#1B1446', '#7A1F7E', '#D9412B', '#F6A21E', '#FDF1B0'], lo: -5, hi: 75, color: () => C.warm };
+  const rgba = (hex, a) => { const n = hex.replace('#', ''); return 'rgba(' + [0, 2, 4].map(i => parseInt(n.slice(i, i + 2), 16)).join(',') + ',' + a + ')'; };
+  const esc = s => String(s).replace(/[&<>"']/g, ch => '&#' + ch.charCodeAt(0) + ';');
+  const rail = (markers, opts) => { if (window.Rail) window.Rail.set(markers, opts); };
+
+  // the key number of a sentence, and its unit
+  const N = (v, d, unit) => [h('span', { class: 'num' }, num(v, d)), ...(unit ? [h('span', { class: 'unit' }, unit)] : [])];
+  const NT = (txt, unit) => [h('span', { class: 'num' }, txt), ...(unit ? [h('span', { class: 'unit' }, unit)] : [])];
+  // a duration as numbers with h / min units
+  function D(min) {
+    if (!fin(min)) return NT('–');
+    const m = Math.round(min);
+    return m >= 60 ? [...NT(String(Math.floor(m / 60)), 'h'), ' ', ...NT(String(m % 60).padStart(2, '0'), 'min')] : NT(String(m), 'min');
+  }
+  const sentence = s => { s = String(s || '').trim(); if (!s) return s; s = s[0].toUpperCase() + s.slice(1); return /[.!?]$/.test(s) ? s : s + '.'; };
+  const waiting = msg => h('p', { class: 'waiting' }, sentence(msg || 'not enough data yet'));
+  const range = (iv, d, unit) => iv && fin(iv[0]) && fin(iv[1]) ? num(iv[0], d) + ' to ' + num(iv[1], d) + (unit ? ' ' + unit : '') : null;
+  const gradeOf = r => h('span', { class: 'grade grade-' + r.grade, title: 'model grade, fitted on ' + r.n }, 'grade ' + r.grade);
+  // The heating and cooling baselines (cp_heat, cp_cool, cp_heat_night) give an early estimate from 5 usable days
+  // (render_result's `early`: days_have of days_needed) and a full result from 21.
+  const EARLY_KINDS = ['cp_heat', 'cp_cool', 'cp_heat_night'];
+  const isEarly = r => !!(r && r.ok && r.early);
+  function earlyNote(r, iv) {
+    const e = r.early || {}, have = e.days_have, need = e.days_needed;
+    const known = fin(have) && fin(need) && need > 0;
+    return h('p', { class: 'more' }, (iv ? '90% range ' + iv + ', b' : 'B') + 'ased on ' + (known ? have + ' of ' + need : 'only a few') + ' days. The range narrows as days add up; ', gradeOf(r), '.',
+      known ? h('span', { class: 'cue', role: 'img', 'aria-label': have + ' of ' + need + ' days' }, h('i', { style: 'width:' + Math.min(100, Math.round(100 * have / need)) + '%' })) : null);
+  }
+  const EARLY_WAIT = ' An early estimate appears at 5 usable days and a full result at 21.';
+  const waitingFor = (r, early) => waiting(((r && r.message) || 'not enough data yet') + (early && !/early estimate/i.test((r && r.message) || '') ? (/[.!?]$/.test(((r && r.message) || '').trim()) ? '' : '.') + EARLY_WAIT : ''));
+
+  async function api(path, opts) {
+    const r = await fetch(path, opts);
+    let body = null;
+    try { body = await r.json(); } catch (e) { /* not JSON */ }
+    if (!r.ok) throw new Error((body && body.detail) || ('the server answered ' + r.status));
+    return body;
+  }
+  const sendJson = (method, path, data) =>
+    api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+
+  const fmtClock = new Intl.DateTimeFormat('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' });
+  const fmtStamp = new Intl.DateTimeFormat('en-US', { timeZone: TZ, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const fmtDay = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric' });
+  const clock = ms => ms == null ? '–' : fmtClock.format(ms);
+  const stamp = ms => ms == null ? '–' : fmtStamp.format(ms);
+  const day = iso => iso ? fmtDay.format(new Date(iso.slice(0, 10) + 'T12:00:00Z')) : '–';
+  const todayLocal = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date());
+  function duration(min) {
+    if (min == null || !isFinite(min)) return '–';
+    const m = Math.round(min);
+    return m >= 60 ? Math.floor(m / 60) + ' h ' + String(m % 60).padStart(2, '0') + ' min' : m + ' min';
+  }
+  const ago = s => s < 120 ? s + ' s' : s < 7200 ? Math.round(s / 60) + ' min' : Math.round(s / 3600) + ' h';
+
+  // Offset of the display time zone from UTC at an instant, so charts can show wall-clock time in `tz`.
+  const offsetCache = new Map();
+  const partsFmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+  });
+  function wall(ms) {
+    const key = Math.floor(ms / 3600000);
+    let off = offsetCache.get(key);
+    if (off === undefined) {
+      const p = {};
+      for (const part of partsFmt.formatToParts(key * 3600000)) p[part.type] = +part.value;
+      off = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - key * 3600000;
+      offsetCache.set(key, off);
+    }
+    return ms + off;
+  }
+
+  function showBanner(b) {
+    const el = document.getElementById('banner');
+    if (!el) return;
+    if (!b) { el.hidden = true; el.textContent = ''; return; }
+    el.hidden = false;
+    el.className = 'banner ' + b.level;
+    el.textContent = b.text;
+  }
+
+  // An analysis result from render_result() as part of an answer: the value (large), its unit, then
+  // "90% range lo to hi, grade A, from n days" - or the reason it refused, in a .waiting block.
+  function hvacResult(el, r, opts) {
+    opts = opts || {};
+    el.replaceChildren();
+    if (!r || !r.ok) { el.append(waitingFor(r, opts.early)); return; }
+    const keys = opts.keys || Object.keys(r.values);
+    for (const k of keys) {
+      const v = r.values[k];
+      if (!fin(v)) continue;
+      const iv = range(r.intervals[k], opts.digits);
+      const early = isEarly(r);
+      el.append(h('p', {}, early ? 'Early estimate: ' + (opts.before || '').toLowerCase() : opts.before || '', opts.labels && opts.labels[k] ? opts.labels[k] + ' ' : '', ...N(v, opts.digits, opts.unit), opts.after || ''),
+        early ? earlyNote(r, iv) : h('p', { class: 'more' }, (iv ? '90% range ' + iv + ', ' : ''), gradeOf(r), ', from ' + r.n + ' ' + (opts.n || 'days') + '.'));
+    }
+  }
+  window.hvacResult = hvacResult;
+
+  // ---- charts: the theme comes from theme.js; these add the rail's thermal colours ----------
+  const charts = [];
+  function chartIn(id) {
+    const c = echarts.init(document.getElementById(id));
+    charts.push(c);
+    return c;
+  }
+  window.addEventListener('resize', () => charts.forEach(c => c.resize()));
+  // colour a series by its temperature (dimension `dim`) on the rail's scale
+  const thermalMap = (seriesIndex, dim) => ({ type: 'continuous', show: false, seriesIndex, dimension: dim, min: Thermal.lo, max: Thermal.hi, inRange: { color: Thermal.stops } });
+  const emptyChart = (id, msg) => { const e = document.getElementById(id); if (e) { e.hidden = true; } return msg; };
+
+  // ---- Now ------------------------------------------------------------------------------
+  async function pageNow() {
+    let first = true;
+    async function load() {
+      let j;
+      try { j = await api('/api/now'); } catch (e) {
+        showBanner({ level: 'error', text: 'Cannot reach the dashboard server (' + e.message + '). Check that HVAC Insight is running on this PC.' });
+        return;
+      }
+      const s = j.state;
+      showBanner(!s && j.banner && j.banner.level === 'info' ? null : j.banner);   // the first answer already says there is no data
+      const status = document.getElementById('now-status');
+      status.className = '';
+      if (!s) {
+        status.className = 'waiting';
+        status.textContent = 'Nothing has been recorded from the thermostat yet. The first reading appears here within a minute of the collector connecting.';
+        text('now-since', '');
+      } else if (!s.fresh) {
+        status.replaceChildren(h('span', { class: 'status-caution' }, 'Not known right now.'), ' The thermostat has been silent since ' + stamp(s.ts) + '.');
+        text('now-since', '');
+      } else if (s.running) {
+        const mins = j.running_since ? (j.now - j.running_since) / 60000 : null;
+        const what = s.mode_name === 'cool' ? 'cooling' : 'heating';
+        status.replaceChildren('Yes, ' + what + (s.aux_power ? ' with the backup heat on' : '') + (mins != null ? ' for ' : ''), ...(mins != null ? D(mins) : []), '.');
+        text('now-since', j.running_since ? 'Since ' + clock(j.running_since) + '.' : '');
+      } else {
+        status.replaceChildren(s.mode_name === 'off' ? 'No, the system is switched off.' : 'No, it is idle.');
+        text('now-since', s.mode_name === 'off' ? '' : 'Mode ' + s.mode_name + (s.hold_active ? ', holding the setting' : '') + '.');
+      }
+      put('now-indoor', ...(s && fin(s.indoor_temp) ? N(s.indoor_temp, 1, '°F') : [h('span', { class: 'waiting' }, 'No reading yet.')]));
+      text('now-setpoint', s ? 'Set to ' + num(s.setpoint, 0) + ' °F for ' + (s.mode_name === 'cool' ? 'cooling' : s.mode_name === 'off' ? 'nothing (off)' : 'heating') + (fin(s.indoor_rh) ? ', ' + num(s.indoor_rh, 0) + '% humidity.' : '.') : '');
+      const o = j.outdoor;
+      put('now-outdoor', ...(o && fin(o.temp) ? N(o.temp, 1, '°F') : [h('span', { class: 'waiting' }, 'No recent weather.')]));
+      text('now-outdoor-sub', o ? 'Wind ' + num(o.wind, 0) + ' mph, sun ' + num(o.ghi, 0) + ' W/m².' : 'Weather is fetched every hour once the location is set in Settings.');
+      rail(o && fin(o.temp) ? [{ temp: o.temp, label: 'now outside', kind: 'now' }] : [], { animate: first });
+      first = false;
+
+      if (!j.today.coverage_pct) {
+        put('now-today', h('span', { class: 'waiting' }, 'No readings today yet, so no runtime to count.'));
+        text('now-today-sub', '');
+      } else {
+        put('now-today', ...D(j.today.runtime_min), ' so far today.');
+        text('now-today-sub', 'Readings cover ' + num(j.today.coverage_pct, 0) + '% of the day so far.');
+      }
+      const p = j.power;   // present only with a power monitor
+      document.getElementById('now-power').hidden = !p;
+      if (p) {
+        if (p.today_kwh == null) put('now-power-today', h('span', { class: 'waiting' }, 'No power readings today.'));
+        else put('now-power-today', ...N(p.today_kwh, 1, 'kWh'), p.today_cost == null ? '' : ', about $' + num(p.today_cost, 2), ' so far (' + p.label.toLowerCase() + ').');
+        text('now-power-sub', p.watts != null ? 'Drawing ' + num(p.watts, 0) + ' W now.' : p.last_reading ? 'Last power reading ' + stamp(p.last_reading) + '.' : '');
+      }
+      text('now-sun', j.sun.sun_kwh == null ? 'No sun figure yet today.' : 'Sun so far today: ' + num(j.sun.sun_kwh, 2) + ' kWh/m².');
+      text('now-sun-sub', j.sun.sun_saved_min == null ? '' : 'It saved about ' + num(j.sun.sun_saved_min, 0) + ' min of heating (same-day effect only).');
+
+      hvacResult(document.getElementById('now-heatloss'), j.heat_loss, { keys: ['heat_loss_index'], before: 'About ', unit: 'min', after: ' of heating for each °F-day.', digits: 1, early: true });
+      hvacResult(document.getElementById('now-normalyear'), j.normal_year, { keys: ['heating_hours'], before: 'About ', unit: 'h', after: ' of heating in a typical weather year.', digits: 0 });
+
+      const cd = j.cold, ct = cd && cd.tonight, lim = cd && cd.limit;
+      const cold = document.getElementById('now-cold');
+      if (ct && ct.ok) {
+        const verdict = !lim ? null : ct.low_f <= lim.limit_f ? ['status-problem', 'Yes, it may be.'] : ct.low_f <= lim.limit_f + 5 ? ['status-caution', 'Possibly.'] : ['status-ok', 'No.'];
+        fill(cold, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null, 'Tonight\'s low is ', ...N(ct.low_f, 0, '°F'),
+          ct.hold_h != null ? '; with the heat off the house would take ' + num(ct.hold_h, 1) + ' h to fall 10 °F.' : '.');
+      } else cold.replaceChildren(h('span', { class: 'waiting' }, sentence(ct ? ct.message : 'no forecast yet')));
+      text('now-cold-sub', lim ? 'The heat pump keeps up down to about ' + num(lim.limit_f, 0) + ' °F' + (lim.interval ? ' (' + range(lim.interval, 0) + ')' : '') + ', from the ' + (lim.kind === 'cold_limit_phys' ? 'thermal model' : 'measured hours') + '.' : 'The cold limit is not known yet: it needs cold heating hours.');
+
+      const c = j.collector;
+      const link = document.getElementById('now-link');
+      if (c.live === false) { link.className = ''; link.textContent = 'No live connection: the readings come from imported files.'; }
+      else if (c.silent_s == null) { link.className = 'waiting'; link.textContent = 'Nothing has been heard from the thermostat yet.'; }
+      else {
+        link.className = '';
+        link.replaceChildren(c.ongoing_outage ? h('span', { class: 'status-problem' }, 'No, the connection is down.')
+          : c.connected === false ? h('span', { class: 'status-caution' }, 'Partly: readings are polled while the live connection retries.')
+          : h('span', { class: 'status-ok' }, 'Yes, live.'));
+      }
+      text('now-link-sub', c.silent_s == null ? '' : 'Last update ' + ago(c.silent_s) + ' ago.');
+      text('now-updated', 'Updated ' + clock(j.now) + '.');
+    }
+    await load();
+    setInterval(load, 15000);
+  }
+
+  // ---- Timeline -------------------------------------------------------------------------------
+  function timelineOption(d) {
+    const W = wall;
+    const s = d.series;
+    const line = (name, ts, vals, extra) => Object.assign({
+      name, type: 'line', showSymbol: false, connectNulls: false, sampling: 'lttb',
+      data: ts.map((t, i) => [W(t), vals[i]]),
+    }, extra);
+    const band = (b, color, label) => [{ xAxis: W(b.start), itemStyle: { color }, name: label }, { xAxis: W(b.end) }];
+    const areas = [];
+    for (const b of d.bands.night) areas.push(band(b, rgba(C.ink, 0.06)));
+    for (const b of d.bands.gaps) areas.push(band(b, rgba(C.ink2, 0.28), 'no data: ' + b.cause));
+    for (const b of d.bands.running) areas.push(band(b, b.mode === 'cool' ? rgba(C.action, 0.2) : rgba(C.sun, 0.28), b.mode + (b.aux ? ' + backup heat' : '') + (b.complete ? '' : ' (incomplete)')));
+    for (const t of d.tags) areas.push(band(t, t.state === 'suggested' ? rgba(C.ok, 0.07) : rgba(C.ok, 0.16), t.tag));
+    const marks = d.log.map(m => ({ xAxis: W(m.ts), name: m.title, label: { formatter: m.title, rotate: 90, position: 'insideEndTop', color: C.ink2 } }));
+    return {
+      useUTC: true,
+      animation: false,
+      tooltip: { trigger: 'axis' },
+      legend: { type: 'scroll', top: 0, left: 0, right: 0 },
+      grid: { left: 48, right: 52, top: 54, bottom: 76 },
+      dataZoom: [{ type: 'inside' }, { type: 'slider', height: 22, bottom: 12 }],
+      visualMap: [thermalMap(2, 1)],
+      xAxis: { type: 'time' },
+      yAxis: [
+        { type: 'value', name: '°F', scale: true },
+        { type: 'value', name: '% RH', min: 0, max: 100, splitLine: { show: false } },
+        { type: 'value', show: false, min: 0, max: v => Math.max(1000, v.max) },
+      ],
+      series: [
+        line('Indoor', s.ts, s.indoor, { color: C.ink, lineStyle: { width: 2 }, markArea: { silent: false, label: { show: false }, emphasis: { label: { show: true } }, data: areas } }),
+        line('Setpoint', s.ts, s.setpoint, { color: C.ink2, step: 'end', lineStyle: { type: 'dashed', width: 1.5 }, markLine: { symbol: 'none', silent: true, lineStyle: { type: 'dashed', color: C.ink2 }, data: marks } }),
+        line('Outside', d.weather.ts, d.weather.temp, { color: C.warm, lineStyle: { width: 2 } }),
+        ...(s.model ? [line('Model prediction', s.ts, s.model, { color: C.action, lineStyle: { width: 1.5, type: 'dotted' } })] : []),
+        line('Humidity', s.ts, s.humidity, { yAxisIndex: 1, color: C.action, lineStyle: { width: 1, opacity: 0.55 } }),
+        line('Sun (W/m²)', d.weather.ts, d.weather.ghi, { yAxisIndex: 2, color: C.sun, lineStyle: { width: 0 }, areaStyle: { color: rgba(C.sun, 0.18) } }),
+      ],
+    };
+  }
+
+  function pageTimeline() {
+    const chart = chartIn('tl-chart');
+    const ranges = [['1 day', 1], ['3 days', 3], ['7 days', 7], ['30 days', 30], ['60 days', 60], ['1 year', 365]];
+    const holder = document.getElementById('tl-ranges');
+    const back = days => 'start=' + encodeURIComponent(new Date(Date.now() - days * 86400000).toISOString());
+    const modelOn = () => document.getElementById('tl-model').checked;
+    let shown = null;
+    async function show(query, which, label) {
+      shown = [query, which, label];
+      text('tl-note', 'Loading...');
+      let d;
+      try { d = await api('/api/timeline?' + query + (modelOn() ? '&model=1' : '')); } catch (e) { text('tl-note', 'Could not load the readings: ' + e.message + '.'); return; }
+      holder.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.days === which)));
+      const ins = d.series.indoor.filter(fin), outs = d.weather.temp.filter(fin);
+      const answer = document.getElementById('tl-answer');
+      if (!ins.length) {
+        answer.replaceChildren(waiting('No thermostat readings in this period yet. Readings appear here as soon as the collector records them; try a longer period.'));
+        rail([]);
+      } else {
+        let heatMin = 0;
+        for (const b of d.bands.running) if (b.mode !== 'cool') heatMin += (b.end - b.start) / 60000;
+        // name the period from the readings themselves, so the sentence stays true whatever the server returned
+        const ts = d.series.ts, t0 = ts[0], t1 = ts[ts.length - 1], days = Number(which);
+        const localDay = new Intl.DateTimeFormat('en-US', { timeZone: TZ, month: 'short', day: 'numeric' });
+        const period = label && fin(days) && t1 - t0 <= (days + 1) * 86400000 ? label
+          : fin(t0) && fin(t1) ? 'the readings from ' + localDay.format(t0) + ' to ' + localDay.format(t1) : (label || 'this period');
+        answer.replaceChildren(h('p', {}, 'Over ' + period + ' the heat ran ', ...D(heatMin), '. ',
+          'Indoors stayed between ' + num(Math.min(...ins), 1) + ' and ' + num(Math.max(...ins), 1) + ' °F'
+          + (outs.length ? ' while outside went from ' + num(Math.min(...outs), 0) + ' to ' + num(Math.max(...outs), 0) + ' °F.' : '.')));
+        rail(outs.length ? [{ temp: Math.min(...outs), label: 'coldest shown', kind: 'custom' }] : []);
+      }
+      text('tl-note', (ins.length ? 'One point per ' + (d.step_s >= 120 ? Math.round(d.step_s / 60) + ' min' : 'minute') + '; times in ' + TZ + '.' : '')
+        + (d.model && !d.model.ok ? ' Model prediction: ' + sentence(d.model.message) : ''));
+      chart.setOption(timelineOption(d), true);
+    }
+    for (const [label, days] of ranges) {
+      holder.append(h('button', { type: 'button', class: 'btn', 'data-days': String(days), 'aria-pressed': 'false', onclick: () => show(back(days), String(days), 'the last ' + label) }, label));
+    }
+    document.getElementById('tl-model').addEventListener('change', () => { if (shown) show(shown[0], shown[1], shown[2]); });
+    $('#tl-apply').addEventListener('click', () => {
+      const a = $('#tl-start').value, b = $('#tl-end').value;
+      const q = [];
+      if (a) q.push('start=' + a);
+      if (b) q.push('end=' + b);
+      show(q.join('&') || back(3), '', a || b ? 'these dates' : 'the last 3 days');
+    });
+    return show(back(3), '3', 'the last 3 days');
+  }
+
+  // ---- Days -----------------------------------------------------------------------------------
+  const TAGS = ['guests', 'away', 'windows_open', 'fireplace_or_heater', 'power_outage', 'cooking', 'illness', 'other'];
+  const tagLabel = t => t.replace(/_/g, ' ');
+
+  function tagChips(d, reload) {
+    const cell = h('td', { class: 'l' });
+    for (const t of d.tags) {
+      if (t.state === 'dismissed') continue;
+      const chip = h('span', { class: 'chip ' + t.state, title: t.note || '' }, tagLabel(t.tag) + (t.state === 'suggested' ? '?' : ''));
+      const act = (label, symbol, method, suffix) => chip.append(' ', h('button', {
+        class: 'small', type: 'button', title: label + ' "' + tagLabel(t.tag) + '"', 'aria-label': label + ' tag ' + tagLabel(t.tag) + ' on ' + d.date,
+        onclick: async () => { try { await api('/api/tags/' + d.date + '/' + t.tag + suffix, { method }); reload(); } catch (e) { alert('Could not change the tag: ' + e.message); } },
+      }, symbol));
+      if (t.state === 'suggested') { act('Accept', '✓', 'POST', '/accept'); act('Dismiss', '✗', 'POST', '/dismiss'); } else act('Remove', '×', 'DELETE', '');
+      cell.append(chip);
+    }
+    const sel = h('select', { 'aria-label': 'Add a tag to ' + d.date }, h('option', { value: '' }, 'Add a tag'), TAGS.map(t => h('option', { value: t }, tagLabel(t))));
+    sel.addEventListener('change', async () => {
+      if (!sel.value) return;
+      try { await sendJson('POST', '/api/tags', { date: d.date, tag: sel.value, note: '' }); reload(); } catch (e) { alert('Could not add the tag: ' + e.message); sel.value = ''; }
+    });
+    cell.append(sel);
+    return cell;
+  }
+
+  function pageDays() {
+    const chart = chartIn('days-chart');
+    const ranges = [['30 days', 30], ['90 days', 90], ['1 year', 365], ['All', 36500]];
+    const holder = document.getElementById('days-ranges');
+    let current = 90;
+    async function load() {
+      holder.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.days === current)));
+      let j;
+      try { j = await api('/api/days?start=' + encodeURIComponent(new Date(Date.now() - current * 86400000).toISOString())); } catch (e) { text('days-note', 'Could not load the days: ' + e.message + '.'); return; }
+      const days = j.days;
+      const used = days.filter(d => !d.excluded_reason && fin(d.runtime_heat_min));
+      const answer = document.getElementById('days-answer');
+      if (!days.length) {
+        answer.replaceChildren(waiting('No daily summaries yet. They are built every night from the readings, so the first one appears the morning after the first full day of data (or run `python -m hvac analyze`).'));
+      } else if (!used.length) {
+        answer.replaceChildren(waiting(days.length + ' days recorded, but none is complete enough to count yet (each needs 95% of its readings and no tag).'));
+      } else {
+        const mean = used.reduce((a, d) => a + d.runtime_heat_min, 0) / used.length;
+        const top = used.reduce((a, d) => d.runtime_heat_min > a.runtime_heat_min ? d : a);
+        answer.replaceChildren(h('p', {}, 'On an average day the heat ran ', ...D(mean), '.'),
+          h('p', { class: 'more' }, 'The longest was ' + day(top.date) + ': ' + duration(top.runtime_heat_min) + (fin(top.out_mean) ? ' at ' + num(top.out_mean, 0) + ' °F outside' : '') + '. Counted over ' + used.length + ' complete days of ' + days.length + '.'));
+        const outs = used.map(d => d.out_mean).filter(fin);
+        rail(outs.length ? [{ temp: Math.min(...outs), label: 'coldest day', kind: 'custom' }] : []);
+      }
+      text('days-note', days.length ? 'Dates in ' + j.tz + '. Each bar is coloured by that day\'s mean outdoor temperature, on the rail\'s scale.' : '');
+      const ex = j.expected || { ok: false, message: 'not enough data yet: the expected-runtime model has not run yet' };
+      text('days-expected', ex.ok ? 'Solid line: the heating runtime expected for the weather; dashed lines: its usual range (95%), fitted on ' + ex.n
+        + ' days, grade ' + ex.grade + '. A day outside the range is flagged in the table.' : sentence(ex.message));
+      chart.setOption({
+        animation: false, tooltip: { trigger: 'axis' }, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, grid: { left: 48, right: 48, top: 54, bottom: 60 },
+        dataZoom: [{ type: 'inside' }, { type: 'slider', height: 20, bottom: 8 }],
+        xAxis: { type: 'category', data: days.map(d => d.date) },
+        yAxis: [{ type: 'value', name: 'hours run' }, { type: 'value', name: '°F outside', scale: true, splitLine: { show: false } }],
+        series: [
+          { name: 'Heat runtime', type: 'bar', stack: 'run', color: C.warm, data: days.map(d => ({ value: d.runtime_heat_min == null ? null : +(d.runtime_heat_min / 60).toFixed(2), itemStyle: { color: fin(d.out_mean) ? Thermal.color(d.out_mean) : C.ink2, opacity: d.excluded_reason ? 0.35 : 1 } })) },
+          { name: 'Cool runtime', type: 'bar', stack: 'run', color: C.action, data: days.map(d => d.runtime_cool_min == null ? null : +(d.runtime_cool_min / 60).toFixed(2)) },
+          { name: 'Outside mean', type: 'line', yAxisIndex: 1, showSymbol: false, color: C.ink2, lineStyle: { width: 1 }, data: days.map(d => d.out_mean) },
+          ...[['Expected', 'expected', { color: C.ink, width: 1.5 }], ['Usual low', 'lo', { color: C.ink2, width: 1, type: 'dashed' }], ['Usual high', 'hi', { color: C.ink2, width: 1, type: 'dashed' }]]
+            .map(([name, key, style]) => ({ name, type: 'line', showSymbol: false, color: style.color, lineStyle: style, data: days.map(d => d.expected ? +(d.expected[key] / 60).toFixed(2) : null) })),
+        ],
+      }, true);
+      const cols = [
+        ['Date', d => d.date + ' ' + new Date(d.date + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' })],
+        ['Heat run', d => duration(d.runtime_heat_min)], ['Cool run', d => duration(d.runtime_cool_min)],
+        ['Duty', d => d.duty_heat == null ? '–' : num(d.duty_heat * 100, 0) + '%'],
+        ['Cycles', d => d.cycles == null ? '–' : d.cycles], ['Indoor °F', d => num(d.indoor_mean)], ['Outside °F', d => num(d.out_mean)],
+        ['ΔT °F', d => num(d.dT)], ['Sun kWh/m²', d => num(d.sun_kwh, 2)], ['Coverage', d => d.coverage_pct == null ? '–' : num(d.coverage_pct, 0) + '%'],
+        ['Left out because', d => d.excluded_reason || ''],
+      ];
+      const table = document.getElementById('days-table');
+      table.replaceChildren(h('thead', {}, h('tr', {}, cols.map((c, i) => h('th', { class: i === cols.length - 1 ? 'l' : null }, c[0])), h('th', { class: 'l' }, 'Tags'), h('th', { class: 'l' }, 'Flags'))));
+      const body = h('tbody');
+      for (const d of days.slice().reverse()) {
+        const tr = h('tr', { class: d.excluded_reason ? 'excluded' : '' }, cols.map((c, i) => h('td', { class: i === cols.length - 1 ? 'l' : '' }, c[1](d))));
+        tr.append(tagChips(d, load), h('td', { class: 'l' }, (d.flags || []).flatMap(f => [h('span', { class: 'chip' }, f), ' '])));
+        body.append(tr);
+      }
+      if (!days.length) body.append(h('tr', {}, h('td', { class: 'l', colspan: cols.length + 2 }, 'No days yet.')));
+      table.append(body);
+    }
+    for (const [label, days] of ranges) holder.append(h('button', { type: 'button', class: 'btn', 'data-days': String(days), 'aria-pressed': 'false', onclick: () => { current = days; load(); } }, label));
+    return load();
+  }
+
+  // ---- Log ------------------------------------------------------------------------------------------
+  function bytes(n) { return n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB'; }
+  const catLabel = c => c.replace(/_/g, ' ');
+
+  async function pageLog() {
+    const form = document.getElementById('log-form');
+    const filter = document.getElementById('log-filter');
+    let categories = [];
+    form.elements.date.value = todayLocal();
+    async function load() {
+      const q = filter.value ? '?category=' + encodeURIComponent(filter.value) : '';
+      const j = await api('/api/log' + q);
+      if (!categories.length) {
+        categories = j.categories;
+        const fill = (sel, first) => { sel.replaceChildren(...(first ? [h('option', { value: '' }, first)] : []), ...categories.map(c => h('option', { value: c }, catLabel(c)))); };
+        fill(form.elements.category);
+        fill(filter, 'every kind of change');
+      }
+      const list = document.getElementById('log-list');
+      list.replaceChildren();
+      const answer = document.getElementById('log-answer');
+      if (!j.entries.length) {
+        answer.replaceChildren(waiting(filter.value ? 'Nothing of this kind is logged yet.' : 'Nothing is logged yet. Add insulation, air sealing, filter changes and other work below, so the analyses can compare before and after.'));
+      } else {
+        const latest = j.entries.reduce((a, e) => e.date > a.date ? e : a);
+        answer.replaceChildren(h('p', {}, ...NT(String(j.entries.length)), j.entries.length === 1 ? ' entry' : ' entries', filter.value ? ' of this kind' : '', '. The latest is "' + latest.title + '", on ' + day(latest.date) + ' ' + latest.date.slice(0, 4) + '.'));
+      }
+      for (const e of j.entries) list.append(entryCard(e));
+    }
+    function entryCard(e) {
+      const files = h('div', { class: 'files' });
+      for (const a of e.attachments) {
+        const isImage = /^image\/(jpeg|png|gif|webp)$/.test(a.content_type || '');
+        files.append(h('span', {},
+          isImage ? h('a', { href: a.url, target: '_blank', rel: 'noopener' }, h('img', { class: 'thumb', src: a.url, alt: a.filename })) : null,
+          h('a', { href: a.url }, a.filename), ' (' + bytes(a.size || 0) + ') ',
+          h('button', { class: 'small', type: 'button', 'aria-label': 'Remove the file ' + a.filename, title: 'Remove this file', onclick: async () => { if (confirm('Remove ' + a.filename + '?')) { await api('/api/attachments/' + a.id, { method: 'DELETE' }); load(); } } }, '×')));
+      }
+      const picker = h('input', { type: 'file' });
+      picker.addEventListener('change', async () => {
+        if (!picker.files.length) return;
+        const fd = new FormData();
+        fd.append('file', picker.files[0]);
+        try { await api('/api/log/' + e.id + '/attachments', { method: 'POST', body: fd }); load(); } catch (err) { alert('Could not attach the file: ' + err.message); picker.value = ''; }
+      });
+      const card = h('article', { class: 'entry' },
+        h('h3', {}, e.title),
+        h('div', { class: 'when' }, day(e.date) + ' ' + e.date.slice(0, 4) + ', ', h('span', { class: 'chip' }, catLabel(e.category)), e.auto ? ' recorded automatically' : null),
+        e.details ? h('div', { class: 'notes' }, e.details) : null, e.attachments.length ? files : null,
+        h('div', { class: 'controls' }, h('label', {}, 'Attach a file (up to 25 MB) ', picker),
+          h('button', { type: 'button', class: 'small', onclick: () => editCard(card, e) }, 'Edit'),
+          h('button', { type: 'button', class: 'small', onclick: async () => { if (confirm('Delete this entry and its files?')) { await api('/api/log/' + e.id, { method: 'DELETE' }); load(); } } }, 'Delete')));
+      return card;
+    }
+    function editCard(card, e) {
+      const f = h('form', { class: 'form entry' },
+        h('label', {}, 'Date', h('input', { type: 'date', name: 'date', value: e.date, required: true })),
+        h('label', {}, 'Kind of change', h('select', { name: 'category' }, categories.map(c => h('option', { value: c, selected: c === e.category }, catLabel(c))))),
+        h('label', { class: 'grow' }, 'What you did', h('input', { type: 'text', name: 'title', value: e.title, maxlength: 200, required: true })),
+        h('label', { class: 'full' }, 'Details', h('textarea', { name: 'details', rows: 3 }, e.details)),
+        h('div', { class: 'form-actions' }, h('button', { type: 'submit', class: 'btn-primary' }, 'Save changes'), h('button', { type: 'button', onclick: load }, 'Cancel')));
+      f.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        try { await sendJson('PUT', '/api/log/' + e.id, { date: f.elements.date.value, category: f.elements.category.value, title: f.elements.title.value, details: f.elements.details.value }); load(); } catch (err) { alert('Not saved: ' + err.message); }
+      });
+      card.replaceWith(f);
+      f.elements.title.focus();
+    }
+    form.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const f = form.elements;
+      try {
+        await sendJson('POST', '/api/log', { date: f.date.value, category: f.category.value, title: f.title.value, details: f.details.value });
+        f.title.value = ''; f.details.value = '';
+        text('log-msg', 'Added to the log.');
+        load();
+      } catch (err) { text('log-msg', 'Not added: ' + err.message); }
+    });
+    filter.addEventListener('change', load);
+    await load();
+  }
+
+  // ---- Data health -------------------------------------------------------------------------------
+  async function pageHealth() {
+    const j = await api('/api/health');
+    showBanner(j.banner);
+    const c = j.connection;
+    const link = document.getElementById('h-link');
+    if (c.live === false) { link.className = ''; link.textContent = 'No live connection: the readings come from imported files.'; }
+    else if (c.last_event == null) { link.className = 'waiting'; link.textContent = 'Nothing has been heard from the thermostat yet.'; }
+    else link.replaceChildren(c.ongoing_outage ? h('span', { class: 'status-problem' }, 'No, the connection is down.')
+      : c.connected === false ? h('span', { class: 'status-caution' }, 'Partly: readings are polled while the live connection retries.')
+      : h('span', { class: 'status-ok' }, c.known ? 'Yes, live.' : 'Yes, readings are being recorded.'));
+    text('h-link-sub', (c.last_event != null ? 'Last heard ' + stamp(c.last_event) + '.' : '') + (c.last_error ? ' Last error: ' + c.last_error + '.' : ''));
+    text('h-samples', j.samples.count ? j.samples.count.toLocaleString('en-US') + ' readings stored.' : 'No readings stored yet.');
+    text('h-samples-sub', j.samples.count ? 'From ' + stamp(j.samples.first) + ' to ' + stamp(j.samples.last) + '.' : '');
+
+    const cov = j.coverage;
+    const good = cov.filter(d => fin(d.coverage_pct) && d.coverage_pct >= 95).length;
+    put('h-coverage-answer', cov.length ? h('p', {}, ...NT(String(good)), ' of the last ' + cov.length + ' days ' + (good === 1 ? 'is' : 'are') + ' complete enough to analyse.')
+      : waiting('No daily coverage yet. It is worked out every night, so it appears after the first full day of readings.'));
+    if (cov.length) {
+      chartIn('h-coverage').setOption({
+        animation: false, tooltip: { trigger: 'axis' }, grid: { left: 40, right: 10, top: 30, bottom: 36 },
+        xAxis: { type: 'category', data: cov.map(d => d.date) }, yAxis: { type: 'value', min: 0, max: 100, name: '%' },
+        series: [{ type: 'bar', name: 'Coverage', data: cov.map(d => ({ value: d.coverage_pct == null ? null : +d.coverage_pct.toFixed(1), itemStyle: { color: d.coverage_pct != null && d.coverage_pct >= 95 ? C.action : C.caution } })) }],
+      });
+    } else emptyChart('h-coverage');
+
+    const gaps = document.getElementById('h-gaps');
+    gaps.replaceChildren(h('thead', {}, h('tr', {}, ['From', 'To', 'Minutes', 'Cause'].map((t, i) => h('th', { class: i === 3 ? 'l' : null }, t)))));
+    const gb = h('tbody');
+    for (const g of j.gaps.slice().reverse()) gb.append(h('tr', {}, h('td', {}, stamp(g.start)), h('td', {}, g.end == null ? 'ongoing' : stamp(g.end)), h('td', {}, num(g.minutes, 0)), h('td', { class: 'l' }, g.cause || '')));
+    if (c.ongoing_outage) gb.prepend(h('tr', {}, h('td', {}, stamp(c.last_event)), h('td', {}, 'ongoing'), h('td', {}, num(c.silent_s / 60, 0)), h('td', { class: 'l' }, 'no messages (not yet in the gap table)')));
+    if (!gb.children.length) gb.append(h('tr', {}, h('td', { class: 'l', colspan: 4 }, 'No gaps in the last 90 days.')));
+    gaps.append(gb);
+
+    const models = document.getElementById('h-models');
+    const fitted = j.models.filter(m => m.ok).length;
+    put('h-models-answer', j.models.length ? h('p', {}, ...NT(String(fitted)), ' of ' + j.models.length + ' analyses have enough data.') : waiting('No analyses have run yet. They run every night.'));
+    models.replaceChildren(h('thead', {}, h('tr', {}, ['Analysis', 'Grade', 'Days', 'Window ends', 'Status'].map((t, i) => h('th', { class: i === 4 ? 'l' : null }, t)))));
+    const mb = h('tbody');
+    for (const m of j.models) {
+      mb.append(h('tr', {}, h('td', { class: 'l' }, m.kind.replace(/_/g, ' ')), h('td', {}, h('span', { class: 'grade grade-' + m.grade }, m.ok ? m.grade : '–')), h('td', {}, String(m.n)),
+        h('td', {}, m.window_end == null ? '–' : stamp(m.window_end)), h('td', { class: 'l wrap' }, m.ok ? 'fitted' : sentence(m.message))));
+    }
+    if (!j.models.length) mb.append(h('tr', {}, h('td', { class: 'l', colspan: 5 }, 'No analyses registered.')));
+    models.append(mb);
+    const an = j.analysis || {};
+    const notes = [];
+    if (an.last_run) notes.push('The analyses last ran ' + stamp(an.last_run) + '.');
+    for (const p of an.problems || []) notes.push('Problem: ' + p + '.');
+    if (an.pending_recompute_from) notes.push('A tag changed on ' + an.pending_recompute_from + ': the longer fits that include that day are recomputed at the next nightly run.');
+    text('h-analysis', notes.join(' '));
+
+    const r = j.last_raw_event;
+    text('h-raw-sub', r ? 'A ' + r.source + ' message received ' + stamp(r.received_at) + (r.truncated ? ' (cut to 2 KB).' : '.') : 'No message has been received yet.');
+    const raw = text('h-raw', r ? r.text : '');
+    raw.hidden = !r;
+  }
+
+  // ---- Settings ----------------------------------------------------------------------------------
+  const FIELDS = [
+    ['location_name', 'Place name', 'text', 'A label for the location'],
+    ['lat', 'Latitude', 'number', 'Decimal degrees, north positive. Needed for weather and sun position.'],
+    ['lon', 'Longitude', 'number', 'Decimal degrees, east positive (west is negative).'],
+    ['tz', 'Time zone', 'text', 'IANA name, for example America/New_York. Days and times are shown in this zone. Needs a restart; after a change run `python -m hvac rebuild` so stored days use the new zone.'],
+    ['house_front_bearing', 'Front wall bearing (°)', 'number', 'Compass direction the front of the house faces, 0 to 360.'],
+    ['rated_btuh_47', 'Rated heat output at 47 °F (BTU/h)', 'number', 'From the heat pump data sheet.'],
+    ['rated_btuh_17', 'Rated heat output at 17 °F (BTU/h)', 'number', ''],
+    ['rated_btuh_5', 'Rated heat output at 5 °F (BTU/h)', 'number', ''],
+    ['ntfy_server', 'ntfy server', 'text', 'Where phone alerts are sent.'],
+    ['ntfy_topic', 'ntfy topic', 'text', 'Letters, digits, - and _. Anyone who knows the topic can read the alerts.'],
+    ['dashboard_url', 'Dashboard address in alerts', 'text', 'The link a phone alert opens.'],
+    ['alerts_muted', 'Muted alerts', 'text', 'Comma-separated alert names.'],
+    ['web_host', 'Listen address', 'text', '127.0.0.1 = this PC only. 0.0.0.0 = every device on the network (there is no login). Needs a restart.'],
+    ['web_port', 'Listen port', 'number', 'Needs a restart.'],
+    ['device_mac', 'Thermostat MAC address', 'text', 'Filled in automatically when blank. Needs a restart.'],
+  ];
+
+  async function pageSettings() {
+    const form = document.getElementById('settings-form');
+    const j = await api('/api/settings');
+    form.replaceChildren();
+    for (const [key, label, type, hint] of FIELDS) {
+      form.append(h('label', { class: 'field' }, label,
+        h('input', { type: 'text', inputmode: type === 'number' ? 'decimal' : 'text', name: key, value: j.settings[key] || '' }),
+        hint ? h('span', { class: 'hint' }, hint) : null));
+    }
+    form.append(h('div', { class: 'full form-actions' }, h('button', { type: 'submit', class: 'btn-primary' }, 'Save settings')));
+    form.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const body = {};
+      for (const [key] of FIELDS) body[key] = form.elements[key].value;
+      try {
+        const r = await sendJson('PUT', '/api/settings', body);
+        text('settings-msg', 'Saved.' + (r.restart_required.length ? ' Restart HVAC Insight for ' + r.restart_required.join(' and ') + ' to take effect.' : ''));
+      } catch (err) { text('settings-msg', 'Not saved: ' + err.message); }
+    });
+    await showAlerts();
+    document.getElementById('alert-test').addEventListener('click', async () => {
+      text('alert-msg', 'Sending...');
+      try {
+        const r = await sendJson('POST', '/api/alerts/test', {});
+        text('alert-msg', r.message);
+      } catch (err) { text('alert-msg', 'Could not send: ' + err.message); }
+      await showAlerts();
+    });
+  }
+
+  async function showAlerts() {
+    const j = await api('/api/alerts');
+    const list = document.getElementById('alert-list');
+    const labels = { sent: 'sent', muted: 'muted, not sent', not_sent: 'not sent' };
+    list.replaceChildren(...(j.alerts.length
+      ? j.alerts.map(a => h('li', {}, stamp(a.ts) + ': ' + a.message + ' (' + labels[a.state] + ')'))
+      : [h('li', {}, 'No alerts yet.')]));
+  }
+
+  // ---- House performance ---------------------------------------------------------------------------
+  const ivCell = (lo, hi, d) => h('td', {}, lo != null && hi != null ? num(lo, d) + ' to ' + num(hi, d) : '');
+  const fieldRow = (label, v, unit, d, lo, hi) => h('tr', {}, h('td', { class: 'l' }, label), h('td', {}, num(v, d)), h('td', { class: 'l' }, unit || ''), ivCell(lo, hi, d));
+  const fieldTable = rows => h('div', { class: 'scroll' }, h('table', { class: 'table' },
+    h('thead', {}, h('tr', {}, h('th', {}, ''), h('th', {}, 'Value'), h('th', { class: 'l' }, 'Unit'), h('th', {}, '90% range'))), h('tbody', {}, rows)));
+
+  // Thermal-model card: structure, UA, leakage, internal gains and (below it) the delivered-heat curve.
+  function rcDetails(box, c) {
+    const rc = c.rc;
+    const rows = [];
+    const add = (it, label) => rows.push(fieldRow(label || it.label, it.value, it.unit, it.digits, it.lo, it.hi));
+    if (rc.ua) add(rc.ua);
+    if (rc.infiltration) add(rc.infiltration);
+    for (const g of rc.gains) add(g, 'Internal gains, ' + g.label);
+    box.append(h('p', {}, 'Model: ' + rc.structure.label + ' (' + rc.structure.id + ').'));
+    if (rows.length) box.append(fieldTable(rows));
+    box.append(rc.absolute
+      ? h('p', {}, 'Absolute values assume the heat pump delivers its rated output during long runs in the cold.')
+      : h('p', { title: rc.reason_detail || '' }, 'Relative values only (per unit of the air\'s heat capacity): ' + rc.reason + '.'));
+    box.append(h('p', {}, 'Delivered heat against outdoor temperature (' + rc.delivered.unit + '), with its 90% band:'));
+    box.append(h('div', { id: 'perf-rc-' + c.kind, class: 'figure short' }));
+  }
+
+  function rcCurve(c) {
+    const d = c.rc.delivered;
+    const pts = d.points;
+    chartIn('perf-rc-' + c.kind).setOption({
+      animation: false, tooltip: { trigger: 'axis' }, grid: { left: 56, right: 16, top: 30, bottom: 36 },
+      xAxis: { type: 'value', name: 'outdoor °F', nameLocation: 'middle', nameGap: 24, min: 0, max: 60 },
+      yAxis: { type: 'value', name: d.unit, scale: true },
+      visualMap: [thermalMap(d.has_band ? 2 : 0, 0)],
+      series: [
+        ...(d.has_band ? [
+          { name: 'low', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, data: pts.map(p => [p[0], p[2]]) },
+          { name: '90% band', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, areaStyle: { color: rgba(C.ink2, 0.18) }, data: pts.map(p => [p[0], p[3] - p[2]]) },
+        ] : []),
+        { name: 'delivered heat', type: 'line', symbol: 'none', lineStyle: { width: 3 }, data: pts.map(p => [p[0], p[1]]) },
+      ],
+    });
+  }
+
+  async function pagePerformance() {
+    const j = await api('/api/performance');
+    const byKind = Object.fromEntries(j.cards.map(c => [c.kind, c]));
+    const ok = k => byKind[k] && byKind[k].result.ok;
+    const answer = document.getElementById('perf-answer');
+    answer.replaceChildren();
+    const rc = ok('rc_heat') && byKind.rc_heat.rc;
+    if (ok('cp_heat')) {
+      const r = byKind.cp_heat.result, v = r.values;
+      const iv = range(r.intervals.heat_loss_index, 1);
+      add(answer, h('p', {}, isEarly(r) ? 'Early estimate: about ' : 'About ', ...N(v.heat_loss_index, 1, 'min'), ' of heating for every °F-day colder than ' + (isEarly(r) ? 'roughly ' : '') + num(v.balance_point, 0) + ' °F, where heating starts.'),
+        isEarly(r) ? earlyNote(r, iv ? iv + ' min' : null) : h('p', { class: 'more' }, (iv ? '90% range ' + iv + ', ' : ''), gradeOf(r), ', from ' + r.n + ' days.'));
+    }
+    if (rc && rc.ua) {
+      answer.append(h('p', { class: 'more' }, 'The thermal model puts the heat loss at ' + num(rc.ua.value, rc.ua.digits) + ' ' + rc.ua.unit
+        + (rc.ua.lo != null ? ' (' + num(rc.ua.lo, rc.ua.digits) + ' to ' + num(rc.ua.hi, rc.ua.digits) + ')' : '') + ', ', gradeOf(byKind.rc_heat.result), '.'));
+    }
+    if (!answer.children.length) answer.append(waitingFor(byKind.cp_heat ? byKind.cp_heat.result : { message: 'not enough data yet: the heating baseline has not run' }, true));
+    const marks = [];
+    if (ok('cp_heat') && fin(byKind.cp_heat.result.values.balance_point)) marks.push({ temp: byKind.cp_heat.result.values.balance_point, label: isEarly(byKind.cp_heat.result) ? 'heating starts (early)' : 'heating starts', kind: 'balance', approx: isEarly(byKind.cp_heat.result) });
+    if (ok('cp_cool') && fin(byKind.cp_cool.result.values.balance_point)) marks.push({ temp: byKind.cp_cool.result.values.balance_point, label: isEarly(byKind.cp_cool.result) ? 'cooling starts (early)' : 'cooling starts', kind: 'custom', approx: isEarly(byKind.cp_cool.result) });
+    rail(marks);
+
+    const sc = j.scatter;
+    const pts = (key, season, excluded) => sc.days
+      .filter(d => d[key] != null && (excluded ? d.excluded : !d.excluded) && (d.season === season || d.season == null))
+      .map(d => [d.out_mean, d[key], d.date, d.excluded || '']);
+    const lines = sc.fit_lines.map(f => ({ name: f.label + ' fit', type: 'line', showSymbol: false, data: f.points, color: f.season === 'heating' ? C.ink : C.action, lineStyle: { width: 2 }, z: 5 }));
+    text('perf-scatter-note', sc.days.length ? 'Each dot is one day of the last 90, coloured by its outdoor temperature on the rail\'s scale; hollow grey dots are days left out of the fits. The lines are the fitted baselines.'
+      : '');
+    if (!sc.days.length) {
+      emptyChart('perf-scatter');
+      if (!ok('cp_heat')) answer.append(h('p', { class: 'more' }, 'The chart of runtime against outdoor temperature appears once daily summaries exist (after the first nightly analysis).'));
+    } else {
+      chartIn('perf-scatter').setOption({
+        animation: false, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, grid: { left: 52, right: 16, top: 54, bottom: 44 },
+        tooltip: { trigger: 'item', formatter: p => p.data && p.data[2] ? esc(p.data[2]) + '<br>' + p.data[0].toFixed(1) + ' °F, ' + Math.round(p.data[1]) + ' min' + (p.data[3] ? '<br>left out: ' + esc(p.data[3]) : '') : '' },
+        xAxis: { type: 'value', name: 'outdoor mean °F', scale: true, nameLocation: 'middle', nameGap: 26 },
+        yAxis: { type: 'value', name: 'runtime min/day' },
+        visualMap: [thermalMap(0, 0)],
+        series: [
+          { name: 'Heating days', type: 'scatter', color: C.warm, data: pts('runtime_heat_min', 'heating', false) },
+          { name: 'Cooling days', type: 'scatter', color: C.action, data: pts('runtime_cool_min', 'cooling', false) },
+          { name: 'Left out', type: 'scatter', color: C.ink2, itemStyle: { color: 'transparent', borderColor: C.ink2, borderWidth: 1 }, data: sc.days.filter(d => d.excluded && d.runtime_heat_min != null).map(d => [d.out_mean, d.runtime_heat_min + (d.runtime_cool_min || 0), d.date, d.excluded]) },
+          ...lines,
+        ],
+      });
+    }
+
+    // trends: the thermal model's UA trend (sun handled physically) first; see trend_info notes for the others
+    const holder = document.getElementById('perf-trends');
+    const info = j.trend_info || {};
+    const ordered = [...j.cards].filter(c => (j.trends[c.kind] || []).length).sort((a, b) => ((info[b.kind] || {}).headline ? 1 : 0) - ((info[a.kind] || {}).headline ? 1 : 0));
+    const lead = ordered[0];
+    const ta = document.getElementById('perf-trend-answer');
+    if (!lead) ta.replaceChildren(waiting('Not enough data yet: no month has a fitted result. The first monthly point appears after a month of heating data.'));
+    else {
+      const t = j.trends[lead.kind], f = info[lead.kind] || lead.fields[0] || {};
+      if (t.length < 2) ta.replaceChildren(waiting('Needs at least two months with a fit to show a change; there is ' + t.length + ' so far (' + t[0].date.slice(0, 7) + ').'));
+      else {
+        const a = t[0], b = t[t.length - 1], pct = fin(a.value) && a.value ? (b.value - a.value) / Math.abs(a.value) * 100 : null;
+        const overlap = a.lo != null && b.lo != null && a.hi != null && b.hi != null && !(b.hi < a.lo || b.lo > a.hi);
+        const sig = v => num(v, Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 10 ? 1 : Math.abs(v) >= 1 ? 2 : 3);
+        const what = lead.title + ': ' + (f.label || 'value').replace(/^./, ch => ch.toLowerCase());
+        const span = ' between ' + a.date.slice(0, 7) + ' and ' + b.date.slice(0, 7);
+        ta.replaceChildren(pct != null && Math.abs(pct) < 1
+          ? h('p', {}, what + ' stayed about the same (' + sig(a.value) + ' and ' + sig(b.value) + ')' + span + '.')
+          : h('p', {}, what + ' went from ' + sig(a.value) + ' to ' + sig(b.value) + span + (pct != null ? ', ' : '.'),
+            ...(pct != null ? [...NT((pct > 0 ? '+' : '−') + num(Math.abs(pct), 0), '%')] : []), pct != null ? '.' : ''),
+          h('p', { class: 'more' }, overlap ? 'The 90% ranges overlap, so this is not yet a clear change.' : h('span', { class: pct < 0 ? 'status-ok' : 'status-caution' }, 'The 90% ranges do not overlap: a real change' + (pct < 0 ? ', less heat lost.' : ', more heat lost.'))));
+      }
+    }
+    for (const c of ordered) {
+      const t = j.trends[c.kind];
+      const ti = info[c.kind];
+      const f = ti || c.fields[0];
+      holder.append(h('h3', {}, c.title + (f ? ': ' + f.label + (f.unit ? ' (' + f.unit + ')' : '') : '')));
+      if (ti && ti.note) holder.append(h('p', { class: 'details' }, ti.note));
+      const id = 'perf-trend-' + c.kind;
+      holder.append(h('div', { id, class: 'figure short' }));
+      chartIn(id).setOption({
+        animation: false, tooltip: { trigger: 'axis' }, grid: { left: 56, right: 16, top: 30, bottom: 30 },
+        xAxis: { type: 'category', data: t.map(p => p.date.slice(0, 7)) },
+        yAxis: { type: 'value', scale: true },
+        series: [
+          { name: 'low', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, data: t.map(p => p.lo) },
+          { name: '90% range', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, areaStyle: { color: rgba(C.action, 0.15) }, data: t.map(p => p.lo != null && p.hi != null ? p.hi - p.lo : null) },
+          { name: f ? f.label : 'value', type: 'line', color: C.action, data: t.map(p => p.value) },
+        ],
+      });
+    }
+
+    // every model, quietly
+    const cards = document.getElementById('perf-cards');
+    for (const c of j.cards) {
+      const r = c.result;
+      const early = EARLY_KINDS.includes(c.kind);
+      const box = h('div', { class: 'details' }, h('h3', {}, c.title, r.ok && !isEarly(r) ? h('span', { class: 'sub' }, ', ', gradeOf(r), ', from ' + r.n + ' days') : null, isEarly(r) ? h('span', { class: 'sub' }, ', early estimate') : null));
+      if (!r.ok) box.append(waitingFor(r, early));
+      if (r.ok) {
+        if (isEarly(r)) box.append(earlyNote(r));
+        const rows = c.fields.filter(f => r.values[f.key] != null).map(f => { const iv = r.intervals[f.key]; return fieldRow(f.label, r.values[f.key], f.unit, f.digits, iv && iv[0], iv && iv[1]); });
+        if (rows.length) box.append(fieldTable(rows));
+        if (c.rc) rcDetails(box, c);
+      }
+      cards.append(box);
+      if (c.rc && c.rc.delivered) rcCurve(c);
+    }
+  }
+
+  // ---- Sun -----------------------------------------------------------------------------------------
+  async function pageSun() {
+    const j = await api('/api/sun');
+    const s = j.solar, heat = j.seasons.heating, cool = j.seasons.cooling;
+    const answer = document.getElementById('sun-answer');
+    answer.replaceChildren();
+    if (s.ok && heat && heat.ok) {
+      answer.append(h('p', {}, 'On an average heating day the sun takes about ', ...N(Math.abs(heat.effect_min_per_day), 0, 'min'), ' off the heat pump\'s runtime.'),
+        h('p', { class: 'more' }, num(Math.abs(heat.sun_coef), 1) + ' min per kWh/m² of sun' + (heat.interval ? ' (90% range ' + range(heat.interval.map(Math.abs).sort((a, b) => a - b), 1) + ')' : '') + ', on ' + num(heat.mean_sun_kwh, 1) + ' kWh/m² a day; ', gradeOf(s), '.'));
+    } else answer.append(waiting(s.ok ? 'Heating season: ' + ((heat && heat.refusal) || 'no result yet') : s.message));
+    if (s.ok && cool && cool.ok) answer.append(h('p', { class: 'more' }, 'On an average cooling day it adds about ' + num(Math.abs(cool.effect_min_per_day), 0) + ' min of cooling.'));
+    else if (s.ok && cool) answer.append(h('p', { class: 'more' }, 'Cooling season: ' + sentence(cool.refusal || 'no result yet')));
+
+    const cards = document.getElementById('sun-cards');
+    const night = j.night, allDay = j.all_day, t = j.today;
+    cards.append(night.ok
+      ? h('p', {}, isEarly(night) ? 'Early estimate, ' + (night.early.days_have != null ? night.early.days_have + ' of ' + night.early.days_needed + ' days: a' : 'a') + 'fter dark the heat-loss index is ' : 'After dark the heat-loss index is ' + num(night.values.heat_loss_index, 1) + ' min per °F-day' + (range(night.intervals.heat_loss_index, 1) ? ' (' + range(night.intervals.heat_loss_index, 1) + ')' : '')
+        + (allDay.ok && allDay.values.heat_loss_index != null ? ', against ' + num(allDay.values.heat_loss_index, 1) + ' over whole days: the night-only figure leaves the sun out' : '') + '. From ' + night.n + ' nights, two hours after sunset to sunrise.')
+      : waitingFor({ message: 'Night-only heat loss: ' + night.message }, true));
+    cards.append(h('p', {}, t.sun_kwh == null ? 'No sun figure yet today.' : 'Sun so far today: ' + num(t.sun_kwh, 2) + ' kWh/m²' + (t.sun_saved_min == null ? '.' : ', which saved about ' + num(t.sun_saved_min, 0) + ' min of heating (same-day effect only: the warmth the sun stores in the house shows up later and is not counted).')));
+
+    const p = j.pairs;
+    const sum = document.getElementById('sun-pairs-summary');
+    if (!p.ok) sum.append(waiting(p.message));
+    else {
+      sum.append(h('p', {}, 'On overcast days the heat pump ran ', ...N(p.values.runtime_diff_min, 0, 'min'), ' longer than on matching clear days.'),
+        h('p', { class: 'more' }, (p.intervals.runtime_diff_min ? '90% range ' + range(p.intervals.runtime_diff_min, 0) + ' min, ' : '') + 'across ' + p.n + ' pairs with about ' + num(p.values.sun_diff_kwh, 1) + ' kWh/m² less sun.'));
+      const rows = j.pair_rows.map(r => h('tr', {}, h('td', {}, r.clear), h('td', {}, num(r.clear_sun_kwh, 1)), h('td', {}, duration(r.clear_runtime_min)),
+        h('td', {}, r.cloudy), h('td', {}, num(r.cloudy_sun_kwh, 1)), h('td', {}, duration(r.cloudy_runtime_min)),
+        h('td', {}, Math.round(r.cloudy_runtime_min - r.clear_runtime_min) + ' min')));
+      document.getElementById('sun-pairs').append(h('table', { class: 'table' },
+        h('thead', {}, h('tr', {}, ...['Clear day', 'Sun kWh/m²', 'Runtime', 'Overcast day', 'Sun kWh/m²', 'Runtime', 'Difference'].map(c => h('th', {}, c)))),
+        h('tbody', {}, rows)));
+    }
+
+    const pr = j.profile;
+    const hasProfile = pr.clear && pr.cloudy;
+    text('sun-profile-note', hasProfile ? 'Mean runtime in each hour of the day (local time) on the clear and the overcast days of the pairs.' : '');
+    if (hasProfile) {
+      const hoursAxis = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0') + ':00');
+      chartIn('sun-profile').setOption({
+        animation: false, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 54, bottom: 30 },
+        xAxis: { type: 'category', data: hoursAxis }, yAxis: { type: 'value', name: 'min per hour', max: 60 },
+        series: [
+          { name: 'Clear days', type: 'line', color: C.sun, lineStyle: { width: 2.5 }, data: pr.clear },
+          { name: 'Overcast days', type: 'line', color: C.ink2, data: pr.cloudy },
+        ],
+      });
+    } else emptyChart('sun-profile');
+
+    const w = j.walls;
+    if (w.rows.length) {
+      text('sun-walls-note', 'Bars show ' + w.unit + (w.rows.some(r => r.lo != null) ? '; lines are 90% intervals.' : '.'));
+      chartIn('sun-walls').setOption({
+        animation: false, grid: { left: 52, right: 16, top: 30, bottom: 30 }, tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+        xAxis: { type: 'category', data: w.rows.map(r => r.label + ' (' + r.compass + ')') },
+        yAxis: { type: 'value', name: w.unit },
+        series: [
+          { name: 'Sun let in', type: 'bar', color: C.sun, barMaxWidth: 64, data: w.rows.map(r => r.value) },
+          ...(w.rows.some(r => r.lo != null) ? [{ name: '90% interval', type: 'custom', z: 5, data: w.rows.map((r, i) => [i, r.lo, r.hi]),
+            renderItem: (params, a) => { const x = a.coord([a.value(0), 0])[0], y0 = a.coord([0, a.value(1)])[1], y1 = a.coord([0, a.value(2)])[1];
+              return { type: 'group', children: [{ type: 'line', shape: { x1: x, y1: y0, x2: x, y2: y1 }, style: { stroke: C.ink, lineWidth: 2 } }] }; } }] : []),
+        ],
+      });
+    } else {
+      emptyChart('sun-walls');
+      document.getElementById('sun-walls-note').replaceWith(waiting(j.walls_reason || (s.ok ? 'the thermal model has no walls to report yet' : 'not enough data yet: ' + (s.refusal || 'the sun analysis has not run'))));
+    }
+
+    const o = j.overshoot_f;
+    const os = document.getElementById('sun-overshoot');
+    const side = v => num(Math.abs(v), 1) + ' °F ' + (v >= 0 ? 'above' : 'below');
+    os.append(o && o.clear != null && o.cloudy != null
+      ? h('p', {}, 'Between noon and 5 pm, with the heat off, the warmest reading was on average ', ...NT(num(Math.abs(o.clear), 1), '°F'), ' ' + (o.clear >= 0 ? 'above' : 'below') + ' the heating setting on clear days (' + o.n_clear + ' days), and ' + side(o.cloudy) + ' on overcast days (' + o.n_cloudy + ' days).')
+      : waiting('Not enough data yet: ' + (p.ok ? 'no idle afternoon hours on the paired days.' : 'there are no sunny and cloudy pairs to compare.')));
+  }
+
+  // ---- Humidity ------------------------------------------------------------------------------------
+  async function pageHumidity() {
+    const j = await api('/api/humidity');
+    const ax = j.air_exchange;
+    const answer = document.getElementById('hum-answer');
+    const t = j.trend;
+    if (!ax.ok) answer.replaceChildren(waiting(ax.message));
+    else {
+      const a = t.length > 1 ? t[0] : null, b = t.length > 1 ? t[t.length - 1] : null;
+      answer.replaceChildren(h('p', {}, 'The air-exchange index is ', ...N(ax.values.index, 0), ', where 100 is the first window measured.'),
+        h('p', { class: 'more' }, (range(ax.intervals.index, 0) ? '90% range ' + range(ax.intervals.index, 0) + ', ' : ''), gradeOf(ax), ', from ' + ax.n + ' days.'
+          + (a && b ? ' It went from ' + num(a.value, 0) + ' in ' + a.date.slice(0, 7) + ' to ' + num(b.value, 0) + ' in ' + b.date.slice(0, 7) + (a.lo != null && b.lo != null && !(b.hi < a.lo || b.lo > a.hi) ? '; the ranges overlap, so not a clear change yet.' : '.') : '')));
+    }
+    const holder = document.getElementById('hum-trend');
+    if (t.length) {
+      holder.append(h('div', { id: 'hum-trend-chart', class: 'figure short' }));
+      chartIn('hum-trend-chart').setOption({
+        animation: false, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 30, bottom: 30 },
+        xAxis: { type: 'category', data: t.map(p => p.date) }, yAxis: { type: 'value', scale: true },
+        series: [
+          { name: 'low', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, data: t.map(p => p.lo) },
+          { name: '90% range', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, areaStyle: { color: rgba(C.action, 0.15) }, data: t.map(p => p.lo != null && p.hi != null ? p.hi - p.lo : null) },
+          { name: 'Air-exchange index', type: 'line', color: C.action, data: t.map(p => p.value) },
+        ],
+      });
+    }
+
+    const sc = j.scatter;
+    text('hum-scatter-note', sc.dT.length ? 'Each dot is one cold heating day: indoor minus outdoor moisture (g/kg) against the indoor-outdoor temperature difference.' : '');
+    if (sc.dT.length) {
+      chartIn('hum-scatter').setOption({
+        animation: false, grid: { left: 52, right: 16, top: 36, bottom: 44 },
+        tooltip: { trigger: 'item', formatter: p => esc(p.data[2]) + '<br>' + p.data[0].toFixed(1) + ' °F, ' + p.data[1].toFixed(2) + ' g/kg' },
+        xAxis: { type: 'value', name: 'indoor − outdoor °F', scale: true, nameLocation: 'middle', nameGap: 26 },
+        yAxis: { type: 'value', name: 'moisture added, g/kg', scale: true },
+        series: [{ type: 'scatter', name: 'Days', color: C.action, data: sc.dT.map((x, i) => [x, sc.dW[i] * 1000, sc.dates[i]]) }],
+      });
+    } else {
+      emptyChart('hum-scatter');
+      document.getElementById('hum-scatter-note').replaceWith(waiting('Not enough data yet: the air-exchange fit needs more cold heating days with indoor humidity readings.'));
+    }
+
+    const ms = j.moisture_summer;
+    const cards = document.getElementById('hum-cards');
+    const comfort = j.comfort || [];
+    const last = comfort[0];
+    add(cards, last ? h('div', { class: 'answer' }, h('p', {}, 'In the last ' + last.days + ' days the air was humid (above 60%) for ', ...N(last.mould_risk_h, 0, 'h'), ' and dry (below 25%) for ' + num(last.dry_h, 0) + ' h.')) : null);
+    if (!ms.ok) cards.append(h('div', { class: 'details' }, h('h3', {}, 'Summer moisture'), waiting(ms.message)));
+    else {
+      const rows = [['indoor_w', 'Indoor moisture', 'g/kg', 1, 1000], ['outdoor_w', 'Outdoor moisture', 'g/kg', 1, 1000], ['high_rh_fraction', 'Cooling hours above 60% humidity', '%', 0, 100], ['indoor_rh_mean', 'Indoor humidity', '%', 0, 1]]
+        .filter(([k]) => ms.values[k] != null).map(([k, label, unit, d, f]) => { const iv = ms.intervals[k]; return fieldRow(label, ms.values[k] * f, unit, d, iv && iv[0] * f, iv && iv[1] * f); });
+      cards.append(h('div', { class: 'details' }, h('h3', {}, 'Summer moisture, ', gradeOf(ms), ', from ' + ms.n + ' days'), fieldTable(rows)));
+    }
+    const rows = comfort.map(c => h('tr', {}, h('td', {}, 'Last ' + c.days + ' days'), h('td', {}, num(c.mould_risk_h, 0) + ' h'),
+      h('td', {}, num(c.dry_h, 0) + ' h'), h('td', {}, c.indoor_dew_point_mean == null ? 'no readings' : num(c.indoor_dew_point_mean, 1) + ' °F')));
+    document.getElementById('hum-comfort').append(h('table', { class: 'table' }, h('thead', {}, h('tr', {}, h('th', {}, ''), h('th', {}, 'Humid (above 60%)'), h('th', {}, 'Dry (below 25%)'), h('th', {}, 'Mean indoor dew point'))), h('tbody', {}, rows)));
+  }
+
+  // ---- Cold weather ----------------------------------------------------------------------------------
+  async function pageCold() {
+    const j = await api('/api/cold');
+    const emp = j.empirical, phys = j.physical;
+    const best = phys.ok ? ['thermal model', phys] : emp.ok ? ['measured hours', emp] : null;
+    const answer = document.getElementById('cold-answer');
+    if (best) {
+      const r = best[1], iv = range(r.intervals.limit_f, 0);
+      answer.replaceChildren(h('p', {}, 'Down to about ', ...N(r.values.limit_f, 0, '°F'), '. Colder than that, the heat pump runs flat out and the house starts to cool.'),
+        h('p', { class: 'more' }, 'From the ' + best[0] + (iv ? ', 90% range ' + iv + ' °F' : '') + ', ', gradeOf(r), '.'
+          + (phys.ok && emp.ok ? ' The measured hours put it at ' + num(emp.values.limit_f, 0) + ' °F.' : '')));
+    } else answer.replaceChildren(waiting((phys.message || emp.message).replace(/\.?$/, '.') + ' The limit is worked out every night from heating hours in cold weather, so it appears after the first cold spell.'));
+    const t = j.tonight;
+    const marks = [];
+    if (phys.ok) marks.push({ temp: phys.values.limit_f, label: 'heat pump falls behind', kind: 'coldlimit' });
+    if (emp.ok) marks.push(phys.ok ? { temp: emp.values.limit_f, label: 'falls behind, measured', kind: 'custom' } : { temp: emp.values.limit_f, label: 'heat pump falls behind', kind: 'coldlimit' });
+    if (j.design_temp_f != null) marks.push({ temp: j.design_temp_f, label: 'design low', kind: 'design' });
+    if (t.ok) marks.push({ temp: t.low_f, label: 'tonight\'s low', kind: 'low' });
+    rail(marks);
+
+    const rows = [];
+    const lim = (label, r, key) => { if (r.ok && r.values[key] != null) { const iv = r.intervals[key]; rows.push(fieldRow(label, r.values[key], '°F', 0, iv && iv[0], iv && iv[1])); } };
+    lim('Limit from the hours lived through (sun-free heating hours, resampled by day)', emp, 'limit_f');
+    lim('Limit from the thermal model (no sun, night-time gains, usual setting)', phys, 'limit_f');
+    lim('The same with a 10 mph wind', phys, 'limit_wind10_f');
+    if (j.design_temp_f != null) rows.push(fieldRow('Design low: colder than this for only 1% of hours in a typical year', j.design_temp_f, '°F', 0));
+    const cc = document.getElementById('cold-cards');
+    if (rows.length) cc.append(fieldTable(rows).firstChild.parentNode);
+    if (best && !emp.ok) cc.append(waiting('Measured limit: ' + emp.message));
+    if (best && !phys.ok) cc.append(waiting('Thermal-model limit: ' + phys.message));
+    if (j.design_temp_f == null) cc.append(waiting('Design low: ' + (j.design_note || 'no typical year yet')));
+
+    const box = document.getElementById('cold-tonight');
+    const climit = best ? best[1].values.limit_f : null;
+    if (!t.ok) box.append(waiting(t.message));
+    else {
+      const verdict = climit == null ? null : t.low_f <= climit ? ['status-problem', 'Yes, it may be.'] : t.low_f <= climit + 5 ? ['status-caution', 'Possibly.'] : ['status-ok', 'No.'];
+      box.append(h('p', {}, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null, 'The forecast low is ', ...N(t.low_f, 0, '°F'), ' around ' + clock(Date.parse(t.at)) + '.'));
+      box.append(t.hold_h != null ? h('p', { class: 'more' }, 'With the heat off from the ' + num(t.setpoint_f, 0) + ' °F setting, the house would take about ' + num(t.hold_h, 1) + ' h to fall 10 °F at that temperature.')
+        : t.message ? waiting('Hold time: ' + t.message) : h('p', { class: 'more' }, 'With the heat off the house would not fall 10 °F within 72 hours at that temperature.'));
+    }
+
+    const sc = j.scatter;
+    text('cold-scatter-note', sc.points.length ? 'Each dot is one sun-free hour of heating (' + sc.points.length + ' shown): the share of the hour the heat pump ran, coloured by the outdoor temperature. The line runs through the busiest 10% of hours' + (sc.line ? ' and reaches 100% at ' + num(sc.line.limit_f, 0) + ' °F.' : '.') : '');
+    if (sc.points.length) {
+      const xs = sc.points.map(p => p[0]), lo = Math.min(...xs), hi = Math.max(...xs);
+      const series = [{ name: 'Hours', type: 'scatter', symbolSize: 5, color: C.warm, itemStyle: { opacity: 0.7 }, data: sc.points }];
+      if (sc.line) series.push({ name: 'Busiest 10% of hours', type: 'line', showSymbol: false, color: C.ink, lineStyle: { width: 2 },
+        data: [[lo, sc.line.intercept + sc.line.slope * lo], [hi, sc.line.intercept + sc.line.slope * hi]] });
+      chartIn('cold-scatter').setOption({
+        animation: false, grid: { left: 52, right: 16, top: 36, bottom: 44 }, tooltip: { trigger: 'item' },
+        visualMap: [thermalMap(0, 0)],
+        xAxis: { type: 'value', name: 'outdoor °F', scale: true, nameLocation: 'middle', nameGap: 26 },
+        yAxis: { type: 'value', name: 'share of the hour running', min: 0, max: 1.1 }, series,
+      });
+    } else {
+      emptyChart('cold-scatter');
+      document.getElementById('cold-scatter-note').replaceWith(waiting('Not enough data yet: no sun-free heating hours below the balance point in the last 90 days.'));
+    }
+
+    const f = j.forecast;
+    const fa = document.getElementById('cold-forecast-answer');
+    if (!f.ok) { fa.append(waiting(f.message)); emptyChart('cold-forecast'); return; }
+    const worst = f.days.reduce((a, d) => (d.max_deficit_f || 0) > (a ? a.max_deficit_f || 0 : -1) ? d : a, null);
+    const coldest = f.days.reduce((a, d) => !a || d.low_f < a.low_f ? d : a, null);
+    if (worst && worst.max_deficit_f > 0.5) fa.append(h('p', {}, h('span', { class: 'status-caution' }, 'A shortfall is possible.'), ' On ' + day(worst.date) + ' the house may fall ', ...N(worst.max_deficit_f, 1, '°F'), ' below the setting.'));
+    else fa.append(h('p', {}, h('span', { class: 'status-ok' }, 'No shortfall expected.'), coldest ? [' The coldest is ' + day(coldest.date) + ', down to ', ...N(coldest.low_f, 0, '°F'), '.'] : null));
+    text('cold-forecast-note', 'Simulated with the thermal model under last week\'s setpoints for the same hours. A shortfall right after a setpoint rise is a normal recovery and is not counted.');
+    const pts = key => f.rows.map(r => [wall(r.ts), r[key]]);
+    chartIn('cold-forecast').setOption({
+      animation: false, useUTC: true, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 52, top: 54, bottom: 30 },
+      visualMap: [thermalMap(0, 1)],
+      xAxis: { type: 'time' },
+      yAxis: [{ type: 'value', name: '°F', scale: true }, { type: 'value', name: 'min per hour', min: 0, max: 60, splitLine: { show: false } }],
+      series: [
+        { name: 'Outside', type: 'line', showSymbol: false, color: C.warm, lineStyle: { width: 2 }, data: pts('temp') },
+        { name: 'Indoor (simulated)', type: 'line', showSymbol: false, color: C.ink, data: pts('sim_indoor_f') },
+        { name: 'Setpoint', type: 'line', showSymbol: false, step: 'end', color: C.ink2, lineStyle: { type: 'dashed', width: 1.5 }, data: pts('setpoint_f') },
+        { name: 'Expected runtime', type: 'bar', yAxisIndex: 1, color: rgba(C.action, 0.35), data: pts('expected_min') },
+      ],
+    });
+    const rows2 = f.days.map(d => h('tr', {}, h('td', {}, day(d.date)), h('td', {}, num(d.low_f, 0) + ' to ' + num(d.high_f, 0) + ' °F'),
+      h('td', {}, d.expected_min == null ? '–' : duration(d.expected_min)), h('td', {}, duration(d.sim_min)),
+      h('td', {}, d.max_deficit_f > 0.5 ? num(d.max_deficit_f, 1) + ' °F' : 'none')));
+    document.getElementById('cold-days').append(h('table', { class: 'table' },
+      h('thead', {}, h('tr', {}, ...['Day', 'Outside', 'Expected runtime', 'Model runtime', 'Worst shortfall'].map(c => h('th', {}, c)))),
+      h('tbody', {}, rows2)));
+  }
+
+  const pages = { performance: pagePerformance, humidity: pageHumidity, now: pageNow, timeline: pageTimeline, days: pageDays, log: pageLog, health: pageHealth, settings: pageSettings };
+  pages.sun = pageSun;
+  pages.cold = pageCold;
+  if (pages[PAGE]) {
+    Promise.resolve(pages[PAGE]()).catch(err => showBanner({ level: 'error', text: 'This page failed to load: ' + err.message + '. Reload the page; if it keeps failing, the details are in the HVAC Insight log.' }));
+  }
+})();

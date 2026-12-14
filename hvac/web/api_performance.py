@@ -1,0 +1,367 @@
+"""House performance page: the baseline results (change-point models and whatever joins them later).
+
+``GET /api/performance`` returns the latest stored result per analysis kind as a card (values with
+intervals and a grade, or the human-readable reason the analysis refused), the daily points and fit
+lines for the runtime-vs-outdoor-temperature scatter, and a monthly trend per kind.
+
+Kinds are shown only once they are registered with the engine, so the page grows as later tasks add
+analyses (``rc_heat``, ``cp_heat_night``, ``normal_year``). Months are local months (`tz` setting).
+
+The thermal-model cards (``rc_heat`` / ``rc_cool``) also carry an ``rc`` block: UA, infiltration and internal
+gains in BTU/h when the fit was anchored to the rated capacities, else relative to the air's heat capacity
+together with the reason absolute values are unavailable; the delivered-heat curve ``q0 + q1 (To - 32)`` with a
+band; the chosen structure. ``model_overlay`` supplies the timeline's "model prediction" series.
+Read-only: nothing here touches the thermostat or the network.
+"""
+from __future__ import annotations
+
+import math
+import sqlite3
+
+import numpy as np
+import pandas as pd
+from fastapi import APIRouter, Request
+
+from hvac.analysis import engine, equipment
+from hvac.analysis import rc_model as rc
+from hvac.analysis.frames import load_days, secs
+from hvac.analysis.stats import AnalysisResult, _clean
+from hvac.weather.store import load_weather
+from hvac.web.app import db_session, epoch_ms, get_tz, now_utc, register_router, render_page, render_result
+
+router = APIRouter()
+
+SCATTER_DAYS = 90
+MAX_FIELDS = 4
+FIT_LINE_POINTS = 40
+_ORDER = ("cp_heat", "cp_cool", "cp_5p", "rc_heat", "rc_cool", "cp_heat_night", "normal_year")
+
+# kind -> (card title, [(value key, label, unit, digits)]); the first field is also the trend value.
+_SPEC: dict[str, tuple[str, list[tuple[str, str, str, int]]]] = {
+    "cp_heat": ("Heating baseline", [
+        ("heat_loss_index", "Heat-loss index", "min per °F-day", 1),
+        ("balance_point", "Balance point", "°F", 1),
+        ("wind_coef", "Wind effect", "min per mph·°F-day/24", 2),
+        ("sun_coef", "Sun effect", "min per kWh/m²", 1),
+    ]),
+    "cp_cool": ("Cooling baseline", [
+        ("heat_gain_index", "Heat-gain index", "min per °F-day", 1),
+        ("balance_point", "Balance point", "°F", 1),
+        ("wind_coef", "Wind effect", "min per mph·°F-day/24", 2),
+        ("sun_coef", "Sun effect", "min per kWh/m²", 1),
+    ]),
+    "cp_5p": ("Whole-year baseline", [
+        ("heat_slope", "Heating slope", "min per °F-day", 1),
+        ("heating_balance_point", "Heating balance point", "°F", 1),
+        ("cool_slope", "Cooling slope", "min per °F-day", 1),
+        ("cooling_balance_point", "Cooling balance point", "°F", 1),
+    ]),
+    "normal_year": ("Normal year", [
+        ("heating_hours", "Heating run time in a typical year", "hours", 0),
+        ("cooling_hours", "Cooling run time in a typical year", "hours", 0),
+        ("full_capacity_share", "Share of the year at full capacity", "of 8760 h", 3),
+        ("heating_hours_rc", "Heating run time, thermal model", "hours", 0),
+    ]),
+}
+_TITLES = {"rc_heat": "Thermal model (heating)", "rc_cool": "Thermal model (cooling)", "cp_heat_night": "Night-time heating baseline", "normal_year": "Normal year"}
+_TERM_COL = {"wind": "wind_mean", "sun": "sun_kwh", "snow": "snow_depth_mean", "setpoint": "setpoint_mean"}
+_SNOW_DEPTH_M = 0.01  # same threshold the model uses for "snow on the ground"
+
+
+def _kinds() -> list[str]:
+    known = [k for k in _ORDER if k in engine.ANALYSES]
+    return known + sorted(k for k in engine.ANALYSES if k not in _ORDER and k != "power")  # power has its own page
+
+
+def _fields(kind: str, result: AnalysisResult | None) -> list[dict]:
+    """The headline numbers of a card: a fixed list for the built-in kinds; otherwise the first few
+    values the result has."""
+    if kind in _RC_KINDS:
+        specs = [("tau_h", "Time constant", "hours", 1)]  # the rest is in the card's ``rc`` block
+    elif kind in _SPEC:
+        specs = _SPEC[kind][1]
+    else:
+        keys = [k for k, v in (result.values if result is not None and result.ok else {}).items() if v is not None]
+        specs = [(k, k.replace("_", " "), "", 2) for k in keys[:MAX_FIELDS]]
+    return [{"key": k, "label": label, "unit": unit, "digits": digits} for k, label, unit, digits in specs]
+
+
+def _title(kind: str) -> str:
+    return _SPEC[kind][0] if kind in _SPEC else _TITLES.get(kind, kind.replace("_", " "))
+
+
+# ---- thermal model (rc_heat / rc_cool) --------------------------------------------------------------------
+_RC_KINDS = ("rc_heat", "rc_cool")
+_STRUCTURE_LABELS = {
+    "1R1C": "one lumped air mass",
+    "2R2C": "air plus a heavy mass (walls, furniture)",
+    "2R2C_wind": "air plus a heavy mass, with wind-driven air leakage",
+}
+_PERIODS = ("night", "morning", "day", "evening")
+_CURVE_TO_F = np.linspace(0.0, 60.0, 25)
+MODEL_MAX_DAYS = 45  # the timeline's model prediction is only drawn for windows up to this long
+
+
+def _absolute_reason(why: str | None) -> str:
+    """Short, plain reason the absolute values are unavailable (the full sentence goes in ``reason_detail``)."""
+    low = (why or "").lower()
+    if "only anchored for heating" in low:
+        return "absolute values are only available for heating"
+    if "rated" in low and "settings" in low:
+        return "enter rated capacities in Settings"
+    if "continuous" in low and "run" in low:
+        return "need continuous runs below 25 °F"
+    if "not positive" in low:
+        return "the fitted heat output is not positive during cold runs"
+    return (why or "absolute values are not available yet").strip()
+
+
+def _bounds(result: AnalysisResult, key: str, scale: float = 1.0) -> dict:
+    lo, hi = result.intervals.get(key, (None, None))
+    return {"lo": None if lo is None else _clean(lo * scale), "hi": None if hi is None else _clean(hi * scale)}
+
+
+def _item(result: AnalysisResult, key: str, scale: float, label: str, unit: str, digits: int) -> dict | None:
+    v = result.values.get(key)
+    if v is None:
+        return None
+    return {"label": label, "value": _clean(v * scale), "unit": unit, "digits": digits} | _bounds(result, key, scale)
+
+
+def _delivered_curve(result: AnalysisResult, scale: float, unit: str) -> dict | None:
+    """q0 + q1 (To - 32) over 0-60 F. The band is the 90% interval of the line at each To, combining the intervals of
+    q0 (the output at 32 F) and q1 (its slope); they are fitted about 32 F, where they are nearly uncorrelated,
+    so they are combined as independent."""
+    v = result.values
+    q0, q1 = v.get("q0"), v.get("q1")
+    if q0 is None or q1 is None:
+        return None
+    h0 = _half_width(result, "q0")
+    h1 = _half_width(result, "q1")
+    d = _CURVE_TO_F - 32.0
+    q = (q0 + q1 * d) * scale
+    band = None if h0 is None or h1 is None else np.hypot(h0, h1 * d) * scale
+    pts = [[float(t), _clean(a), None if band is None else _clean(a - b), None if band is None else _clean(a + b)]
+           for t, a, b in zip(_CURVE_TO_F, q, band if band is not None else q)]
+    return {"unit": unit, "points": pts, "has_band": band is not None}
+
+
+def _half_width(result: AnalysisResult, key: str) -> float | None:
+    iv = result.intervals.get(key)
+    if iv is None or iv[0] is None or iv[1] is None:
+        return None
+    return (iv[1] - iv[0]) / 2.0
+
+
+def _rc_block(result: AnalysisResult | None) -> dict | None:
+    """What the thermal-model card shows beyond time constant: None until the model has been fitted."""
+    if result is None or not result.ok:
+        return None
+    d = result.details or {}
+    structure = d.get("structure")
+    absolute = "ca_btu_per_f" in result.values
+    if absolute:
+        ua = _item(result, "ua_btuh_per_f", 1.0, "Heat loss (UA)", "BTU/h per °F", 0)
+        inf = _item(result, "ua_inf_btuh_per_f_mph", 1.0, "Wind-driven air leakage", "BTU/h per °F per mph", 1)
+        gains = [g for p in _PERIODS if (g := _item(result, f"gain_btuh_{p}", 1.0, p, "BTU/h", 0))]
+        scale, unit = result.values["ca_btu_per_f"], "BTU/h"
+        reason = detail = None
+    else:
+        ua = _item(result, "k_ua", 1.0, "Heat loss (UA), relative", "per hour (UA / heat capacity of the air)", 3)
+        inf = _item(result, "k_inf", 1.0, "Wind-driven air leakage, relative", "per hour per mph", 4)
+        gains = [g for p in _PERIODS if (g := _item(result, f"g_{p}", 1.0, p, "°F per hour", 2))]
+        scale, unit = 1.0, "°F per hour (relative)"
+        detail = d.get("absolute") if isinstance(d.get("absolute"), str) else None
+        reason = _absolute_reason(detail)
+    if inf is not None and not result.values.get("k_inf"):
+        inf = None  # this structure has no wind term
+    return {
+        "structure": {"id": structure, "label": _STRUCTURE_LABELS.get(structure, str(structure)), "grade": result.grade},
+        "absolute": absolute, "reason": reason, "reason_detail": detail,
+        "ua": ua, "infiltration": inf, "gains": gains,
+        "delivered": _delivered_curve(result, scale, unit),
+    }
+
+
+# ---- timeline overlay: the model's one-step prediction ----------------------------------------------------
+def _onto(grid_index: pd.DatetimeIndex, x_index: pd.DatetimeIndex, pred: np.ndarray) -> np.ndarray:
+    """Linear interpolation of the 5-minute prediction onto the timeline grid; unknown stays unknown (no bridging)."""
+    out = np.full(len(grid_index), np.nan)
+    if len(pred) == 0 or len(grid_index) == 0:
+        return out
+    pos = (secs(grid_index) - secs(x_index)[0]) / rc.STEP.total_seconds()
+    i = np.floor(pos + 1e-9).astype(int)
+    frac = np.clip(pos - i, 0.0, 1.0)
+    ok = (i >= 0) & (i < len(pred))
+    v0 = np.full(len(grid_index), np.nan)
+    v1 = np.full(len(grid_index), np.nan)
+    v0[ok] = pred[i[ok]]
+    v1[ok] = pred[np.minimum(i[ok] + 1, len(pred) - 1)]
+    exact = ok & (frac < 1e-6)
+    out[exact] = v0[exact]
+    both = ok & ~exact & np.isfinite(v0) & np.isfinite(v1)
+    out[both] = v0[both] + frac[both] * (v1[both] - v0[both])
+    return out
+
+
+def model_overlay(conn, samples, gaps, grid_index, t0, t1, tz, now) -> tuple[dict, list | None]:
+    """(info, values): the stored thermal model's 1-step Kalman prediction of the indoor reading on the timeline
+    grid (null where the model has no prediction: gaps, the first point after one, a mode it was not fitted for)."""
+    fits: list[tuple[str, rc.RCFit]] = []
+    for kind in _RC_KINDS:
+        result = engine.latest(conn, kind)
+        fit_ = rc.fit_from_result(result, kind[3:]) if result is not None and result.ok else None
+        if fit_ is not None:
+            fits.append((kind[3:], fit_))
+    if not fits:
+        why = render_result(engine.latest(conn, "rc_heat"))["message"] or "not enough data yet: the thermal model has not been fitted"
+        return {"ok": False, "message": why}, None
+    days = (t1 - t0) / pd.Timedelta(days=1)
+    if days > MODEL_MAX_DAYS:
+        return {"ok": False, "message": f"the model prediction is drawn for windows of up to {MODEL_MAX_DAYS} days; this one is {days:.0f} days"}, None
+    wx = load_weather(conn, t0 - pd.Timedelta(hours=2), t1 + pd.Timedelta(hours=2), "5min")
+    combined = np.full(len(grid_index), np.nan)
+    for mode, fit_ in fits:
+        x = rc.build_inputs(samples, wx, t0, t1, tz, mode, gaps=gaps, known_until=samples.attrs.get("known_until"))
+        if len(x) == 0:
+            continue
+        mapped = _onto(grid_index, x.index, rc.predict_one_step(fit_, x))
+        combined = np.where(np.isfinite(combined), combined, mapped)
+    values = [None if not math.isfinite(v) else round(float(v), 2) for v in combined]
+    first = fits[0][1]
+    return {
+        "ok": True, "message": None, "modes": [m for m, _ in fits], "structure": first.structure,
+        "points": sum(v is not None for v in values),
+        "note": "each point is the model's forecast of the reading from the previous five minutes of data",
+    }, values
+
+
+# ---- scatter ---------------------------------------------------------------------------------------
+def _col(df: pd.DataFrame, name: str) -> pd.Series:
+    if name in df.columns:
+        return pd.to_numeric(df[name], errors="coerce").astype("float64")
+    return pd.Series(np.nan, index=df.index, dtype="float64")
+
+
+def _scatter_days(days: pd.DataFrame) -> list[dict]:
+    rows = []
+    for stamp, rec in days.iterrows():
+        out = rec.get("out_mean")
+        if out is None or pd.isna(out):
+            continue
+        reason = rec.get("excluded_reason")
+        rows.append({
+            "date": pd.Timestamp(stamp).date().isoformat(), "out_mean": float(out),
+            "runtime_heat_min": _clean(rec.get("runtime_heat_min")), "runtime_cool_min": _clean(rec.get("runtime_cool_min")),
+            "season": rec.get("season") if isinstance(rec.get("season"), str) else None,
+            "excluded": reason if isinstance(reason, str) and reason else None,
+        })
+    return rows
+
+
+def _fit_line(kind: str, result: AnalysisResult | None, days: pd.DataFrame) -> dict | None:
+    """The fitted model drawn over the days it was fitted to: the other terms (wind, sun, snow,
+    setpoint) are held at those days' averages, so the line passes through the middle of the cloud."""
+    if result is None or not result.ok or kind not in ("cp_heat", "cp_cool"):
+        return None
+    heat = kind == "cp_heat"
+    season = "heating" if heat else "cooling"
+    df = days[(days["season"] == season) & days["excluded_reason"].isna()] if {"season", "excluded_reason"} <= set(days.columns) else days.iloc[0:0]
+    out = _col(df, "out_mean").dropna()
+    v = result.values
+    tb, b0, slope = v.get("balance_point"), v.get("b0"), v.get("heat_loss_index" if heat else "heat_gain_index")
+    if len(out) < 2 or None in (tb, b0, slope) or out.max() <= out.min():
+        return None
+    xs = np.linspace(float(out.min()), float(out.max()), FIT_LINE_POINTS)
+    dd = np.maximum(0.0, (tb - xs) if heat else (xs - tb))
+    ys = b0 + slope * dd
+    terms = result.details.get("terms") or []
+    mean = lambda c: float(_col(df, c).mean())  # noqa: E731
+    if "wind" in terms and v.get("wind_coef") is not None:
+        ys = ys + v["wind_coef"] * mean("wind_mean") * dd / 24.0
+    if "sun" in terms and v.get("sun_coef") is not None:
+        ys = ys + v["sun_coef"] * mean("sun_kwh")
+    if "snow" in terms and v.get("snow_coef") is not None:
+        snow = _col(df, "snow_depth_mean").dropna()
+        ys = ys + v["snow_coef"] * (float((snow > _SNOW_DEPTH_M).mean()) if len(snow) else 0.0)
+    if "setpoint" in terms and v.get("setpoint_coef") is not None:
+        ys = ys + v["setpoint_coef"] * (mean("setpoint_mean") - float(result.details.get("setpoint_ref", 0.0)))
+    points = [[round(float(x), 1), round(float(y), 1)] for x, y in zip(xs, ys) if math.isfinite(y)]
+    return {"kind": kind, "season": season, "label": _title(kind), "points": points}
+
+
+# ---- trends ----------------------------------------------------------------------------------------
+# The trend to watch for an insulation change is the thermal model's UA: sun and wind enter it physically. The
+# change-point indexes absorb the season's sun into the slope (a sunny March looks like a better house), so their
+# trends carry that warning. (Final review D I6.)
+_SEASON_NOTE = "not corrected for the season's sun; compare the same months year to year"
+_TREND_SPEC: dict[str, tuple[str, str, str, str, bool]] = {
+    "rc_heat": ("k_ua", "Heat loss through the shell (UA, relative)", "per hour",
+                "From the thermal model, which accounts for sun and wind physically: the trend to watch for an "
+                "insulation or air-sealing change.", True),
+    "rc_cool": ("k_ua", "Heat gain through the shell (UA, relative)", "per hour",
+                "From the cooling thermal model, which accounts for sun physically.", False),
+}
+
+
+def _trend_info(kind: str, fields: list[dict]) -> dict | None:
+    if kind in _TREND_SPEC:
+        key, label, unit, note, headline = _TREND_SPEC[kind]
+        return {"key": key, "label": label, "unit": unit, "note": note, "headline": headline}
+    if not fields:
+        return None
+    f = fields[0]
+    note = f"Change-point baseline, {_SEASON_NOTE}." if kind.startswith("cp_") else None
+    return {"key": f["key"], "label": f["label"], "unit": f["unit"], "note": note, "headline": False}
+
+
+def _trend(conn: sqlite3.Connection, kind: str, key: str, tz) -> list[dict]:
+    """One point per local month: the last fitted window that ended in that month, from the rolling windows plus the
+    newest trailing one (``equipment.trend_history``: the overlapping nightly trailing windows are left out)."""
+    by_month: dict[str, dict] = {}
+    for _start, end, result in equipment.trend_history(conn, kind):
+        value = result.values.get(key) if result.ok else None
+        if pd.isna(end) or value is None:
+            continue
+        lo, hi = result.intervals.get(key, (None, None))
+        by_month[end.tz_convert(tz).strftime("%Y-%m")] = {  # history is oldest first, so the newest of a month wins
+            "window_end": epoch_ms(end), "date": end.tz_convert(tz).date().isoformat(),
+            "value": _clean(value), "lo": _clean(lo), "hi": _clean(hi), "grade": result.grade,
+        }
+    return list(by_month.values())
+
+
+# ---- the endpoint -------------------------------------------------------------------------------------
+def build_performance(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
+    tz = get_tz(conn)
+    days = load_days(conn, now - pd.Timedelta(days=SCATTER_DAYS), now)
+    cards, trends, trend_info, fit_lines = [], {}, {}, []
+    for kind in _kinds():
+        result = engine.latest(conn, kind)
+        fields = _fields(kind, result)
+        card = {"kind": kind, "title": _title(kind), "fields": fields, "result": render_result(result)}
+        if kind in _RC_KINDS:
+            card["rc"] = _rc_block(result)
+        cards.append(card)
+        info = _trend_info(kind, fields)
+        trend_info[kind] = info
+        trends[kind] = _trend(conn, kind, info["key"], tz) if info else []
+        line = _fit_line(kind, result, days)
+        if line is not None:
+            fit_lines.append(line)
+    return {"tz": tz.key, "cards": cards, "scatter": {"days": _scatter_days(days), "fit_lines": fit_lines}, "trends": trends,
+            "trend_info": trend_info}
+
+
+@router.get("/api/performance")
+def api_performance(request: Request):
+    with db_session(request) as conn:
+        return build_performance(conn, now_utc(request))
+
+
+@router.get("/performance", include_in_schema=False, name="page_performance")
+def page_performance(request: Request):
+    return render_page(request, "performance.html", "House performance")
+
+
+register_router(router, ("/performance", "Performance"))

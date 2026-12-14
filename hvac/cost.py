@@ -1,0 +1,111 @@
+"""Dollars from running hours: the price per kWh, the heat pump's power draw and the typical year's heating cost.
+
+A cost is given only when both a price (``hvac.tariff``) and a power draw exist. The power draw is the average of the
+power monitor's readings while the heat pump was heating, when there are enough of them; else it is worked out from the
+certified ratings and marked ``rough``. Backup (aux) heat is in neither: it draws far more and is not counted.
+"""
+from __future__ import annotations
+
+import sqlite3
+from datetime import date
+
+import numpy as np
+
+from hvac import config, tariff
+from hvac.analysis import engine
+
+MIN_RUNNING_MINUTES = 60           # this much measured heating before the monitor replaces the estimate
+LOOK_BACK_S = 400 * 86400
+BTUH_PER_WATT = 3.412142
+
+
+def _measured(conn: sqlite3.Connection) -> dict | None:
+    """Mean kW of the heat pump (plus the air handler at the same minutes) over minutes of heating without backup heat."""
+    rows = conn.execute(
+        "SELECT ts, circuit, watts FROM power WHERE circuit IN ('heat_pump', 'air_handler') AND watts IS NOT NULL "
+        "AND ts >= (SELECT COALESCE(MAX(ts), 0) FROM power) - ? ORDER BY ts", (LOOK_BACK_S,)).fetchall()
+    cycles = conn.execute("SELECT start_ts, end_ts FROM cycle WHERE mode = 'heat' AND COALESCE(aux, 0) = 0 "
+                          "AND end_ts IS NOT NULL ORDER BY start_ts").fetchall()
+    if not rows or not cycles:
+        return None
+    starts = np.array([c[0] for c in cycles], dtype="float64")
+    reach = np.maximum.accumulate(np.array([c[1] for c in cycles], dtype="float64"))
+    ts = np.array([r[0] for r in rows], dtype="float64")
+    at = np.searchsorted(starts, ts, side="right") - 1
+    heating = (at >= 0) & (ts < reach[np.clip(at, 0, None)])
+    minutes: dict[str, dict[int, list[float]]] = {"heat_pump": {}, "air_handler": {}}
+    for row, on in zip(rows, heating):
+        if on:
+            minutes[row[1]].setdefault(int(row[0]) // 60, []).append(float(row[2]))
+    outdoor = {m: sum(v) / len(v) for m, v in minutes["heat_pump"].items()}
+    if len(outdoor) < MIN_RUNNING_MINUTES:
+        return None
+    indoor = [sum(v) / len(v) for m, v in minutes["air_handler"].items() if m in outdoor]
+    watts = sum(outdoor.values()) / len(outdoor) + (sum(indoor) / len(indoor) if indoor else 0.0)
+    if watts <= 0:
+        return None
+    what = "outdoor unit and air handler" if indoor else "heat pump circuit only"
+    return {"kw": watts / 1000, "rough": False,
+            "source": f"measured by the power monitor over {len(outdoor) / 60:.0f} hours of heating ({what})"}
+
+
+def _rated(conn: sqlite3.Connection) -> dict | None:
+    b47, b5 = config.get_float(conn, "rated_btuh_47"), config.get_float(conn, "rated_btuh_5")
+    hspf2, cop5 = config.get_float(conn, "hspf2"), config.get_float(conn, "cop_5f")
+    if b47 and hspf2 and hspf2 > 0:
+        kw, how = b47 / hspf2 / 1000, f"{b47:,.0f} BTU/h at 47 °F divided by HSPF2 {hspf2:g}"
+    elif b5 and cop5 and cop5 > 0:
+        kw, how = b5 / (cop5 * BTUH_PER_WATT) / 1000, f"{b5:,.0f} BTU/h at 5 °F at a COP of {cop5:g}"
+    else:
+        return None
+    return {"kw": kw, "rough": True,
+            "source": f"a rough estimate from the certified rating: {how}. It assumes full output, and a variable-speed "
+                      "unit often runs lower"}
+
+
+def power_draw(conn: sqlite3.Connection) -> dict | None:
+    """``{"kw", "rough", "source"}`` while heating, or None."""
+    return _measured(conn) or _rated(conn)
+
+
+def price(conn: sqlite3.Connection, day: date) -> dict | None:
+    """``{"price", "source"}``: dollars per kWh on ``day`` and, in words, where the number came from."""
+    value, kind, period = tariff.price_with_source(conn, day)
+    if value is None:
+        return None
+    if kind == "setting":
+        source = "typed in Settings (electricity_price); no saved bill has a price"
+    else:
+        span = f"the bill for {period[0]} to {period[1]}"
+        source = f"{span}, which covers today" if kind == "bill" else f"{span}, the latest bill with a price"
+    return {"price": value, "source": source}
+
+
+def per_running_hour(conn: sqlite3.Connection, day: date) -> dict | None:
+    """Dollars for one hour of heating, or None without a price and a power draw."""
+    p, draw = price(conn, day), power_draw(conn)
+    if p is None or draw is None:
+        return None
+    return {"per_hour": draw["kw"] * p["price"], "price": p["price"], "kw": draw["kw"], "rough": draw["rough"]}
+
+
+def typical_year(conn: sqlite3.Connection, day: date) -> dict:
+    """What a typical year's heating would cost: ``{"ok": True, "dollars", "interval", "hours", "kwh", "rough"}`` or
+    ``{"ok": False, "reason"}``."""
+    p, draw = price(conn, day), power_draw(conn)
+    if p is None:
+        return {"ok": False, "reason": "there is no price per kWh yet; add an electric bill below"}
+    if draw is None:
+        return {"ok": False, "reason": "the heat pump's power draw is not known: look up its ratings on the Your heat pump "
+                                       "page, or connect a power monitor"}
+    result = engine.latest(conn, "normal_year")
+    if result is None or not result.ok:
+        why = (result.refusal if result is not None else None) or "the typical-year analysis has not run yet"
+        return {"ok": False, "reason": why}
+    hours = result.values.get("heating_hours")
+    if hours is None:
+        return {"ok": False, "reason": "the typical-year analysis has no heating hours"}
+    band = result.intervals.get("heating_hours")
+    per_hour = draw["kw"] * p["price"]
+    return {"ok": True, "dollars": hours * per_hour, "hours": hours, "kwh": hours * draw["kw"], "rough": draw["rough"],
+            "interval": None if not band else [band[0] * per_hour, band[1] * per_hour]}

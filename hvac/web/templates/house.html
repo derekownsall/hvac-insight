@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="/static/house.css">{% endblock %}
+{% block content %}
+<section id="house-locate">
+  <h1 class="ask">Where is your house?</h1>
+  <div id="house-where" class="answer"><p>Loading.</p></div>
+  <form id="house-find" class="house-form" autocomplete="off">
+    <label for="house-query">Street address, map link or coordinates</label>
+    <div class="house-row">
+      <input id="house-query" name="query" type="text" maxlength="300" spellcheck="false"
+             placeholder="123 Main Street, Exampleville, KY">
+      <button id="house-find-btn" type="submit" class="btn-primary">Find my house</button>
+    </div>
+    <p class="details house-consent">Looks up your address with OpenStreetMap; only the address or coordinates are sent.</p>
+  </form>
+  <div id="house-locate-msg" class="details" role="status"></div>
+  <ul id="house-candidates" class="house-candidates" hidden></ul>
+</section>
+
+<section id="house-pick">
+  <h2 class="ask">Which building is yours, and which side is the front?</h2>
+  <div id="house-walls-answer" class="answer"></div>
+  <div id="house-plan" class="figure house-plan" hidden></div>
+  <div id="house-pick-msg" class="details" role="status"></div>
+  <div id="house-fronts" class="house-fronts" hidden></div>
+  <div class="details">
+    <p id="house-pick-actions" class="house-row" hidden>
+      <button id="house-save" type="button" class="btn">Save this house</button>
+      <button id="house-save-location" type="button" class="btn">Save just the location</button>
+    </p>
+    <form id="house-manual" class="house-form" autocomplete="off">
+      <label for="house-bearing">Or enter which way the front of the house faces, in degrees (0 north, 90 east, 180 south, 270 west)</label>
+      <div class="house-row">
+        <input id="house-bearing" name="bearing" type="number" min="0" max="360" step="1" inputmode="numeric">
+        <button type="submit" class="btn">Use this direction</button>
+      </div>
+    </form>
+    <p>The four walls get their sun from the direction they really face. Building outlines © OpenStreetMap contributors.</p>
+    <p><button id="house-compass" type="button" class="btn small" hidden>Go back to plain compass walls</button></p>
+  </div>
+</section>
+
+<section id="house-horizon">
+  <h2 class="ask">Do hills block the low winter sun?</h2>
+  <div id="house-horizon-answer" class="answer"></div>
+  <div id="house-sky" class="figure house-sky" hidden></div>
+  <div class="details">
+    <p class="house-consent">Reads the hills around the house from the EU's PVGIS service; only the coordinates are sent.</p>
+    <p class="house-row">
+      <button id="house-horizon-btn" type="button" class="btn">Read the horizon</button>
+      <button id="house-horizon-clear" type="button" class="btn">Use a flat horizon</button>
+    </p>
+    <div id="house-horizon-msg" role="status"></div>
+    <p>While the sun is behind the hills the walls get only daylight from the sky, no direct sun. The curves are the sun's path on the shortest day, the equinox and the longest day. Times are in {{ tz }}.</p>
+  </div>
+</section>
+<script src="/static/house.js"></script>
+{% endblock %}

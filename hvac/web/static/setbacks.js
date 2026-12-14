@@ -1,0 +1,103 @@
+/* Setbacks page. Self-contained (the shared app.js is not touched); text goes in with textContent only. */
+'use strict';
+(function () {
+  const TZ = document.body.dataset.tz || 'UTC';
+  const stampFmt = new Intl.DateTimeFormat('en-US', { timeZone: TZ, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const h = (tag, attrs, ...kids) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) if (v != null && v !== false) e.setAttribute(k, v);
+    for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid.nodeType ? kid : String(kid));
+    return e;
+  };
+  const ok = v => typeof v === 'number' && isFinite(v);
+  const num = (v, d) => ok(v) ? v.toFixed(d).replace('-', '−') : '–';
+  const span = (cls, text) => h('span', { class: cls }, text);
+  const cap = s => s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+  const stamp = ms => ms == null ? '–' : stampFmt.format(ms);
+  const label = p => p === 'all' ? 'All presets' : (p === 'none' ? 'No preset' : 'Preset ' + p);
+  const bandLabel = b => b === 'all' ? 'all temperatures' : b + ' °F';
+
+  function cell(c, n) {
+    if (!c) return h('td', {}, '–');
+    if (!c.ok) return h('td', { class: 'l cell-refusal' }, cap(c.refusal || 'not enough data yet'));   // the reason itself: a phone has no hover
+    const iv = c.lo != null && c.hi != null ? h('span', { class: 'range' }, ' ' + num(c.lo, 1) + ' to ' + num(c.hi, 1)) : null;
+    return h('td', {}, num(c.pct, 1) + '%', iv, h('span', { class: 'range' }, ' n = ' + n));
+  }
+
+  // a range that is all below zero is a saving; one that straddles zero is not clearly one
+  const saves = c => c && c.ok && ok(c.pct) && c.hi != null && c.hi < 0;
+
+  function answer(j) {
+    const all = j.table.find(t => t.preset === 'all' && t.band === 'all') || {};
+    const m = all.measured, s = all.simulated;
+    const main = (m && m.ok && ok(m.pct)) ? ['measured', m] : (s && s.ok && ok(s.pct)) ? ['simulated', s] : null;
+    if (!main) {
+      const why = j.measured.message || j.simulated.message || 'not enough data yet: no setbacks have been analysed';
+      return [h('p', { class: 'waiting' }, cap(why) + '. The answer appears once enough setback days and ordinary days have been recorded; the nightly run checks again.')];
+    }
+    const [how, c] = main;
+    const less = c.pct <= 0;
+    const range = c.lo != null && c.hi != null ? ' (' + num(-c.hi, 0) + '–' + num(-c.lo, 0) + '%)' : '';
+    const other = how === 'measured' && s && s.ok && ok(s.pct) ? '; the thermal-model simulation says about ' + num(Math.abs(s.pct), 0) + '% ' + (s.pct <= 0 ? 'less' : 'more') : '';
+    const out = [h('p', { class: 'answer' }, less ? 'Yes: setbacks ' : 'No: setbacks ', how === 'measured' ? 'used about ' : 'are expected to use about ',
+      span('num', num(Math.abs(c.pct), 0)), span('unit', '%'), (less ? ' less' : ' more') + ' heating runtime on the days they ran' + (less ? range : '') + other + '.')];
+    if (!saves(c)) out.push(h('p', { class: 'status-caution' }, 'The range includes no saving at all, so this is not clearly different from zero yet.'));
+    return out;
+  }
+
+  function status(title, r, unit) {
+    return h('p', {}, h('b', {}, title + ': '), r.ok ? 'fitted on ' + r.n + ' ' + unit + '.' : h('span', { class: 'waiting' }, cap(r.message || 'not enough data yet') + '.'));
+  }
+
+  function advice(rows) {
+    const lines = [];
+    for (const t of rows) {
+      const s = t.simulated;
+      if (t.preset !== 'all' || t.band === 'all' || !s || !s.ok) continue;
+      if (s.hi != null && s.hi < 0) lines.push('At ' + bandLabel(t.band) + ' a setback is expected to save about ' + num(-s.pct, 0) + '% of heating runtime on those days.');
+      else lines.push('At ' + bandLabel(t.band) + ' the simulated saving is not clearly different from zero.');
+    }
+    return lines;
+  }
+
+  async function main() {
+    const r = await fetch('/api/setbacks');
+    if (!r.ok) throw new Error('the setback results could not be read (HTTP ' + r.status + ')');
+    const j = await r.json();
+    document.getElementById('sb-answer').replaceChildren(...answer(j));
+    const sameRefusal = !j.measured.ok && !j.simulated.ok && j.measured.message === j.simulated.message;   // already said in the answer
+    if (!sameRefusal) document.getElementById('sb-status').append(status('Measured', j.measured, 'heating days'), status('Simulated', j.simulated, 'setback events'));
+
+    const adv = document.getElementById('sb-advice');
+    adv.append(...advice(j.table).map(l => h('li', {}, l)));
+    adv.hidden = !adv.children.length;
+
+    const tbl = document.getElementById('sb-table');
+    if (!j.table.length) {
+      tbl.append(h('p', { class: 'waiting' }, 'No rows yet: the table fills in once setbacks have been recorded and analysed.'));
+    } else {
+      tbl.append(h('div', { class: 'table-scroll' }, h('table', { class: 'table' },
+        h('caption', {}, 'Change in heating runtime on setback days (90% range and number of days or events)'),
+        h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Preset'), h('th', { scope: 'col' }, 'Outdoor mean'), h('th', { scope: 'col' }, 'Measured'), h('th', { scope: 'col' }, 'Simulated'))),
+        h('tbody', {}, j.table.map(t => h('tr', {}, h('th', { scope: 'row' }, label(t.preset)), h('td', { class: 'l' }, bandLabel(t.band)),
+          cell(t.measured, t.measured ? t.measured.n_setback + ' setback / ' + t.measured.n_other + ' other days' : ''),
+          cell(t.simulated, t.simulated ? t.simulated.n + ' events' : '')))))));
+    }
+
+    const ev = document.getElementById('sb-events');
+    if (!j.events.length) {
+      ev.append(h('p', { class: 'waiting' }, 'None yet: no heating setpoint drop of 2 °F or more lasting an hour has been recorded in the last 120 days. Setbacks show here the day after one happens.'));
+    } else {
+      ev.append(h('div', { class: 'table-scroll' }, h('table', { class: 'table' },
+        h('caption', {}, 'The most recent setbacks, newest first'),
+        h('thead', {}, h('tr', {}, ['Start', 'End', 'Hours', 'From °F', 'To °F', 'Preset', 'Back at setpoint after', 'Recovery °F/h'].map(x => h('th', { scope: 'col' }, x)))),
+        h('tbody', {}, j.events.map(e => h('tr', {}, h('th', { scope: 'row' }, stamp(e.start)), h('td', {}, stamp(e.end)), h('td', {}, num(e.hours, 1)),
+          h('td', {}, num(e.from_sp, 0)), h('td', {}, num(e.to_sp, 0)), h('td', { class: 'l' }, label(e.preset)),
+          h('td', {}, e.recovery_min == null ? 'not seen' : Math.round(e.recovery_min) + ' min'),
+          h('td', {}, num(e.recovery_rate_f_per_h, 1))))))));
+    }
+  }
+  main().catch(err => {
+    document.getElementById('sb-answer').replaceChildren(h('p', { class: 'status-problem' }, 'This page could not load: ' + err.message + '. Reload the page to try again.'));
+  });
+})();

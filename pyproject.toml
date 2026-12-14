@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hvac-insight"
+version = "0.1.0"
+description = "Read-only thermostat and weather analytics"
+requires-python = ">=3.13"
+dependencies = [
+    "aiohttp>=3.10",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "jinja2>=3.1",
+    "python-multipart>=0.0.9",
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "pandas>=2.2",
+    "statsmodels>=0.14.4",
+    "pvlib>=0.11",
+    "tzdata>=2024.1",
+    "httpx>=0.27",
+    "pypdf>=5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "httpx2>=0.1",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.setuptools.packages.find]
+include = ["hvac*"]
+
+[tool.setuptools.package-data]
+hvac = ["web/templates/*.html", "web/static/*"]
+
+[tool.pytest.ini_options]
+addopts = "-m 'not live'"
+filterwarnings = ["error"]
+markers = [
+    "live: needs the real cloud; skipped by default",
+    "slow: runs the whole pipeline; included by default (deselect with -m 'not slow')",
+]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

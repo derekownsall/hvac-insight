@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h1 class="ask">What happened, hour by hour?</h1>
+  <div id="tl-answer" class="answer"><p>Loading the readings.</p></div>
+  <div class="controls">
+    <span id="tl-ranges" class="seg" role="group" aria-label="How far back"></span>
+    <label>From <input type="date" id="tl-start"></label>
+    <label>to <input type="date" id="tl-end"></label>
+    <button id="tl-apply" type="button" class="btn">Show these dates</button>
+    <label title="The fitted thermal model's one-step prediction of the indoor reading (windows up to 45 days)"><input type="checkbox" id="tl-model"> Show the model's prediction</label>
+  </div>
+  <div id="tl-chart" class="figure tall"></div>
+  <div class="details">
+    <p id="tl-note"></p>
+    <p>Orange bands: heat running. Blue bands: cooling. Shaded: night. Grey: no data. Green: tagged days; paler green: suggested tags (windows open, fireplace or heater, power outage, unusual runtime) that wait for you to accept or dismiss on the <a href="/days">Days</a> page. Dashed lines: house-log entries. The outside line is coloured on the same scale as the rail. The model line, when shown, is what the thermal model expected indoors five minutes ahead.</p>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,99 @@
+"""Start HVAC Insight when the user signs in (Windows Scheduled Task "HVAC Insight").
+
+Nothing here runs unless the user types `python -m hvac install-startup`.
+"""
+from __future__ import annotations
+
+import getpass
+import os
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+TASK_NAME = "HVAC Insight"
+
+_XML = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>HVAC Insight: records the thermostat and weather, serves the dashboard.</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{command}</Command><Arguments>-m hvac run</Arguments><WorkingDirectory>{workdir}</WorkingDirectory></Exec>
+  </Actions>
+</Task>
+"""
+
+
+class AutostartError(RuntimeError):
+    pass
+
+
+def build_task_xml(python: str | Path, workdir: str | Path, user: str) -> str:
+    return _XML.format(user=escape(user), command=escape(str(python)), workdir=escape(str(workdir)))
+
+
+def _schtasks(cmd: list[str]) -> tuple[int, str]:
+    done = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return done.returncode, (done.stdout + done.stderr).strip()
+
+
+def _default_python() -> Path:
+    """pythonw.exe (no console window) next to the running interpreter, else the interpreter."""
+    exe = Path(sys.executable)
+    windowless = exe.with_name("pythonw.exe")
+    return windowless if windowless.exists() else exe
+
+
+def _default_user() -> str:
+    domain = os.environ.get("USERDOMAIN")
+    return f"{domain}\\{getpass.getuser()}" if domain else getpass.getuser()
+
+
+def install(
+    run: Callable[[list[str]], tuple[int, str]] = _schtasks,
+    workdir: Path | None = None,
+    python: Path | None = None,
+    user: str | None = None,
+    tmp_dir: Path | None = None,
+) -> str:
+    """Register (or replace) the logon task for the current user. Raises AutostartError."""
+    workdir = Path(workdir) if workdir else Path(__file__).resolve().parent.parent
+    python = Path(python) if python else _default_python()
+    xml = build_task_xml(python, workdir, user or _default_user())
+    fd, name = tempfile.mkstemp(suffix=".xml", dir=tmp_dir)
+    os.close(fd)
+    path = Path(name)
+    try:
+        path.write_text(xml, encoding="utf-16")  # schtasks wants UTF-16 with a BOM
+        code, out = run(["schtasks", "/Create", "/TN", TASK_NAME, "/XML", str(path), "/F"])
+    finally:
+        path.unlink(missing_ok=True)
+    if code != 0:
+        raise AutostartError(f"could not create the scheduled task: {out}")
+    return (
+        f'Scheduled task "{TASK_NAME}" registered: runs `{python} -m hvac run` in {workdir} '
+        "when you sign in; restarts up to 3 times, 1 minute apart, if it fails."
+    )
+
+
+def remove(run: Callable[[list[str]], tuple[int, str]] = _schtasks) -> str:
+    code, out = run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"])
+    if code != 0:
+        raise AutostartError(f"could not remove the scheduled task: {out}")
+    return f'Scheduled task "{TASK_NAME}" removed.'

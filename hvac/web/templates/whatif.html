@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="/static/tools.css">{% endblock %}
+{% block content %}
+<div class="tools">
+<section aria-labelledby="wi-ask">
+  <h1 class="ask" id="wi-ask">What would a change to the house do?</h1>
+  <p class="lede">Try a change and see what it would do over a typical weather year. These are estimates from the fitted thermal model, not measurements, and nothing here is sent to the thermostat. Dates are in {{ tz }}.</p>
+  <div id="wi-status"></div>
+  <h2 class="tool-form-title" id="wi-presets-title">Try a common change</h2>
+  <div id="wi-presets" class="tool-buttons" role="group" aria-labelledby="wi-presets-title"></div>
+  <fieldset class="tool-fieldset">
+    <legend>Or set each change yourself</legend>
+    <p class="hint">A negative number means less: −15% heat loss is better insulation.</p>
+    <div id="wi-sliders" class="wi-sliders"></div>
+  </fieldset>
+  <fieldset class="tool-fieldset wi-setpoints">
+    <legend>Setpoints to simulate</legend>
+    <label for="wi-heat-sp">Heating setpoint (°F)</label> <input id="wi-heat-sp" type="number" min="40" max="90" step="1" inputmode="numeric">
+    <label for="wi-cool-sp">Cooling setpoint (°F)</label> <input id="wi-cool-sp" type="number" min="40" max="90" step="1" inputmode="numeric">
+  </fieldset>
+  <p class="tool-actions"><button id="wi-run" type="button" class="btn btn-primary">Run what-if</button> <button id="wi-reset" type="button" class="btn">Set all changes back to zero</button></p>
+  <p id="wi-busy" class="waiting" role="status"></p>
+</section>
+<section aria-labelledby="wi-results-ask">
+  <h2 class="ask" id="wi-results-ask">What would it change?</h2>
+  <div id="wi-results" aria-live="polite"><p class="waiting">No results yet. Pick a common change or move a slider, then run the what-if; it takes about a minute.</p></div>
+  <div id="wi-note" class="details"></div>
+</section>
+</div>
+<script src="/static/costs.js" defer></script>
+<script src="/static/whatif.js" defer></script>
+{% endblock %}

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h1 class="ask">How much does the sun help?</h1>
+  <div id="sun-answer" class="answer"><p>Loading.</p></div>
+  <div id="sun-cards" class="details"></div>
+</section>
+<section>
+  <h2 class="ask">How do sunny and cloudy days compare?</h2>
+  <div id="sun-pairs-summary" class="answer"></div>
+  <div id="sun-profile" class="figure"></div>
+  <p id="sun-profile-note" class="details"></p>
+  <p class="details">Each clear day (sunniest 30% of its month) is set next to the nearest overcast day (dullest 30%) that was within 3 °F outdoors.</p>
+  <div id="sun-pairs" class="scroll details"></div>
+</section>
+<section>
+  <h2 class="ask">Which walls let the sun in?</h2>
+  <div id="sun-walls" class="figure short"></div>
+  <p id="sun-walls-note" class="details"></p>
+  <p class="details">From the thermal model; only walls it can pin down are shown. Walls are named from inside looking out of the front; set which way the front faces in <a href="/settings">Settings</a>.</p>
+</section>
+<section>
+  <h2 class="ask">Does the sun overheat the afternoon?</h2>
+  <div id="sun-overshoot" class="answer"></div>
+</section>
+{% endblock %}

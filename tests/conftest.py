@@ -1,0 +1,48 @@
+import pytest
+
+from hvac import db
+
+
+@pytest.fixture
+def conn(tmp_path):
+    c = db.connect(tmp_path / "test.sqlite3")
+    yield c
+    c.close()
+
+
+@pytest.fixture(autouse=True)
+def _close_opened_connections(monkeypatch):
+    """Close every database a test opens through db.connect, so none is left to the garbage collector."""
+    real_connect = db.connect
+    opened = []
+
+    def tracked(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(db, "connect", tracked)
+    yield
+    for connection in opened:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _stub_slow_thermal_fits(request):
+    """The grey-box fits (rc_heat / rc_cool) take minutes on 30-day windows; every module that runs the whole
+    engine over long synthetic histories (some in module-scoped fixtures) gets a quick refusal instead.
+    tests/test_rc_model.py runs the real ones."""
+    if request.module.__name__.endswith("test_rc_model"):
+        yield
+        return
+    from hvac.analysis import engine
+    from hvac.analysis.stats import AnalysisResult
+
+    patch = pytest.MonkeyPatch()
+    for kind in ("rc_heat", "rc_cool"):
+        patch.setitem(engine.ANALYSES, kind, lambda inp, kind=kind: AnalysisResult.refuse(kind, "thermal model not run in this test"))
+    yield
+    patch.undo()

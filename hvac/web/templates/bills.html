@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="/static/bills.css">{% endblock %}
+{% block content %}
+<section class="bl-section">
+  <h1 class="ask">What does electricity cost here?</h1>
+  <p id="bl-answer" class="answer" aria-live="polite"></p>
+  <p id="bl-source" class="more"></p>
+</section>
+<section class="bl-section">
+  <h2 class="ask">What would a year of heating cost?</h2>
+  <div id="bl-cost" aria-live="polite"></div>
+</section>
+<section class="bl-section">
+  <h2 class="ask">Add an electric bill</h2>
+  <p class="details">Choose the PDF from your utility and the numbers below are filled in for you to check. The file is read on this computer, sent nowhere and not kept: only the numbers you save are stored, never your name, address or account number. No PDF? Type the numbers in.</p>
+  <div class="bl-upload">
+    <label for="bl-file">Bill (PDF, up to 10 MB)</label>
+    <input id="bl-file" type="file" accept="application/pdf,.pdf">
+  </div>
+  <p id="bl-read-msg" class="details" role="status"></p>
+  <ul id="bl-notes" class="bl-notes" hidden></ul>
+  <form id="bl-form" autocomplete="off">
+    <div class="bl-fields">
+      <div><label for="bl-start_date">Service starts</label><input id="bl-start_date" name="start_date" type="date" required><p class="bl-line" data-for="start_date"></p></div>
+      <div><label for="bl-end_date">Service ends</label><input id="bl-end_date" name="end_date" type="date" required><p class="bl-line" data-for="end_date"></p></div>
+      <div><label for="bl-kwh">Electricity used (kWh)</label><input id="bl-kwh" name="kwh" type="number" step="any" min="0" inputmode="decimal"><p class="bl-line" data-for="kwh"></p></div>
+      <div><label for="bl-total">Total for this period ($)</label><input id="bl-total" name="total" type="number" step="0.01" inputmode="decimal"><p class="bl-line" data-for="total"></p></div>
+      <div><label for="bl-energy_charges">Usage charges ($)</label><input id="bl-energy_charges" name="energy_charges" type="number" step="0.01" inputmode="decimal"><p class="bl-line" data-for="energy_charges"></p></div>
+      <div><label for="bl-fixed_charges">Fixed charges ($)</label><input id="bl-fixed_charges" name="fixed_charges" type="number" step="0.01" inputmode="decimal"><p class="bl-line" data-for="fixed_charges"></p></div>
+      <div><label for="bl-price_per_kwh">Price per kWh ($)</label><input id="bl-price_per_kwh" name="price_per_kwh" type="number" step="0.00001" min="0.001" max="5" inputmode="decimal"><p class="bl-line" data-for="price_per_kwh"></p></div>
+    </div>
+    <p class="hint">The price is what one more kWh costs: the usage charges and their share of the taxes, divided by the kWh. The customer charge is left out because using less does not lower it. Left empty, it is the usage charges divided by the kWh.</p>
+    <p class="bl-actions"><button type="submit" class="btn btn-primary">Save this bill</button> <button type="reset" class="btn">Clear</button></p>
+  </form>
+  <p id="bl-save-msg" class="details" role="status"></p>
+</section>
+<section class="bl-section">
+  <h2 class="ask">Which bills are saved?</h2>
+  <div id="bl-list"></div>
+</section>
+<section class="bl-section">
+  <h2 class="ask">How much electricity went with how much heating?</h2>
+  <div id="bl-usage"></div>
+</section>
+<script src="/static/bills.js"></script>
+{% endblock %}

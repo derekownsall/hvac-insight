@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h1 class="ask">Is the house leaking less air?</h1>
+  <div id="hum-answer" class="answer"><p>Loading.</p></div>
+  <div id="hum-trend"></div>
+  <p class="details">Winter indoor moisture is a clue to air leakage: 100 is the first window the app measured, and lower means less air exchange for the same moisture from cooking, showers and people. It assumes those stay similar, so only a clear change counts. Days with data gaps, a configuration change or an accepted tag are left out; days are in {{ tz }}.</p>
+</section>
+<section>
+  <h2 class="ask">How much moisture does the house add?</h2>
+  <div id="hum-scatter" class="figure"></div>
+  <p id="hum-scatter-note" class="details"></p>
+</section>
+<section>
+  <h2 class="ask">Is the air too humid or too dry?</h2>
+  <div id="hum-cards"></div>
+  <div id="hum-comfort" class="scroll"></div>
+</section>
+{% endblock %}

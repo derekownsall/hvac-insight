@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="/static/tools.css">{% endblock %}
+{% block content %}
+<div class="tools">
+<section aria-labelledby="eq-ask">
+  <h1 class="ask" id="eq-ask">Is the heat pump delivering what it used to?</h1>
+  <div id="eq-status" aria-live="polite"><p class="waiting">Loading the equipment checks…</p></div>
+  <div id="eq-alarms"></div>
+  <p class="lede">Three signs, none of them a diagnosis: how fast the house recovers after a setback, how much heat the fitted thermal model says the heat pump delivers, and how it cycles. Days and weeks are in {{ tz }}. Dashed lines on the charts are filter changes and maintenance from the house log.</p>
+</section>
+<section aria-labelledby="eq-recovery-ask">
+  <h2 class="ask" id="eq-recovery-ask">Does the house warm back up as fast after a setback?</h2>
+  <div id="eq-recovery"></div>
+  <p class="details">Weekly mean °F per hour the house gains between the setpoint rising and the reading reaching it, adjusted to 30 °F outdoors and no sun. A sustained fall is worth a look at the filter and the outdoor coil.</p>
+</section>
+<section aria-labelledby="eq-capacity-ask">
+  <h2 class="ask" id="eq-capacity-ask">Is it putting out as much heat?</h2>
+  <div id="eq-capacity"></div>
+  <p class="details">From the thermal model, in °F per hour of the house's air heat capacity (a relative measure), at 17 °F and 47 °F outdoors with 90% ranges. One point per model window, roughly one a month.</p>
+</section>
+<section aria-labelledby="eq-cycles-ask">
+  <h2 class="ask" id="eq-cycles-ask">Is it cycling normally?</h2>
+  <div id="eq-cycles"></div>
+</section>
+<section aria-labelledby="eq-defrost-ask">
+  <h2 class="ask" id="eq-defrost-ask">Are there signs of frost on the outdoor unit?</h2>
+  <div id="eq-defrost"></div>
+</section>
+</div>
+<script src="/static/equipment.js" defer></script>
+{% endblock %}

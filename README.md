@@ -1,0 +1,117 @@
+# HVAC Insight
+
+**Find out how much heat your house really loses, and whether the things you fix make a difference.**
+
+HVAC Insight records your thermostat and the local weather on your own computer, then answers questions in plain
+language: How much heating does the house need? Did the air sealing help? Will the heat pump keep up tonight? What is
+it costing? It only reads. It never sends a command to your thermostat.
+
+![The Now page, on example data](docs/screenshots/now.jpg)
+
+<sub>All screenshots use simulated example data.</sub>
+
+## What it tells you
+
+- **Heat loss**, adjusted for outdoor temperature, sun, wind and your setpoints, with honest ranges
+- **Before and after**: whether an improvement changed anything, and by how much
+- **Sun**: what the windows give you, using your house's real wall directions and the hills around it
+- **Equipment**: how the heat pump is holding up, and the temperature where it stops keeping up
+- **What-if**: what air sealing, insulation or a different schedule might save
+- **Cost**: from your electric bill or a power monitor
+- **Phone alerts** (optional, through [ntfy](https://ntfy.sh)) when something looks wrong
+
+Each answer says how sure it is. Early estimates appear after 5 usable heating days; full results after 21.
+
+![How much heat the house loses](docs/screenshots/performance.jpg)
+
+## What you can connect
+
+| | Options |
+| --- | --- |
+| Thermostat | MRCOOL / SmartHVAC cloud, **Home Assistant** (most brands), or CSV files (including ecobee reports) |
+| Power monitor (optional) | Home Assistant power sensors, or a Shelly on your network |
+| Electric bills (optional) | upload the PDF; it is read on your computer and sent nowhere |
+
+Heat pumps certified by ENERGY STAR can be looked up by model number, which fills in their capacity and efficiency
+ratings for you.
+
+![Choosing your connections](docs/screenshots/setup.jpg)
+
+## Quick start
+
+You need [Python 3.13 or newer](https://www.python.org/downloads/) and [Git](https://git-scm.com/downloads).
+
+**Windows (PowerShell)**
+
+```powershell
+git clone https://github.com/derekownsall/hvac-insight.git
+cd hvac-insight
+python -m venv .venv
+.venv\Scripts\pip install -e .
+.venv\Scripts\python -m hvac run
+```
+
+**macOS or Linux** (not yet tried; reports welcome)
+
+```sh
+git clone https://github.com/derekownsall/hvac-insight.git
+cd hvac-insight
+python3 -m venv .venv
+.venv/bin/pip install -e .
+.venv/bin/python -m hvac run
+```
+
+**Docker** (not yet tried): `docker compose up -d`
+
+Then open <http://localhost:8765> and:
+
+1. **Setup**: choose your thermostat. For MRCOOL / SmartHVAC, first sign in once from a terminal with
+   `python -m hvac login` (use the same `.venv` Python as above). The password is not saved.
+2. **Settings**: enter your latitude, longitude and time zone. MRCOOL users get the location automatically; check the time zone.
+3. **Your house** and **Your heat pump**: optional, a few minutes, and the answers get better.
+4. Leave it running. For typical-year figures, run `python -m hvac weather normals` once.
+
+Step-by-step help for each connection is in [docs/connections.md](docs/connections.md).
+
+### Start automatically on Windows
+
+```powershell
+.venv\Scripts\python -m hvac install-startup
+```
+
+Add `--remove` to undo it.
+
+## Power and cost
+
+With a power monitor, you see the energy actually used, what it cost, and how hard a variable-speed compressor works.
+
+![Measured electricity and cost](docs/screenshots/power.jpg)
+
+## What has and has not been tried
+
+- **Tried on real equipment:** the MRCOOL / SmartHVAC connection, with one MST04 thermostat.
+- **Tested only against simulated data:** Home Assistant, Shelly, CSV import, the power analysis and the bill reader.
+  If something breaks, please [open an issue](https://github.com/derekownsall/hvac-insight/issues).
+- The **MRCOOL / SmartHVAC connection is unofficial** and may stop working at any time.
+- This project is not affiliated with or endorsed by MRCOOL or any other company named here.
+
+## Privacy
+
+Your data stays in the project's `data` folder on your computer. The app contacts your thermostat or Home Assistant,
+Open-Meteo for weather (your location rounded to about 1 km), and, only when you press the button for it,
+OpenStreetMap (your address or location), the EU's PVGIS service (your location) and ENERGY STAR (a model number).
+Phone alerts go through ntfy if you turn them on.
+
+The dashboard has **no login**, so by default it only answers on the computer it runs on. Do not expose it to the
+internet.
+
+## More
+
+- [Running it day to day](docs/operations.md): backups, a home server, alerts, known limits
+- [Design](docs/design.md): how the analyses work
+- [Contributing](CONTRIBUTING.md): adding your thermostat brand, running the tests
+
+## License
+
+MIT. See [LICENSE](LICENSE). Provided as is, without warranty. Ask a qualified technician before acting on anything
+that involves your equipment or your electrical panel.

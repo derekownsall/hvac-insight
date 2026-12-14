@@ -1,0 +1,25 @@
+/* "Your heat pump" page only. Uses the redesign's tokens when present, the current ones otherwise. */
+.hp-section { max-width: 72rem; margin-bottom: 2rem; }
+.hp-section .answer { font-size: 1.25rem; max-width: 72ch; }
+.hp-section .details { color: var(--ink-2, var(--muted, #5B6878)); max-width: 72ch; }
+.hp-table, .hp-picker { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.hp-table th[scope="row"], .hp-left { text-align: left; white-space: normal; }
+.hp-table td.hp-meaning { text-align: left; white-space: normal; max-width: 52ch; color: var(--ink-2, var(--muted, #5B6878)); }
+.hp-table td.num, .hp-picker td.num { text-align: right; white-space: nowrap; }
+.hp-table thead th, .hp-picker thead th { text-align: left; font-weight: 600; }
+.hp-form label { display: block; margin-bottom: .3rem; }
+.hp-row { display: flex; gap: .5rem; flex-wrap: wrap; }
+.hp-row input { flex: 1 1 18rem; max-width: 26rem; font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+.hp-scroll { overflow-x: auto; max-height: 28rem; overflow-y: auto; }
+.hp-picker label { cursor: pointer; }
+.hp-picker tr:has(input:checked) { background: color-mix(in srgb, var(--action, #2F6FA6) 10%, transparent); }
+.hp-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+#hp-msg.status-ok { color: var(--ok, #2E7D4F); }
+#hp-msg.status-problem, #hp-answer.status-problem { color: var(--problem, #B3261E); }
+@media (max-width: 600px) {
+  .hp-table td.hp-meaning { max-width: none; }
+  .hp-table, .hp-table tbody, .hp-table tr, .hp-table th, .hp-table td { display: block; }
+  .hp-table thead { display: none; }
+  .hp-table tr { padding: .4rem 0; border-bottom: 1px solid var(--rule, var(--line, #CBD3DC)); }
+  .hp-table td, .hp-table th[scope="row"] { border: 0; padding: .1rem 0; text-align: left; }
+}

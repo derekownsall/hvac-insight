@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="/static/tools.css">{% endblock %}
+{% block content %}
+<div class="tools">
+<section aria-labelledby="cmp-ask">
+  <h1 class="ask" id="cmp-ask">Did the work on the house cut heating?</h1>
+  <p class="lede">Pick a house-log entry, such as the day of the air sealing, or two date ranges. The app works out what the days after would have needed with the house as it was before, in the same weather, and compares that with what really happened. Days with data gaps, a tag you accepted or a thermostat configuration change are left out. Dates are in {{ tz }}. This reads stored data only and never touches the thermostat.</p>
+  <div class="tool-forms">
+    <form id="cmp-log" class="tool-form">
+      <h2 class="tool-form-title">Around a house-log entry</h2>
+      <label for="cmp-entry">Entry</label>
+      <select id="cmp-entry"></select>
+      <label for="cmp-each">Days to compare on each side</label>
+      <input id="cmp-each" type="number" min="1" max="365" value="60" inputmode="numeric">
+      <p id="cmp-log-hint" class="waiting" hidden>There are no house-log entries yet. Add one on the <a href="/log">House log</a> page (for example the day of the air sealing), then come back to compare around it.</p>
+      <button type="submit" class="btn btn-primary">Compare around this entry</button>
+    </form>
+    <form id="cmp-dates" class="tool-form">
+      <h2 class="tool-form-title">Two date ranges</h2>
+      <fieldset>
+        <legend>Before the change</legend>
+        <label for="cmp-b0">From</label> <input id="cmp-b0" type="date" required>
+        <label for="cmp-b1">to</label> <input id="cmp-b1" type="date" required>
+      </fieldset>
+      <fieldset>
+        <legend>After the change</legend>
+        <label for="cmp-a0">From</label> <input id="cmp-a0" type="date" required>
+        <label for="cmp-a1">to</label> <input id="cmp-a1" type="date" required>
+      </fieldset>
+      <button type="submit" class="btn">Compare these periods</button>
+    </form>
+  </div>
+  <p id="cmp-busy" class="waiting" role="status" hidden>Comparing… this takes about 3 minutes.</p>
+  <div id="cmp-answer" aria-live="polite">
+    <p class="waiting">No comparison yet. Pick an entry or two date ranges above; each side needs at least 14 usable heating days.</p>
+  </div>
+  <ul id="cmp-caveats" class="caveats" hidden></ul>
+</section>
+<section aria-labelledby="cmp-chart-ask">
+  <h2 class="ask" id="cmp-chart-ask">How did each day compare with the old house?</h2>
+  <p class="lede">Heating minutes per day. The dots are what happened; the lines are what the house as it was before would have needed in the same weather.</p>
+  <div id="cmp-chart" class="figure chart tool-chart" hidden></div>
+  <p id="cmp-chart-empty" class="waiting">The chart appears after a comparison has run.</p>
+</section>
+<section aria-labelledby="cmp-detail-ask" class="details">
+  <h2 class="ask" id="cmp-detail-ask">How sure is it, and what changed in the house?</h2>
+  <div id="cmp-status"></div>
+  <p id="cmp-headline"></p>
+  <div id="cmp-params"></div>
+  <div id="cmp-notes"></div>
+</section>
+</div>
+<script src="/static/costs.js" defer></script>
+<script src="/static/compare.js" defer></script>
+{% endblock %}

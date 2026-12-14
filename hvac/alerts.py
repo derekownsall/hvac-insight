@@ -1,0 +1,586 @@
+"""Phone alerts: a small rules registry, de-duplication, cooldowns and ntfy delivery (spec section 7).
+
+A rule looks at a `RuleContext` and returns the alerts that are true right now. `evaluate` decides what
+actually goes out:
+
+* one notification per *episode*: while a condition stays true after it was announced, nothing more is
+  sent; the rule is "active" (kept in the `setting` table as ``alert_active:<kind>``) until it returns
+  nothing again;
+* a cooldown on top: a condition that clears and comes back sooner than the rule's cooldown is not
+  announced a second time;
+* muted kinds (setting ``alerts_muted``) are recorded with ``muted=1`` and never sent;
+* a rule may have a ``resolve_fn``; when an active rule's condition is gone it returns the "all clear".
+
+Nothing here talks to the thermostat cloud: the only network call is the POST to the ntfy server.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+import aiohttp
+import numpy as np
+import pandas as pd
+
+from hvac import config
+from hvac.analysis.frames import load_samples
+
+log = logging.getLogger(__name__)
+
+CHECK_EVERY_S = 300
+NTFY_TIMEOUT_S = 15
+FAILED_ROW_EVERY_S = 3600  # an undeliverable alert is retried every run but written to the history this often
+
+HEAT_WINDOW_MIN = 45
+BEHIND_BY_F = 2.0
+SILENT_AFTER_S = 20 * 60
+PARSE_ERRORS_PER_HOUR = 10
+HUMID_HIGH, HUMID_HIGH_H = 60.0, 24
+HUMID_LOW, HUMID_LOW_H = 25.0, 48
+FRESH_S = 10 * 60  # a window is only "known" if the thermostat was heard from this recently
+
+
+@dataclass
+class Alert:
+    kind: str
+    title: str
+    message: str
+    priority: int = 3
+    click_path: str = "/"
+
+
+@dataclass
+class RuleContext:
+    conn: sqlite3.Connection
+    now: datetime
+    samples_24h: pd.DataFrame
+    collector_status: dict
+    settings: dict
+    samples_48h: pd.DataFrame | None = None  # only the 48-hour dryness rule needs it
+
+
+@dataclass
+class Rule:
+    kind: str
+    fn: Callable[[RuleContext], list[Alert]]
+    cooldown_s: int
+    resolve_fn: Callable[[RuleContext], Alert | None] | None = None
+
+
+RULES: dict[str, Rule] = {}
+
+
+def register_rule(
+    kind: str,
+    fn: Callable[[RuleContext], list[Alert]],
+    cooldown_s: int,
+    resolve_fn: Callable[[RuleContext], Alert | None] | None = None,
+) -> None:
+    RULES[kind] = Rule(kind, fn, cooldown_s, resolve_fn)
+
+
+# ---- delivery ----------------------------------------------------------------------------------------
+_TAGS = {"falling_behind": "warning,thermometer", "connection_down": "rotating_light", "connection_restored": "white_check_mark",
+         "humidity": "droplet", "test": "bell"}
+_warned_no_topic = False
+
+
+async def send_ntfy(http, server: str, topic: str, alert: Alert, dashboard_url: str) -> bool:
+    """POST the alert to ``{server}/{topic}``. False (never an exception) if there is no topic or it fails."""
+    global _warned_no_topic
+    if not topic:
+        if not _warned_no_topic:
+            log.warning("no ntfy topic is set, so phone alerts are not sent (Settings > ntfy topic)")
+            _warned_no_topic = True
+        return False
+    headers = {
+        "Title": alert.title,
+        "Priority": str(alert.priority),
+        "Tags": _TAGS.get(alert.kind, "house"),
+        "Click": dashboard_url.rstrip("/") + alert.click_path,
+    }
+    try:
+        async with http.post(
+            f"{server.rstrip('/')}/{topic}", data=alert.message.encode("utf-8"), headers=headers,
+            timeout=aiohttp.ClientTimeout(total=NTFY_TIMEOUT_S),
+        ) as resp:
+            if resp.status < 300:
+                return True
+            log.warning("ntfy answered %s for alert %r", resp.status, alert.kind)
+    except (aiohttp.ClientError, TimeoutError, OSError, UnicodeError) as exc:
+        log.warning("could not send alert %r to ntfy: %s", alert.kind, exc)
+    return False
+
+
+# ---- bookkeeping in the database ---------------------------------------------------------------------
+def _active_key(kind: str) -> str:
+    return f"alert_active:{kind}"
+
+
+def _is_active(conn: sqlite3.Connection, kind: str) -> bool:
+    return config.get_setting(conn, _active_key(kind)) == "1"
+
+
+def _set_active(conn: sqlite3.Connection, kind: str, active: bool) -> None:
+    config.set_setting(conn, _active_key(kind), "1" if active else "")
+
+
+def _record(conn: sqlite3.Connection, alert: Alert, ts: int, sent: bool, muted: bool) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO alert(kind, ts, message, sent, muted) VALUES (?,?,?,?,?)",
+            (alert.kind, ts, f"{alert.title}: {alert.message}", int(sent), int(muted)),
+        )
+
+
+def _in_cooldown(conn: sqlite3.Connection, kind: str, now_s: int, cooldown_s: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM alert WHERE kind = ? AND ts > ? AND ts <= ? AND (sent = 1 OR muted = 1) LIMIT 1",
+        (kind, now_s - cooldown_s, now_s),
+    ).fetchone()
+    return row is not None
+
+
+def _recently_failed(conn: sqlite3.Connection, kind: str, now_s: int) -> bool:
+    row = conn.execute("SELECT sent, muted, ts FROM alert WHERE kind = ? ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
+    return row is not None and not row["sent"] and not row["muted"] and now_s - row["ts"] < FAILED_ROW_EVERY_S
+
+
+def muted_kinds(settings: dict) -> set[str]:
+    return {k.strip() for k in str(settings.get("alerts_muted") or "").split(",") if k.strip()}
+
+
+async def _deliver(conn: sqlite3.Connection, ctx: RuleContext, http, alert: Alert, rule_kind: str) -> bool:
+    """Send (or mute) one alert and write its row. True if the episode counts as announced."""
+    now_s = int(ctx.now.timestamp())
+    s = ctx.settings
+    if rule_kind in muted_kinds(s) or alert.kind in muted_kinds(s):
+        _record(conn, alert, now_s, sent=False, muted=True)
+        return True
+    sent = await send_ntfy(http, s.get("ntfy_server", ""), s.get("ntfy_topic", ""), alert, s.get("dashboard_url", ""))
+    if sent:
+        _record(conn, alert, now_s, sent=True, muted=False)
+        return True
+    if not s.get("ntfy_topic"):
+        _record(conn, alert, now_s, sent=False, muted=False)  # nowhere to send it: do not retry every run
+        return True
+    if not _recently_failed(conn, alert.kind, now_s):
+        _record(conn, alert, now_s, sent=False, muted=False)
+    return False  # try again at the next run
+
+
+def _rule_outcome(ctx: RuleContext, rule, active: bool) -> tuple[list[Alert] | None, Alert | None, bool]:
+    """Run one rule: (alerts, all-clear alert, all-clear check failed). ``alerts`` is None if the rule crashed.
+    Pure reading, no sending: it can run in a worker thread with its own database connection."""
+    try:
+        alerts = rule.fn(ctx)
+    except Exception:
+        log.exception("alert rule %r failed", rule.kind)
+        return None, None, False
+    if alerts or not active or not rule.resolve_fn:
+        return alerts, None, False
+    try:
+        return alerts, rule.resolve_fn(ctx), False
+    except Exception:
+        log.exception("alert rule %r could not check that it cleared", rule.kind)
+        return alerts, None, True
+
+
+def compute_outcomes(conn: sqlite3.Connection, ctx: RuleContext) -> dict[str, tuple[list[Alert] | None, Alert | None, bool]]:
+    """Every rule's outcome (see ``_rule_outcome``). ``ctx.conn`` and ``conn`` must belong to the calling thread."""
+    return {rule.kind: _rule_outcome(ctx, rule, _is_active(conn, rule.kind)) for rule in list(RULES.values())}
+
+
+def _reannounce_unsent(conn: sqlite3.Connection, ctx: RuleContext) -> None:
+    """When a topic has been set since an episode was recorded with nowhere to send it (the history shows it as
+    "not sent"), end that episode, so a condition that is still true is announced now instead of never."""
+    if not ctx.settings.get("ntfy_topic"):
+        return
+    for kind in list(RULES):
+        if not _is_active(conn, kind):
+            continue
+        row = conn.execute("SELECT sent, muted FROM alert WHERE kind = ? ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
+        if row is not None and not row["sent"] and not row["muted"]:
+            _set_active(conn, kind, False)
+
+
+async def evaluate(conn: sqlite3.Connection, ctx: RuleContext, http, outcomes: dict | None = None) -> list[Alert]:
+    """Run every rule; return the alerts announced (sent or muted) in this run. ``outcomes``: the result of
+    ``compute_outcomes`` made elsewhere (the alert job computes in a worker thread so the collector's event loop
+    is not held up); otherwise the rules run here."""
+    announced: list[Alert] = []
+    now_s = int(ctx.now.timestamp())
+    _reannounce_unsent(conn, ctx)
+    if outcomes is None:
+        outcomes = compute_outcomes(conn, ctx)
+    for rule in list(RULES.values()):
+        if rule.kind not in outcomes:
+            continue
+        alerts, all_clear, resolve_failed = outcomes[rule.kind]
+        if alerts is None:
+            continue  # the rule crashed (logged)
+        active = _is_active(conn, rule.kind)
+        if not alerts:
+            if active:
+                if resolve_failed:
+                    continue
+                if all_clear is not None:
+                    if await _deliver(conn, ctx, http, all_clear, rule.kind):
+                        announced.append(all_clear)
+                        _set_active(conn, rule.kind, False)
+                else:
+                    _set_active(conn, rule.kind, False)
+            continue
+        if active or _in_cooldown(conn, rule.kind, now_s, rule.cooldown_s):
+            continue  # same ongoing condition, or it only just cleared and came back
+        delivered_any = False
+        for alert in alerts:
+            if await _deliver(conn, ctx, http, alert, rule.kind):
+                announced.append(alert)
+                delivered_any = True
+        if delivered_any:
+            _set_active(conn, rule.kind, True)
+    return announced
+
+
+# ---- building the context ----------------------------------------------------------------------------
+def build_context(conn: sqlite3.Connection, now: datetime, collector_status: dict | None) -> RuleContext:
+    now = now.astimezone(timezone.utc)
+    return RuleContext(
+        conn=conn,
+        now=now,
+        samples_24h=load_samples(conn, now - timedelta(hours=24), now),
+        collector_status=dict(collector_status or {}),
+        settings={k: config.get_setting(conn, k) for k in config.DEFAULTS},
+        samples_48h=load_samples(conn, now - timedelta(hours=HUMID_LOW_H), now),
+    )
+
+
+async def run_once(
+    conn: sqlite3.Connection, http, collector_status: dict | None, now: datetime | None = None, conn_factory=None
+) -> list[Alert]:
+    """One check. With ``conn_factory`` the rules (which read samples and the model cache) run in a worker thread
+    on a connection of their own; only the sending happens on the event loop."""
+    now = now or datetime.now(timezone.utc)
+    ctx = build_context(conn, now, collector_status)
+    if conn_factory is None:
+        return await evaluate(conn, ctx, http)
+
+    def work() -> dict:
+        worker = conn_factory()
+        try:
+            return compute_outcomes(worker, build_context(worker, now, collector_status))
+        finally:
+            worker.close()
+
+    return await evaluate(conn, ctx, http, outcomes=await asyncio.to_thread(work))
+
+
+async def alerts_job(ctx) -> None:
+    """Runner job: check the rules every 5 minutes until ``ctx.stop`` is set. The first check comes one
+    interval after start-up, so the collector has had time to connect before "no data" is judged."""
+    conn = ctx.conn_factory()
+    try:
+        while True:
+            try:
+                await asyncio.wait_for(ctx.stop.wait(), CHECK_EVERY_S)
+                return
+            except TimeoutError:
+                pass
+            try:
+                status = ctx.collector.status if ctx.collector is not None else {}
+                await run_once(conn, ctx.http, status, conn_factory=ctx.conn_factory)
+            except Exception:
+                log.exception("alert check failed; will try again in %d s", CHECK_EVERY_S)
+    finally:
+        conn.close()
+
+
+# ---- helpers for the rules ---------------------------------------------------------------------------
+def heard_ts(ctx: RuleContext) -> int | None:
+    """When the cloud last sent anything: the collector's own clock, or the newest raw event."""
+    seen = []
+    last = ctx.collector_status.get("last_event_ts")
+    if last is not None:
+        seen.append(int(last))
+    row = ctx.conn.execute("SELECT MAX(received_at) FROM raw_event").fetchone()
+    if row is not None and row[0] is not None:
+        seen.append(int(row[0]))
+    return max(seen) if seen else None
+
+
+def _window(ctx: RuleContext, frame: pd.DataFrame | None, minutes: float) -> pd.DataFrame | None:
+    """The thermostat's state over the last ``minutes``: one row per change, the first stamped at the window
+    start. None if that is not fully known (nothing before the window, a gap in it, or no recent news)."""
+    if frame is None or len(frame) == 0:
+        return None
+    end = pd.Timestamp(ctx.now)
+    start = end - pd.Timedelta(minutes=minutes)
+    prior = frame[frame.index <= start]
+    if len(prior) == 0:
+        return None
+    heard = heard_ts(ctx)
+    if heard is None or heard < end.timestamp() - FRESH_S:
+        return None
+    gap = ctx.conn.execute(
+        "SELECT 1 FROM gap WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ?) LIMIT 1",
+        (int(end.timestamp()), int(start.timestamp())),
+    ).fetchone()
+    if gap is not None:
+        return None
+    first = prior.iloc[[-1]].copy()
+    first.index = pd.DatetimeIndex([start], name=frame.index.name)
+    return pd.concat([first, frame[(frame.index > start) & (frame.index <= end)]])
+
+
+def _frame(ctx: RuleContext, hours: int) -> pd.DataFrame | None:
+    if hours <= 24:
+        return ctx.samples_24h
+    if ctx.samples_48h is not None:
+        return ctx.samples_48h
+    return load_samples(ctx.conn, ctx.now - timedelta(hours=hours), ctx.now)
+
+
+# ---- rule: falling behind ----------------------------------------------------------------------------
+def falling_behind(ctx: RuleContext) -> list[Alert]:
+    win = _window(ctx, ctx.samples_24h, HEAT_WINDOW_MIN)
+    if win is None:
+        return []
+    heating = (win["mode_name"] == "heat") & (win["equipment_status"] == 1).fillna(False).astype(bool)
+    short = (win["indoor_temp"] <= win["heat_sp"] - BEHIND_BY_F).fillna(False).astype(bool)
+    if not bool((heating & short).all()):
+        return []
+    end = pd.Timestamp(ctx.now)
+    t = np.append((win.index - win.index[0]).total_seconds().to_numpy() / 3600.0, (end - win.index[0]).total_seconds() / 3600.0)
+    y = np.append(win["indoor_temp"].to_numpy(dtype="float64"), win["indoor_temp"].iloc[-1])
+    slope = float(np.polyfit(t, y, 1)[0])  # degF per hour over the window
+    if not slope <= 0:
+        return []
+    last = win.iloc[-1]
+    behind = float(last["heat_sp"] - last["indoor_temp"])
+    return [Alert(
+        "falling_behind", "House is falling behind",
+        f"The heat has run for {HEAT_WINDOW_MIN} minutes straight and the house is {behind:.1f} degrees below its "
+        f"{last['heat_sp']:.0f} F setting ({last['indoor_temp']:.1f} F now) and not warming up.",
+        priority=4, click_path="/",
+    )]
+
+
+# ---- rule: data connection ---------------------------------------------------------------------------
+def _connection_problem(ctx: RuleContext) -> str | None:
+    now_s = int(ctx.now.timestamp())
+    status = ctx.collector_status
+    if status.get("live") is False:
+        return None
+    if status.get("auth_failed"):
+        if status.get("sign_in_hint"):
+            return status["sign_in_hint"]
+        return "The thermostat cloud refused the sign-in. Run \"python -m hvac login\" on the PC; the running app picks it up within a few minutes."
+    heard = heard_ts(ctx)
+    if heard is not None and now_s - heard > SILENT_AFTER_S:
+        return f"Nothing has arrived from the thermostat for {(now_s - heard) // 60} minutes."
+    errors = [t for t in status.get("parse_error_ts") or [] if now_s - 3600 < int(t) <= now_s]
+    if len(errors) > PARSE_ERRORS_PER_HOUR:
+        return f"{len(errors)} messages from the thermostat could not be read in the last hour."
+    return None
+
+
+def connection_down(ctx: RuleContext) -> list[Alert]:
+    problem = _connection_problem(ctx)
+    if problem is None:
+        return []
+    return [Alert("connection_down", "Thermostat data connection down", problem, priority=4, click_path="/health")]
+
+
+def connection_restored(ctx: RuleContext) -> Alert | None:
+    if ctx.collector_status.get("live") is False or _connection_problem(ctx) is not None:
+        return None
+    return Alert("connection_restored", "Data connection restored", "Readings from the thermostat are arriving again.",
+                 priority=3, click_path="/health")
+
+
+# ---- rule: humidity ----------------------------------------------------------------------------------
+def humidity(ctx: RuleContext) -> list[Alert]:
+    for hours, test, text in (
+        (HUMID_HIGH_H, lambda rh: rh > HUMID_HIGH, f"above {HUMID_HIGH:.0f}%"),
+        (HUMID_LOW_H, lambda rh: rh < HUMID_LOW, f"below {HUMID_LOW:.0f}%"),
+    ):
+        win = _window(ctx, _frame(ctx, hours), hours * 60)
+        if win is None:
+            continue
+        rh = win["indoor_rh"]
+        if bool(test(rh).fillna(False).astype(bool).all()):
+            now_rh = float(rh.iloc[-1])
+            word = "humid" if "above" in text else "dry"
+            return [Alert("humidity", f"Indoor air is too {word}",
+                          f"Indoor humidity has stayed {text} for {hours} hours (now {now_rh:.0f}%).",
+                          priority=3, click_path="/")]
+    return []
+
+
+register_rule("falling_behind", falling_behind, cooldown_s=3 * 3600)
+register_rule("connection_down", connection_down, cooldown_s=3600, resolve_fn=connection_restored)
+register_rule("humidity", humidity, cooldown_s=24 * 3600)
+
+
+# ---- rule: unusual day -------------------------------------------------------------------------------
+UNUSUAL_FROM_HOUR, UNUSUAL_UNTIL_HOUR = 7, 12  # local; the window rather than one minute, so a late start-up still announces it
+
+
+def _fmt_minutes(minutes: float) -> str:
+    return f"{minutes / 60:.1f} h" if minutes >= 90 else f"{minutes:.0f} min"
+
+
+def unusual_day(ctx: RuleContext) -> list[Alert]:
+    """From 07:00 local: yesterday's runtime was outside what the weather explains (expected-vs-actual flagged
+    it) and nobody has tagged the day. One announcement per day (the cooldown also covers a restart)."""
+    from zoneinfo import ZoneInfo
+
+    from hvac.analysis import engine
+
+    try:
+        tz = ZoneInfo(ctx.settings.get("tz") or "America/New_York")
+    except Exception:
+        tz = ZoneInfo("America/New_York")
+    local = ctx.now.astimezone(tz)
+    if not UNUSUAL_FROM_HOUR <= local.hour < UNUSUAL_UNTIL_HOUR:
+        return []
+    yesterday = (local.date() - timedelta(days=1)).isoformat()
+    result = engine.latest(ctx.conn, "expected")
+    if result is None or not result.ok:
+        return []
+    entry = next((d for d in result.details.get("days", []) if d.get("date") == yesterday and d.get("flag")), None)
+    if entry is None or entry["flag"] != "high":
+        return []  # a push only for a day that ran MORE than the weather explains; a quiet day is on the Days page
+    if ctx.conn.execute("SELECT 1 FROM day_tag WHERE date = ? AND accepted = 1 LIMIT 1", (yesterday,)).fetchone():
+        return []
+    word = "heating" if result.details.get("mode") == "heat" else "cooling"
+    more = entry["flag"] == "high"
+    text = (
+        f"Yesterday ({yesterday}) the {word} ran {_fmt_minutes(entry['actual'])}, "
+        f"{'more' if more else 'less'} than expected for the weather: about {_fmt_minutes(entry['expected'])} "
+        f"(usual range {_fmt_minutes(entry['lo'])} to {_fmt_minutes(entry['hi'])})."
+    )
+    hints = [r["tag"].replace("_", " ") for r in ctx.conn.execute(
+        "SELECT tag FROM day_tag WHERE date = ? AND suggested = 1 AND accepted IS NULL AND tag <> 'other' ORDER BY tag", (yesterday,))]
+    if hints:
+        text += f" Possible cause: {', '.join(hints)}. Open the Days page to confirm."
+    else:
+        text += " Open the Days page to tag it if you know why."
+    return [Alert("unusual_day", "Unusual day yesterday", text, priority=3, click_path="/days")]
+
+
+register_rule("unusual_day", unusual_day, cooldown_s=20 * 3600)
+
+
+# ---- rule: equipment trend ---------------------------------------------------------------------------
+EQUIPMENT_ALERT_HOUR = 8       # Mondays from 08:00 local
+EQUIPMENT_RECENT_DAYS = 14     # an alarm raised within this many days is "new"
+EQUIPMENT_EPISODE_GAP_DAYS = 42  # alarms of one series closer than this are one episode of the same change
+
+
+def _equipment_episodes(alarms: list[dict]) -> list[dict]:
+    """Group the stored alarms of each series into episodes (gaps under 42 days): ``label`` (the series), ``start`` (first
+    detection date), ``last`` (latest detection date) and ``direction`` (of the latest alarm)."""
+    from hvac.analysis.equipment import SERIES_LABEL
+
+    out: list[dict] = []
+    for series in sorted({a["series"] for a in alarms}):
+        rows = sorted((a for a in alarms if a["series"] == series), key=lambda a: a["detected"])
+        cur = None
+        for a in rows:
+            d = pd.Timestamp(a["detected"]).date()
+            if cur is None or (d - cur["last"]).days > EQUIPMENT_EPISODE_GAP_DAYS:
+                cur = {"label": SERIES_LABEL.get(series, series), "start": d, "last": d, "direction": a.get("direction")}
+                out.append(cur)
+            else:
+                cur["last"], cur["direction"] = d, a.get("direction")
+    return out
+
+
+def _announced_text(ctx: RuleContext, kind: str) -> str:
+    """The text of every announcement of ``kind`` that went out, was muted, or had nowhere to go (no ntfy topic)."""
+    rows = ctx.conn.execute("SELECT message, sent, muted FROM alert WHERE kind = ?", (kind,)).fetchall()
+    no_topic = not ctx.settings.get("ntfy_topic")
+    return "\n".join(r["message"] for r in rows if r["sent"] or r["muted"] or no_topic)
+
+
+def equipment_trend(ctx: RuleContext) -> list[Alert]:
+    """Mondays from 08:00 local: a heat-pump trend alarm (capacity or recovery speed) raised in the last 14 days that has not
+    been announced yet. Only drops are announced (a rise is no reason to service the unit). Alarms of the same series
+    within 42 days of each other are one episode, announced once."""
+    from zoneinfo import ZoneInfo
+
+    from hvac.analysis import engine
+
+    try:
+        zone = ZoneInfo(ctx.settings.get("tz") or "America/New_York")
+    except Exception:
+        zone = ZoneInfo("America/New_York")
+    local = pd.Timestamp(ctx.now).tz_convert(zone)
+    if local.weekday() != 0 or local.hour < EQUIPMENT_ALERT_HOUR:
+        return []
+    result = engine.latest(ctx.conn, "equipment")
+    if result is None or not result.ok:
+        return []
+    today = local.date()
+    seen = _announced_text(ctx, "equipment_trend")
+    out = []
+    # only a drop is worth a service visit: a recovery index that rises (spring warming it faster) is information, not a fault
+    drops = [a for a in (result.details.get("alarms") or []) if a.get("direction") == "down"]
+    for ep in _equipment_episodes(drops):
+        if not 0 <= (today - ep["last"]).days <= EQUIPMENT_RECENT_DAYS:
+            continue
+        key = f"{ep['label']} changed (noticed {ep['start'].isoformat()})"
+        if key in seen:
+            continue
+        out.append(Alert(
+            "equipment_trend", "Heat pump trend", f"{key}: it now looks lower than in the first weeks of data. "
+            "Worth checking the filter, the outdoor coil and the log of maintenance.", priority=3, click_path="/equipment",
+        ))
+    return out
+
+
+register_rule("equipment_trend", equipment_trend, cooldown_s=7 * 24 * 3600)
+
+
+# ---- rule: the forecast says the house won't keep up -------------------------------------------------
+_TAGS["wont_keep_up"] = "warning,snowflake"
+
+
+def wont_keep_up(ctx: RuleContext) -> list[Alert]:
+    """The thermal model, run through the next 24 hours of the weather forecast under the usual setpoints, leaves the
+    house more than 2 F below its setting. One alert per episode: the rule stays quiet (and the episode open) while
+    the data needed to judge is missing, so an alert is not repeated just because the thermostat went quiet for a
+    while; a forecast without a shortfall ends the episode."""
+    from zoneinfo import ZoneInfo
+
+    from hvac.analysis import coldlimit
+
+    tz = ctx.settings.get("tz") or "America/New_York"
+    heard = heard_ts(ctx)
+    outlook = None
+    if heard is not None and heard >= int(ctx.now.timestamp()) - FRESH_S:
+        outlook = coldlimit.outlook_cached(ctx.conn, ctx.now, tz)
+    if outlook is None:
+        if _is_active(ctx.conn, "wont_keep_up"):
+            return [Alert("wont_keep_up", "Heat may not keep up", "The forecast cannot be checked right now.", priority=4, click_path="/cold")]
+        return []
+    deficit = float(outlook.get("max_deficit_f") or 0.0)
+    if deficit <= coldlimit.DEFICIT_ALERT_F:
+        return []
+    when = pd.Timestamp(outlook["when"]).tz_convert(ZoneInfo(tz))
+    return [Alert(
+        "wont_keep_up", "Heat may not keep up",
+        f"The forecast says the house will fall behind: around {when.strftime('%a %H:%M')} it would be about "
+        f"{outlook['indoor_f']:.0f} F, {deficit:.1f} degrees below the {outlook['setpoint_f']:.0f} F setting, with "
+        f"{outlook['to_f']:.0f} F outside.",
+        priority=4, click_path="/cold",
+    )]
+
+
+register_rule("wont_keep_up", wont_keep_up, cooldown_s=6 * 3600)

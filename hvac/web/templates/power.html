@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="/static/tools.css">{% if monitor %}<link rel="stylesheet" href="/static/power.css">{% endif %}{% endblock %}
+{% block content %}
+<div class="tools">
+{% if not monitor %}
+<section aria-labelledby="pw-ask">
+  <h1 class="ask" id="pw-ask">How much electricity does the heat pump use?</h1>
+  <p class="answer">No power monitor yet, so nothing here is measured.</p>
+  <p class="lede">The other pages keep working from the thermostat's run time. A power monitor on the heat pump's circuit adds:</p>
+  <ul class="tool-list">
+    <li>the kWh it really used, and what that cost, by day and by month;</li>
+    <li>how much power it draws at each outdoor temperature, and how hard the variable-speed compressor works, which run time alone cannot show;</li>
+    <li>energy used for each degree of cold;</li>
+    <li>a sign when it starts drawing more than it used to in the same weather;</li>
+    <li>what it uses while idle.</li>
+  </ul>
+  <p>Connect one on the <a href="/setup">Setup</a> page.</p>
+</section>
+{% else %}
+<section aria-labelledby="pw-ask">
+  <h1 class="ask" id="pw-ask">How much electricity does the heat pump use?</h1>
+  <div id="pw-status" aria-live="polite"><p class="waiting">Loading the power readings…</p></div>
+  <div id="pw-days"></div>
+  <div id="pw-totals" class="details"></div>
+  <p class="details">Days are in {{ tz }}. These are measured readings only: time the monitor did not report (gaps over 10 minutes) is left out, never filled in or counted as zero.</p>
+</section>
+<section aria-labelledby="pw-months-ask">
+  <h2 class="ask" id="pw-months-ask">What did each month use?</h2>
+  <div id="pw-months"></div>
+</section>
+<section aria-labelledby="pw-temp-ask">
+  <h2 class="ask" id="pw-temp-ask">How much does it draw when it runs?</h2>
+  <div id="pw-temp"></div>
+  <p class="details">Average watts of the heat pump while running, by outdoor temperature in 5 °F bands. The table says how many hours are behind each point.</p>
+</section>
+<section aria-labelledby="pw-load-ask">
+  <h2 class="ask" id="pw-load-ask">How hard does the compressor work?</h2>
+  <div id="pw-load"></div>
+</section>
+<section aria-labelledby="pw-base-ask">
+  <h2 class="ask" id="pw-base-ask">How much energy does each degree of cold cost?</h2>
+  <div id="pw-base"></div>
+  <p class="details">Heating days only, heat pump plus air handler when both are measured. A degree-day is one day spent one degree colder than the balance point, the temperature where heating starts.</p>
+</section>
+<section aria-labelledby="pw-rising-ask">
+  <h2 class="ask" id="pw-rising-ask">Is it drawing more than it used to?</h2>
+  <div id="pw-rising"></div>
+  <p class="details">The latest 14 running days against the unit's own earlier days at the same outdoor temperature. A sign worth a look (filter, outdoor coil), not a diagnosis: a new setback schedule can also change the draw.</p>
+</section>
+<section aria-labelledby="pw-idle-ask">
+  <h2 class="ask" id="pw-idle-ask">What does it use while idle?</h2>
+  <div id="pw-idle"></div>
+</section>
+<section class="details">
+  <p>Efficiency (COP) is not shown: the monitor measures electricity going in, not heat coming out.</p>
+</section>
+{% endif %}
+</div>
+{% if monitor %}<script src="/static/power.js" defer></script>{% endif %}
+{% endblock %}

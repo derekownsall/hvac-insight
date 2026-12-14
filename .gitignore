@@ -1,0 +1,8 @@
+.venv/
+data/
+session.json
+__pycache__/
+*.pyc
+.superpowers/
+*.egg-info/
+.pytest_cache/

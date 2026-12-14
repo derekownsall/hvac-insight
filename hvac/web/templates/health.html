@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h1 class="ask">Is data coming in?</h1>
+  <div class="answer"><p id="h-link">Loading.</p><p id="h-link-sub" class="more"></p></div>
+  <div class="details"><p id="h-samples"></p><p id="h-samples-sub"></p></div>
+</section>
+<section>
+  <h2 class="ask">Are the days complete enough to analyse?</h2>
+  <div id="h-coverage-answer" class="answer"></div>
+  <div id="h-coverage" class="figure short"></div>
+  <p class="details">Coverage is the share of each local day (23, 24 or 25 hours) with known thermostat state. Days below 95% are left out of the analyses.</p>
+</section>
+<section>
+  <h2 class="ask">Where are the gaps?</h2>
+  <div class="scroll"><table id="h-gaps" class="table"></table></div>
+</section>
+<section>
+  <h2 class="ask">Which analyses have enough data?</h2>
+  <div id="h-models-answer" class="answer"></div>
+  <div class="scroll"><table id="h-models" class="table"></table></div>
+  <p id="h-analysis" class="details"></p>
+</section>
+<section>
+  <h2 class="ask">What did the thermostat cloud last send?</h2>
+  <p id="h-raw-sub" class="details"></p>
+  <pre id="h-raw" class="raw"></pre>
+</section>
+{% endblock %}

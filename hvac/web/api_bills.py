@@ -1,0 +1,159 @@
+"""The "Electric bills" page: read a bill PDF, check and save its numbers, and what they mean for heating.
+
+``POST /api/bills/read`` takes the PDF itself as the request body (so it is only ever held in memory, never written
+to disk) and returns what was found and the line each number came from; it stores nothing. ``POST /api/bills`` saves
+the numbers the owner checked (``confirmed = 1``): the period and five numbers, nothing else from the bill.
+``GET /api/bills`` lists them with overlapping periods, the price in use, the typical year's heating cost and each
+bill's kWh beside the heating hours of its period. ``GET /api/bills/rate`` is dollars per hour of heating for the
+other pages (null without a price and a power draw).
+"""
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import time
+from datetime import date
+
+from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+
+from hvac import bills, cost
+from hvac.analysis.daily import COVERAGE_MIN_PCT
+from hvac.web.app import db_session, get_tz, now_utc, register_router, render_page, valid_date
+
+router = APIRouter()
+
+# field -> (lowest, highest) accepted
+_NUMBERS = {
+    "kwh": (0.0, 1e6), "total": (-1e5, 1e6), "energy_charges": (-1e5, 1e6), "fixed_charges": (-1e5, 1e6),
+    "price_per_kwh": (0.001, 5.0),
+}
+_COLUMNS = ("id", "start_date", "end_date", *_NUMBERS)
+
+
+def _today(request: Request, conn: sqlite3.Connection) -> date:
+    return now_utc(request).tz_convert(get_tz(conn)).date()
+
+
+def list_bills(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM bill WHERE confirmed = 1 ORDER BY start_date DESC, id DESC")
+    return [dict(r) for r in rows.fetchall()]
+
+
+def overlaps(rows: list[dict]) -> list[list[int]]:
+    """Pairs of bills whose periods share a day. The end date is the next period's start, so touching is not overlap."""
+    ordered = sorted(rows, key=lambda b: b["id"])
+    return [[a["id"], b["id"]] for i, a in enumerate(ordered) for b in ordered[i + 1:]
+            if a["start_date"] < b["end_date"] and b["start_date"] < a["end_date"]]
+
+
+def usage(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
+    """Each bill's kWh beside the heating hours of its period (start date up to, not including, the end date), counted
+    only on days with nearly complete thermostat data."""
+    out = []
+    for b in rows:
+        minutes = []
+        for r in conn.execute("SELECT data_json FROM day WHERE date >= ? AND date < ? AND coverage_pct >= ?",
+                              (b["start_date"], b["end_date"], COVERAGE_MIN_PCT)):
+            try:
+                value = json.loads(r[0] or "{}").get("runtime_heat_min")
+            except (ValueError, AttributeError):
+                value = None
+            if value is not None:
+                minutes.append(float(value))
+        days = (date.fromisoformat(b["end_date"]) - date.fromisoformat(b["start_date"])).days
+        hours = sum(minutes) / 60 if minutes else None
+        out.append({
+            "start_date": b["start_date"], "end_date": b["end_date"], "days": days, "kwh": b["kwh"],
+            "kwh_per_day": None if b["kwh"] is None or days < 1 else b["kwh"] / days,
+            "heating_hours": hours, "data_days": len(minutes),
+            "heating_hours_per_day": None if hours is None else hours / len(minutes),
+        })
+    return out
+
+
+@router.get("/api/bills")
+def api_bills(request: Request):
+    with db_session(request) as conn:
+        today, rows = _today(request, conn), list_bills(conn)
+        return {
+            "bills": rows, "overlaps": overlaps(rows), "price": cost.price(conn, today), "power": cost.power_draw(conn),
+            "cost": cost.typical_year(conn, today), "usage": usage(conn, rows),
+        }
+
+
+@router.get("/api/bills/rate")
+def api_bills_rate(request: Request):
+    with db_session(request) as conn:
+        return {"rate": cost.per_running_hour(conn, _today(request, conn))}
+
+
+@router.post("/api/bills/read")
+async def api_bills_read(request: Request):
+    # a PDF content type cannot be sent cross-site without a preflight, and the body stays in memory
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/pdf":
+        raise HTTPException(415, "send the bill as a PDF (application/pdf)")
+    data = await request.body()
+    try:
+        return await run_in_threadpool(bills.extract, data)
+    except bills.BillError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+def _number(payload: dict, key: str) -> float | None:
+    value = payload.get(key)
+    if value is None or value == "":
+        return None
+    lo, hi = _NUMBERS[key]
+    number = None
+    if not isinstance(value, bool):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            pass
+    if number is None or not math.isfinite(number) or not lo <= number <= hi:
+        raise HTTPException(422, f"{key} must be a number between {lo:g} and {hi:g}, or left empty")
+    return number
+
+
+@router.post("/api/bills", status_code=201)
+def add_bill(request: Request, payload: dict = Body(...)):
+    unknown = sorted(set(payload) - {"start_date", "end_date", *_NUMBERS})
+    if unknown:
+        raise HTTPException(422, f"unknown field: {', '.join(unknown)}")
+    start, end = valid_date(payload.get("start_date")), valid_date(payload.get("end_date"))
+    if not 0 < (date.fromisoformat(end) - date.fromisoformat(start)).days <= bills.MAX_PERIOD_DAYS:
+        raise HTTPException(422, f"the end date must be after the start date, at most {bills.MAX_PERIOD_DAYS} days later")
+    numbers = {k: _number(payload, k) for k in _NUMBERS}
+    if all(v is None for v in numbers.values()):
+        raise HTTPException(422, "enter at least one number from the bill")
+    if numbers["price_per_kwh"] is None and numbers["kwh"] and numbers["energy_charges"]:
+        price = round(numbers["energy_charges"] / numbers["kwh"], 5)   # the page says so beside the box
+        if _NUMBERS["price_per_kwh"][0] <= price <= _NUMBERS["price_per_kwh"][1]:
+            numbers["price_per_kwh"] = price
+    with db_session(request) as conn:
+        with conn:
+            cur = conn.execute(
+                f"INSERT INTO bill(start_date, end_date, {', '.join(_NUMBERS)}, confirmed, added_at) VALUES (?,?,?,?,?,?,?,1,?)",
+                (start, end, *numbers.values(), int(time.time())))
+        rows = list_bills(conn)
+    new = cur.lastrowid
+    return {"bill": next(b for b in rows if b["id"] == new),
+            "overlaps": [a if b == new else b for a, b in overlaps(rows) if new in (a, b)]}
+
+
+@router.delete("/api/bills/{bill_id}")
+def delete_bill(bill_id: int, request: Request):
+    with db_session(request) as conn, conn:
+        if conn.execute("DELETE FROM bill WHERE id = ?", (bill_id,)).rowcount == 0:
+            raise HTTPException(404, "no such bill")
+    return {"deleted": bill_id}
+
+
+@router.get("/bills", include_in_schema=False, name="page_bills")
+def page_bills(request: Request):
+    return render_page(request, "bills.html", "Electric bills")
+
+
+register_router(router, ("/bills", "Electric bills"))

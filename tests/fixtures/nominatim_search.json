@@ -1,0 +1,44 @@
+[
+ {
+  "place_id": 300000001,
+  "licence": "Data © OpenStreetMap contributors, ODbL 1.0. http://osm.org/copyright",
+  "osm_type": "way",
+  "osm_id": 1001,
+  "lat": "38.4500018",
+  "lon": "-84.9499966",
+  "category": "building",
+  "type": "house",
+  "place_rank": 30,
+  "importance": 6.49e-05,
+  "addresstype": "building",
+  "name": "",
+  "display_name": "123, Test Lane, Exampleville, Example County, Kentucky, 40000, United States",
+  "boundingbox": [
+   "38.449951799999995",
+   "38.4500518",
+   "-84.9500666",
+   "-84.94992660000001"
+  ]
+ },
+ {
+  "place_id": 300000002,
+  "licence": "Data © OpenStreetMap contributors, ODbL 1.0. http://osm.org/copyright",
+  "osm_type": "way",
+  "osm_id": 2001,
+  "lat": "38.4489000",
+  "lon": "-84.9480000",
+  "category": "highway",
+  "type": "residential",
+  "place_rank": 26,
+  "importance": 0.0533,
+  "addresstype": "road",
+  "name": "Test Lane",
+  "display_name": "Test Lane, Exampleville, Example County, Kentucky, 40000, United States",
+  "boundingbox": [
+   "38.4480000",
+   "38.4500000",
+   "-84.9500000",
+   "-84.9460000"
+  ]
+ }
+]

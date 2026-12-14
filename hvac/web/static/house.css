@@ -1,0 +1,49 @@
+/* Your house page: the plan of the buildings and the skyline. Colours come from the app's tokens
+   (fallbacks for when they are not defined). */
+#main [hidden], main [hidden] { display: none !important; }
+.house-form label { display: block; margin: 8px 0 4px; color: var(--ink-2, #5B6878); }
+.house-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0 8px; }
+.house-row input[type="text"] { flex: 1 1 22rem; min-width: 0; max-width: 40rem; }
+.house-row input[type="number"] { width: 7rem; }
+.house-form input {
+  padding: 6px 8px; border: 1px solid var(--rule, #CBD3DC); background: var(--surface, #FFFFFF);
+  color: var(--ink, #1E2A36); font: inherit;
+}
+.house-consent { margin: 2px 0 8px; }
+.house-candidates { list-style: none; padding: 0; margin: 4px 0 12px; max-width: 72ch; }
+.house-candidates li { display: flex; justify-content: space-between; gap: 12px; align-items: baseline;
+  padding: 4px 0; border-bottom: 1px solid var(--rule, #CBD3DC); }
+.house-fronts { margin: 4px 0 8px; }
+.house-fronts .details { margin: 0 0 4px; }
+
+.figure.house-plan { height: auto; max-width: 560px; aspect-ratio: 1 / 1; }
+.figure.house-sky { height: auto; max-width: 760px; }
+.house-plan svg, .house-sky svg { display: block; width: 100%; height: auto; overflow: hidden; }
+
+.plan-ground { fill: var(--surface, #FFFFFF); stroke: var(--rule, #CBD3DC); stroke-width: .3; }
+.plan-street { fill: none; stroke: var(--ink-2, #5B6878); stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; opacity: .35; }
+.plan-way { fill: none; stroke: var(--ink-2, #5B6878); stroke-width: .6; stroke-dasharray: 1.5 1.5; opacity: .6; }
+.plan-street-name { font-size: 3.6px; fill: var(--ink-2, #5B6878); }
+.plan-building { fill: var(--rule, #CBD3DC); stroke: var(--ink-2, #5B6878); stroke-width: .35; cursor: pointer; }
+.plan-building:hover { fill: color-mix(in srgb, var(--action, #2F6FA6) 25%, var(--rule, #CBD3DC)); }
+.plan-building:focus { outline: none; stroke: var(--action, #2F6FA6); stroke-width: .9; }
+.plan-building.picked { fill: color-mix(in srgb, var(--action, #2F6FA6) 55%, transparent); stroke: var(--action, #2F6FA6); stroke-width: .7; }
+.plan-front { stroke: var(--action, #2F6FA6); stroke-width: .9; }
+.plan-front-tip { fill: var(--action, #2F6FA6); }
+.plan-north, .plan-scale { fill: none; stroke: var(--ink, #1E2A36); stroke-width: .6; }
+.plan-label { font-size: 3.6px; fill: var(--ink, #1E2A36); }
+
+.sky-grid { stroke: var(--rule, #CBD3DC); stroke-width: 1; }
+.sky-flat { stroke: var(--ink-2, #5B6878); stroke-width: 1; }
+.sky-tick { font-size: 12px; fill: var(--ink-2, #5B6878); font-variant-numeric: tabular-nums; }
+.sky-label { font-size: 12px; fill: var(--ink, #1E2A36); }
+.sky-sun { fill: none; stroke-width: 2; stroke-linejoin: round; }
+.sky-winter { stroke: var(--action, #2F6FA6); stroke-width: 2.5; }
+.sky-equinox { stroke: var(--ink-2, #5B6878); stroke-dasharray: 6 4; }
+.sky-summer { stroke: var(--ink-2, #5B6878); }
+.sky-hills { fill: var(--ink-2, #5B6878); fill-opacity: .55; stroke: var(--ink, #1E2A36); stroke-width: 1; }
+
+@media (max-width: 760px) {
+  .house-candidates li { flex-direction: column; gap: 4px; }
+}
+.house-fronts [aria-pressed="true"] { background: var(--action, #2F6FA6); color: var(--ground, #EEF1F4); border-color: var(--action, #2F6FA6); }
