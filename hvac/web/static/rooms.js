@@ -5,6 +5,7 @@
   const el = (tag, attrs, ...kids) => { const e = document.createElement(tag); Object.assign(e, attrs); e.append(...kids); return e; };
   const add = $('rm-add');
   let chart = null;
+  let units = [];
 
   async function call(path, body) {
     const options = body === undefined ? {} : { method: 'POST', body: body instanceof FormData ? body : JSON.stringify(body) };
@@ -50,6 +51,15 @@
         } catch (e) { note.textContent = 'Not saved: ' + e.message + '.'; }
       });
       settings.box = el('details', {}, el('summary', { textContent: 'Zone and comfort temperature' }), zone, heat, cool, save, note);
+      if (units.length > 1) {
+        const pick = el('select', {}, ...units.map(u => el('option', { value: u.id, textContent: u.name })));
+        pick.value = s.system;
+        pick.addEventListener('change', async () => {
+          await call('/api/sensors/update', { id: s.id, zone: s.zone, target_heat: s.target_heat, target_cool: s.target_cool, system: pick.value });
+          load();
+        });
+        settings.box.append(el('label', {}, 'Heat pump that serves it', pick));
+      }
     }
     return el('div', {},
       el('span', { className: 'label', textContent: s.name + (s.place === 'outside' ? ' (outside)' : '') }), value,
@@ -59,7 +69,7 @@
 
   async function draw(list) {
     const end = Date.now(), q = '?start=' + encodeURIComponent(new Date(end - 7 * 86400000).toISOString()) + '&end=' + encodeURIComponent(new Date(end).toISOString());
-    const d = await call('/api/timeline' + q);
+    const d = await call('/api/timeline' + q + '&system=1');
     const rooms = d.rooms.filter(r => r.ts.length);
     $('rm-chart-box').hidden = !list.length || !rooms.length;
     if ($('rm-chart-box').hidden) return;
@@ -92,6 +102,9 @@
   async function load() {
     const j = await call('/api/sensors');
     const list = j.sensors;
+    units = j.systems;
+    $('rm-system').hidden = units.length < 2;
+    add.elements.system.replaceChildren(...units.map(u => el('option', { value: u.id, textContent: u.name })));
     $('rm-empty').hidden = !!list.length;
     $('rm-list').replaceChildren(...list.map(card));
     const select = $('rm-import').elements.sensor;

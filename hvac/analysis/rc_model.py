@@ -1239,13 +1239,17 @@ CI_LEVEL = 1.645     # 90% two-sided
 
 def rated_from_settings(settings: dict[str, str]) -> dict[float, float]:
     out: dict[float, float] = {}
+    try:
+        units = max(1, int(settings.get("units") or 1))   # outdoor units that switch on together
+    except ValueError:
+        units = 1
     for t in (47, 17, 5):
         try:
             v = float(settings.get(f"rated_btuh_{t}", "") or "nan")
         except ValueError:
             continue
         if math.isfinite(v) and v > 0:
-            out[float(t)] = v
+            out[float(t)] = v * units
     return out
 
 

@@ -14,18 +14,21 @@
 <header class="top">
   <a class="brand" href="/">HVAC Insight</a>
   <nav aria-label="Sections">{% for g in nav %}<a href="{{ g.pages[0][0] }}"{% if g.active and g.pages|length == 1 %} aria-current="page"{% endif %}{% if g.active %} class="active"{% endif %}>{{ g.label }}</a>{% endfor %}</nav>
+  {% if systems and systems|length > 1 %}<label class="pick">Heat pump <select id="system-pick">{% for s in systems %}<option value="{{ s.id }}"{% if s.id == picked %} selected{% endif %}>{{ s.name }}</option>{% endfor %}</select></label>{% endif %}
 </header>
 {% for g in nav if g.active and g.pages|length > 1 %}<nav class="subnav" aria-label="{{ g.label }}">{% for href, label in g.pages %}<a href="{{ href }}"{% if href == path %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav>{% endfor %}
 <div class="frame">
 <aside id="rail" class="rail" aria-label="Outdoor temperature scale, °F"></aside>
 <main id="main" tabindex="-1">
 <div id="banner" class="banner" role="status" hidden></div>
+{% if unseen %}<p class="details">Heat-loss figures are off: there is a heat source the app cannot see ({{ unseen }}). <a href="/systems">Change this</a>.</p>{% endif %}
 {% block content %}{% endblock %}
 <noscript><p class="waiting">This page needs JavaScript to draw its numbers.</p></noscript>
 </main>
 </div>
 <script src="/static/echarts.min.js"></script>
 <script src="/static/theme.js"></script>
+<script src="/static/pick.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

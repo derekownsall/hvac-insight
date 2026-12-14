@@ -33,21 +33,24 @@ def _daily(conn: sqlite3.Connection, sensor_id: str, tz: str) -> pd.Series:
     return by_day.mean()[by_day.count() >= MIN_HOURS]
 
 
-def apply(conn: sqlite3.Connection, days: pd.DataFrame, tz: str) -> pd.DataFrame:
+def apply(conn: sqlite3.Connection, days: pd.DataFrame, tz: str, base: pd.DataFrame | None = None,
+          system: int | None = 1) -> pd.DataFrame:
     """``days`` with ``out_eff`` (and ``house_mean``) added when thermometers have readings; unchanged otherwise."""
-    sensors = conn.execute("SELECT id, place FROM room_sensor").fetchall()
+    sensors = conn.execute("SELECT id, place FROM room_sensor WHERE ? IS NULL OR system = ?", (system, system)).fetchall()
     if not sensors or days.empty:
         return days
-    rows = conn.execute("SELECT date, data_json FROM day").fetchall()
-    data = []
-    for r in rows:
-        try:
-            item = json.loads(r[1] or "{}")
-        except ValueError:
-            item = {}
-        data.append(item if isinstance(item, dict) else {})
-    index = pd.DatetimeIndex(pd.to_datetime([r[0] for r in rows]))
-    indoor, out = (pd.to_numeric(pd.Series([d.get(k) for d in data], index=index, dtype="object"), errors="coerce")
+    if base is None:
+        rows = conn.execute("SELECT date, data_json FROM day").fetchall()
+        data = []
+        for r in rows:
+            try:
+                item = json.loads(r[1] or "{}")
+            except ValueError:
+                item = {}
+            data.append(item if isinstance(item, dict) else {})
+        base = pd.DataFrame(data, index=pd.DatetimeIndex(pd.to_datetime([r[0] for r in rows])))
+    index = pd.DatetimeIndex(base.index)
+    indoor, out = (pd.to_numeric(base[k], errors="coerce") if k in base else pd.Series(float("nan"), index=index)
                    for k in ("indoor_mean", "out_mean"))
     inside, outside = [], []
     for sensor_id, place in sensors:

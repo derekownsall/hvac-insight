@@ -40,7 +40,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException
 
-from hvac import bills, config, db
+from hvac import bills, config, db, systems
 from hvac.analysis.frames import as_utc_ts, local_day_bounds
 from hvac.analysis.stats import AnalysisResult, _clean
 
@@ -50,7 +50,7 @@ WEB_DIR = Path(__file__).parent
 DEFAULT_TZ = "America/New_York"
 JSON_BODY_LIMIT = 1024 * 1024                # every write except an attachment upload
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024          # one attachment
-UPLOAD_PATH = re.compile(r"^/api/(log/\d+/attachments|setup/import-csv)$")
+UPLOAD_PATH = re.compile(r"^/api/(log/\d+/attachments|setup/import-csv|systems/\d+/import)$")
 UPLOAD_OVERHEAD = 1024 * 1024                # multipart framing allowed on top of the file itself
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 _CSP = (
@@ -113,11 +113,65 @@ def render_result(result: AnalysisResult | None) -> dict:
 
 
 # ---- per-request helpers -----------------------------------------------------------------------
+# what belongs to the home; everything else shows the heat pump picked at the top of the page
+_HOME_API = ("/api/settings", "/api/setup", "/api/systems", "/api/sensors", "/api/bills", "/api/house", "/api/health",
+             "/api/alerts", "/api/log", "/api/attachments", "/api/tags")
+_PICKED_PAGES = ("/power",)   # pages whose first render reads the picked heat pump's data
+
+
+def chosen_system(request: Request) -> int:
+    value = request.query_params.get("system") or request.cookies.get("system") or "1"
+    return int(value) if value.isdigit() and len(value) < 4 else 1
+
+
+def served_system(request: Request) -> int:
+    """The heat pump whose database answers this request (1: the home's)."""
+    number, path = chosen_system(request), request.url.path
+    if number == 1 or path.startswith(_HOME_API) or not (path.startswith("/api/") or path in _PICKED_PAGES):
+        return 1
+    ctx = request.app.state.ctx
+    main = ctx.conn_factory() if ctx is not None else db.connect()
+    try:
+        return number if systems.get(main, number) is not None else 1
+    finally:
+        main.close()
+
+
+def connection_factory(request: Request) -> Callable:
+    """A way to open the database this request reads: the home's, or the picked heat pump's."""
+    ctx = request.app.state.ctx
+    base = ctx.conn_factory if ctx is not None else db.connect
+    number = served_system(request)
+    if number == 1:
+        return base
+
+    def open_picked():
+        main = base()
+        if systems.get(main, number) is None:
+            return main
+        try:
+            return systems.open_system(main, number)
+        finally:
+            main.close()
+
+    return open_picked
+
+
+@contextlib.contextmanager
+def main_session(request: Request) -> Iterator:
+    """The home's database, whichever heat pump is picked."""
+    ctx = request.app.state.ctx
+    conn = ctx.conn_factory() if ctx is not None else db.connect()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 @contextlib.contextmanager
 def db_session(request: Request) -> Iterator:
     """A database connection for the length of one request (opened in the thread that uses it)."""
-    ctx = request.app.state.ctx
-    conn = ctx.conn_factory() if ctx is not None else db.connect()
+    conn = connection_factory(request)()
     try:
         yield conn
     finally:
@@ -209,7 +263,7 @@ _GROUPS = [
     ("Now", ["/"]),
     ("History", ["/timeline", "/days", "/log"]),
     ("House", ["/performance", "/rooms", "/sun", "/humidity", "/house", "/compare", "/whatif"]),
-    ("Equipment", ["/equipment", "/cold", "/setbacks", "/heatpump", "/power"]),
+    ("Equipment", ["/equipment", "/cold", "/setbacks", "/systems", "/heatpump", "/power"]),
     ("Setup", ["/setup", "/settings", "/bills", "/health"]),
 ]
 
@@ -229,9 +283,13 @@ def nav_groups(path: str) -> list[dict]:
 
 
 def render_page(request: Request, template: str, title: str, **extra) -> HTMLResponse:
-    with db_session(request) as conn:
+    with main_session(request) as conn:
         tz = get_tz(conn).key
+        listed = [{"id": s["id"], "name": s["name"]} for s in systems.all_systems(conn)]
+        unseen = config.get_setting(conn, "unseen_heat")
+    picked = chosen_system(request)
     context = {
+        "systems": listed, "picked": picked if any(s["id"] == picked for s in listed) else 1, "unseen": unseen,
         "nav": nav_groups(request.url.path), "title": title, "tz": tz, "path": request.url.path,
         "page": template.removesuffix(".html"), **extra,
     }
@@ -346,6 +404,7 @@ def _error_page(status: int, message: str) -> HTMLResponse:
 def create_app(ctx=None, now: Callable[[], datetime] | None = None) -> FastAPI:
     """The dashboard for an `AppContext` (None: open the default database per request).
     ``now`` replaces the clock (tests)."""
+    from hvac.web import api_systems  # noqa: F401  (the Heat pumps page)
     from hvac.web import api_house  # noqa: F401  (the Your house page)
     from hvac.web import api_sensors  # noqa: F401  (the Rooms page)
     from hvac.web import api_core, api_humidity, api_log, api_performance  # noqa: F401  (importing registers their routers)

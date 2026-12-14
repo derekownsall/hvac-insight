@@ -111,20 +111,21 @@ def _zone(zone: str, members: list[dict], thermostat: dict, season: str) -> dict
     return out
 
 
-def report(conn: sqlite3.Connection, now: int) -> dict:
+def report(conn: sqlite3.Connection, now: int, readings: sqlite3.Connection | None = None, system: int = 1) -> dict:
+    readings = readings or conn   # the thermostat of heat pump ``system``
     tz = str(_local_tz(conn))
     end = as_utc_ts(pd.Timestamp(now, unit="s", tz="UTC"))
     start = end - WINDOW
-    samples = load_samples(conn, start, end)
+    samples = load_samples(readings, start, end)
     result = {"season": "heating", "rooms": [], "zones": [], "waiting": []}
-    inside = [s for s in sensors_store.sensors(conn) if s["place"] == "inside"]
+    inside = [s for s in sensors_store.sensors(conn) if s["place"] == "inside" and s["system"] == system]
     if not inside:
         return result
     if samples.empty:
         result["waiting"] = [s["name"] for s in inside]
         return result
     weather = load_weather(conn, start, end, "1h")
-    main = hourly_frame(samples, weather, start, end, gaps=load_gaps(conn, start, end),
+    main = hourly_frame(samples, weather, start, end, gaps=load_gaps(readings, start, end),
                         known_until=samples.attrs.get("known_until"))
     if "temp" not in main:
         main["temp"] = float("nan")

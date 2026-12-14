@@ -171,7 +171,20 @@ CREATE TABLE IF NOT EXISTS room_sensor (
     humidity_entity TEXT,
     zone TEXT NOT NULL DEFAULT '',
     target_heat REAL NOT NULL DEFAULT 68,
-    target_cool REAL NOT NULL DEFAULT 76
+    target_cool REAL NOT NULL DEFAULT 76,
+    system INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS heat_system (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    entities TEXT NOT NULL DEFAULT '',
+    device_mac TEXT NOT NULL DEFAULT '',
+    power_entity TEXT NOT NULL DEFAULT '',
+    units INTEGER NOT NULL DEFAULT 1,
+    tons REAL,
+    backup TEXT NOT NULL DEFAULT 'none'
 );
 
 CREATE TABLE IF NOT EXISTS bill (
@@ -197,7 +210,8 @@ CREATE INDEX IF NOT EXISTS idx_power_circuit_ts ON power(circuit, ts);
 
 
 _ADDED_SENSOR_COLUMNS = (("zone", "TEXT NOT NULL DEFAULT ''"), ("target_heat", "REAL NOT NULL DEFAULT 68"),
-                         ("target_cool", "REAL NOT NULL DEFAULT 76"))
+                         ("target_cool", "REAL NOT NULL DEFAULT 76"),
+                         ("system", "INTEGER NOT NULL DEFAULT 1"))
 
 
 def migrate(conn: sqlite3.Connection) -> None:

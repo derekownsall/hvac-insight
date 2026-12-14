@@ -135,9 +135,9 @@ async def _test_home_assistant(http, chosen: dict, token: str, say) -> None:
     try:
         unit = await client.temperature_unit()
         if chosen["thermostat_source"] == "home_assistant":
-            entity = chosen["ha_climate_entity"]
-            state = await client.state(entity)
-            s = ha.parse_climate(state, unit, 0)
+            entity = chosen["ha_climate_entity"].replace(",", ", ")
+            parsed = [ha.parse_climate(await client.state(e), unit, 0) for e in chosen["ha_climate_entity"].split(",")]
+            s = None if any(p is None for p in parsed) else ha.merge_zones(parsed)
             if s is None:
                 say(False, f"{entity} is unavailable in Home Assistant right now.")
             else:

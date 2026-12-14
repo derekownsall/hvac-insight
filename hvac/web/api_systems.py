@@ -1,0 +1,142 @@
+"""The Heat pumps page: the list of heat pumps, their thermostats, and the whole-home figures."""
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+
+from fastapi import APIRouter, Body, HTTPException, Request, UploadFile
+
+from hvac import config, systems
+from hvac.analysis import changepoint
+from hvac.analysis.frames import load_days
+from hvac.sources import csv_import, factory
+from hvac.web.app import main_session, now_utc, register_router, render_page
+
+router = APIRouter()
+
+_FIELDS = ("name", "source", "entities", "device_mac", "power_entity", "units", "tons", "backup")
+
+
+def _fit_view(fit, why: str | None = None) -> dict:
+    if fit is None or fit.refusal:
+        return {"heat_loss": None, "balance_point": None, "grade": None, "why": why or (fit.refusal if fit else None)}
+    return {"heat_loss": fit.values.get("heat_loss_index"), "balance_point": fit.values.get("balance_point"),
+            "grade": fit.grade, "why": None}
+
+
+@router.get("/api/systems")
+def list_systems(request: Request):
+    now = now_utc(request)
+    with main_session(request) as main:
+        home = systems.home(main, now)
+        out = []
+        for s in systems.all_systems(main):
+            conn = systems.open_system(main, s["id"])
+            try:
+                days = load_days(conn, now - timedelta(days=60), now)
+                week = load_days(conn, now - timedelta(days=7), now)
+                run = week["runtime_heat_min"].sum() + week["runtime_cool_min"].sum() if "runtime_heat_min" in week else None
+                heard = conn.execute("SELECT MAX(received_at) FROM raw_event").fetchone()[0]
+            finally:
+                conn.close()
+            unseen = config.get_setting(main, "unseen_heat")
+            waiting = "No full day of readings yet." if days.empty else None
+            if unseen:
+                waiting = f"Off while there is a heat source the app cannot see ({unseen})."
+            out.append(s | {
+                "run_hours_week": None if run is None or week.empty else round(float(run) / 60, 1),
+                "last_heard": None if heard is None else heard * 1000,
+                "share": home["shares"].get(s["id"]),
+                "fit": _fit_view(None if waiting else changepoint.fit_heating(days), waiting),
+            })
+        try:   # written by the collector when it reads the account's device list
+            thermostats = json.loads(config.get_setting(main, "mrcool_devices") or "[]")
+        except ValueError:
+            thermostats = []
+        return {"systems": out, "unseen_heat": config.get_setting(main, "unseen_heat"), "thermostats": thermostats,
+                "home": _fit_view(home["heat"], home["why"]) | {"basis": home["basis"],
+                                                                  "equal_weights": home["equal_weights"]}}
+
+
+def _values(payload: dict) -> dict:
+    return {k: payload[k] for k in _FIELDS if k in payload}
+
+
+@router.post("/api/systems/add")
+def add_system(request: Request, payload: dict = Body(...)):
+    with main_session(request) as main:
+        values = _values(payload)
+        try:
+            return systems.add(main, values.pop("name", ""), values.pop("source", ""), **values)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+
+def _id(payload: dict) -> int:
+    value = payload.get("id")
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise HTTPException(422, "id must be a number")
+    return value
+
+
+@router.post("/api/systems/update")
+def update_system(request: Request, payload: dict = Body(...)):
+    with main_session(request) as main:
+        system_id = _id(payload)
+        old = systems.get(main, system_id)
+        if old is None:
+            raise HTTPException(404, "no such heat pump")
+        values = {"name": old["name"], "units": old["units"], "tons": old["tons"], "backup": old["backup"]} | _values(payload)
+        try:
+            return systems.update(main, system_id, **values)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+
+@router.post("/api/systems/remove")
+def remove_system(request: Request, payload: dict = Body(...)):
+    with main_session(request) as main:
+        try:
+            systems.remove(main, _id(payload))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+    return {"ok": True}
+
+
+@router.post("/api/systems/unseen")
+def set_unseen(request: Request, payload: dict = Body(...)):
+    with main_session(request) as main:
+        try:
+            systems.set_unseen(main, payload.get("text"))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+    return {"ok": True}
+
+
+@router.post("/api/systems/{system_id}/import")
+def import_readings(system_id: int, request: Request, file: UploadFile):
+    data = file.file.read(csv_import.MAX_BYTES + 1)
+    if len(data) > csv_import.MAX_BYTES:
+        raise HTTPException(413, f"the file is larger than {csv_import.MAX_BYTES // (1024 * 1024)} MB")
+    with main_session(request) as main:
+        if systems.get(main, system_id) is None:
+            raise HTTPException(404, "no such heat pump")
+        conn = systems.open_system(main, system_id)
+    try:
+        try:
+            result = csv_import.import_text(conn, csv_import.decode(data))
+        except csv_import.CsvError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if result["added"]:
+            csv_import.refresh_after_import(conn, result["first_ts"])
+    finally:
+        conn.close()
+    return result | {"message": f"{result['rows']} rows read: {result['added']} added, {result['already']} already there."}
+
+
+@router.get("/systems", include_in_schema=False, name="page_systems")
+def page_systems(request: Request):
+    return render_page(request, "systems.html", "Heat pumps")
+
+
+register_router(router, ("/systems", "Heat pumps"))

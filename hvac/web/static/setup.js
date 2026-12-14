@@ -32,15 +32,21 @@
   /* Fill one select, keeping the chosen (or saved) entity even when it is not in the list. */
   function fill(name, items, chosen) {
     const select = form.elements[name];
-    const options = [option('', name === 'ha_climate_entity' ? 'Choose a thermostat' : 'Not measured')];
+    const several = name === 'ha_climate_entity';
+    const picked = several ? (chosen || '').split(',').filter(Boolean) : [chosen];
+    const options = several ? [] : [option('', 'Not measured')];
     for (const item of items) {
       const watts = typeof item.watts === 'number' ? ', now ' + Math.round(item.watts) + ' W' : '';
       options.push(option(item.entity_id, item.name + ' (' + item.entity_id + watts + ')'));
     }
-    if (chosen && !items.some(i => i.entity_id === chosen)) options.push(option(chosen, chosen));
+    for (const id of picked) if (id && !items.some(i => i.entity_id === id)) options.push(option(id, id));
     select.replaceChildren(...options);
-    select.value = chosen || '';
+    if (several) for (const o of select.options) o.selected = picked.includes(o.value);
+    else select.value = chosen || '';
   }
+
+  const valueOf = name => name === 'ha_climate_entity'
+    ? [...form.elements[name].selectedOptions].map(o => o.value).join(',') : form.elements[name].value;
 
   function visible() {
     const thermostat = form.elements.thermostat_source.value, power = form.elements.power_source.value;
@@ -66,7 +72,7 @@
 
   function values() {
     const body = {};
-    for (const name of [...RADIOS, ...TEXT_FIELDS, ...Object.keys(SELECTS)]) body[name] = form.elements[name].value;
+    for (const name of [...RADIOS, ...TEXT_FIELDS, ...Object.keys(SELECTS)]) body[name] = valueOf(name);
     if (form.elements.ha_token.value) body.ha_token = form.elements.ha_token.value;
     return body;
   }
@@ -84,7 +90,7 @@
     if (form.elements.ha_token.value) body.ha_token = form.elements.ha_token.value;
     const found = await post('/api/setup/find', body);
     for (const [name, kind] of Object.entries(SELECTS)) {
-      let chosen = form.elements[name].value;
+      let chosen = valueOf(name);
       if (!chosen && name === 'ha_climate_entity' && found.climate.length === 1) chosen = found.climate[0].entity_id;
       fill(name, found[kind], chosen);
     }

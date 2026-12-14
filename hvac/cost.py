@@ -52,6 +52,8 @@ def _measured(conn: sqlite3.Connection) -> dict | None:
 def _rated(conn: sqlite3.Connection) -> dict | None:
     b47, b5 = config.get_float(conn, "rated_btuh_47"), config.get_float(conn, "rated_btuh_5")
     hspf2, cop5 = config.get_float(conn, "hspf2"), config.get_float(conn, "cop_5f")
+    units = max(1.0, config.get_float(conn, "units") or 1.0)   # outdoor units that switch on together
+    b47, b5 = b47 and b47 * units, b5 and b5 * units
     if b47 and hspf2 and hspf2 > 0:
         kw, how = b47 / hspf2 / 1000, f"{b47:,.0f} BTU/h at 47 °F divided by HSPF2 {hspf2:g}"
     elif b5 and cop5 and cop5 > 0:

@@ -6,12 +6,12 @@ from datetime import datetime
 
 from fastapi import APIRouter, Body, Form, HTTPException, Request, UploadFile
 
-from hvac import config
+from hvac import config, systems
 from hvac.analysis import engine
 from hvac.analysis import rooms as room_report
 from hvac.sources import csv_import, factory, rooms
 from hvac.sources import home_assistant as ha
-from hvac.web.app import db_session, get_tz, now_utc, register_router, render_page
+from hvac.web.app import get_tz, main_session, now_utc, register_router, render_page
 
 router = APIRouter()
 
@@ -29,18 +29,20 @@ def _now_s(request: Request) -> int:
 
 @router.get("/api/sensors")
 def list_sensors(request: Request):
-    with db_session(request) as conn:
+    with main_session(request) as conn:
         url = config.get_setting(conn, "ha_url")
         return {"sensors": rooms.summary(conn, _now_s(request)),
+                "systems": [{"id": s["id"], "name": s["name"]} for s in systems.all_systems(conn)],
                 "home_assistant_ready": bool(url) and ha.load_token(url, saved_url=url) is not None}
 
 
 @router.post("/api/sensors/add")
 def add_sensor(request: Request, payload: dict = Body(...)):
-    with db_session(request) as conn:
+    with main_session(request) as conn:
         try:
             added = rooms.add(conn, payload.get("name"), payload.get("place"), payload.get("source"),
-                              entity=payload.get("entity") or "", humidity_entity=payload.get("humidity_entity") or "")
+                              entity=payload.get("entity") or "", humidity_entity=payload.get("humidity_entity") or "",
+                              system=payload.get("system") or 1)
             _recalculate(conn)
             return added
         except ValueError as exc:
@@ -49,7 +51,7 @@ def add_sensor(request: Request, payload: dict = Body(...)):
 
 @router.post("/api/sensors/remove")
 def remove_sensor(request: Request, payload: dict = Body(...)):
-    with db_session(request) as conn:
+    with main_session(request) as conn:
         rooms.remove(conn, str(payload.get("id") or ""))
         _recalculate(conn)
     return {"ok": True}
@@ -57,10 +59,10 @@ def remove_sensor(request: Request, payload: dict = Body(...)):
 
 @router.post("/api/sensors/update")
 def update_sensor(request: Request, payload: dict = Body(...)):
-    with db_session(request) as conn:
+    with main_session(request) as conn:
         try:
             rooms.update(conn, str(payload.get("id") or ""), payload.get("zone"), payload.get("target_heat"),
-                         payload.get("target_cool"))
+                         payload.get("target_cool"), payload.get("system"))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
     return {"ok": True}
@@ -68,8 +70,23 @@ def update_sensor(request: Request, payload: dict = Body(...)):
 
 @router.get("/api/sensors/report")
 def sensor_report(request: Request):
-    with db_session(request) as conn:
-        return room_report.report(conn, _now_s(request))
+    with main_session(request) as conn:
+        listed = systems.all_systems(conn)
+        total = {"season": "heating", "rooms": [], "zones": [], "waiting": []}
+        for s in listed:   # each heat pump's rooms are compared with its own thermostat
+            readings = systems.open_system(conn, s["id"])
+            try:
+                got = room_report.report(conn, _now_s(request), readings=readings, system=s["id"])
+            finally:
+                readings.close()
+            label = f"{s['name']}: " if len(listed) > 1 else ""
+            total["rooms"] += [r | {"name": label + r["name"]} for r in got["rooms"]]
+            total["zones"] += [z | {"zone": label + (z["zone"] or "thermostat's zone")} if label else z
+                               for z in got["zones"]]
+            total["waiting"] += got["waiting"]
+            if got["rooms"]:
+                total["season"] = got["season"]
+        return total
 
 
 def _number(payload: dict, key: str, required: bool) -> float | None:
@@ -103,7 +120,7 @@ def add_reading(request: Request, payload: dict = Body(...)):
         ts = int(when.timestamp())
         if ts > now + _FUTURE_S:
             raise HTTPException(422, "time is in the future")
-    with db_session(request) as conn:
+    with main_session(request) as conn:
         sensor = rooms.get(conn, str(payload.get("sensor") or ""))
         if sensor is None or sensor["source"] != "push":
             raise HTTPException(404, "no thermometer with this id is set up to receive readings")
@@ -115,7 +132,7 @@ def import_readings(request: Request, file: UploadFile, sensor: str = Form(...),
     data = file.file.read(csv_import.MAX_BYTES + 1)
     if len(data) > csv_import.MAX_BYTES:
         raise HTTPException(413, f"the file is larger than {csv_import.MAX_BYTES // (1024 * 1024)} MB")
-    with db_session(request) as conn:
+    with main_session(request) as conn:
         if rooms.get(conn, sensor) is None:
             raise HTTPException(404, "no such thermometer")
         try:
@@ -131,7 +148,7 @@ def import_readings(request: Request, file: UploadFile, sensor: str = Form(...),
 @router.post("/api/sensors/find")
 async def find_sensors(request: Request):
     """Home Assistant's temperature and humidity sensors, using the address and token saved on the Setup page."""
-    with db_session(request) as conn:
+    with main_session(request) as conn:
         url = config.get_setting(conn, "ha_url")
     token = ha.load_token(url, saved_url=url) if url else None
     if not token:

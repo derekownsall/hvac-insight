@@ -34,8 +34,8 @@ def clean_setting(key: str, text: str) -> str:
         return ""
     if key == "ha_url":
         return ha.clean_url(text)
-    if key == "ha_climate_entity":
-        return ha.clean_entity(text, "climate")
+    if key == "ha_climate_entity":   # several zone thermostats on one unit are separated by commas
+        return ",".join(ha.clean_entity(part.strip(), "climate") for part in text.split(",") if part.strip())
     if key in HA_POWER_KEYS.values():
         return ha.clean_entity(text, "sensor")
     if key == "shelly_host":

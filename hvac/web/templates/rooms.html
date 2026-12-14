@@ -31,6 +31,7 @@
   <form id="rm-add" class="form">
     <label>Name<input type="text" name="name" maxlength="60" required placeholder="Back bedroom"></label>
     <label>Where it is<select name="place"><option value="inside">Inside</option><option value="outside">Outside, in full shade</option></select></label>
+    <label id="rm-system" hidden>Heat pump that serves it<select name="system"></select></label>
     <label>How readings arrive<select name="source">
       <option value="csv">From a file I upload</option>
       <option value="push">A program sends them here</option>

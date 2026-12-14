@@ -11,6 +11,7 @@ import math
 import re
 import sqlite3
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -18,7 +19,7 @@ import pandas as pd
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import Response
 
-from hvac import alerts, config
+from hvac import alerts, config, systems
 from hvac.analysis import changepoint, engine
 from hvac.analysis import coldlimit, power, solar
 from hvac.analysis.daily import DAY_COLUMNS
@@ -40,10 +41,12 @@ from hvac.web.app import (
     db_session,
     epoch_ms,
     get_tz,
+    main_session,
     now_utc,
     register_router,
     render_result,
     time_range,
+    served_system,
 )
 
 router = APIRouter()
@@ -60,6 +63,12 @@ _ONE_MIN = pd.Timedelta(minutes=1)
 # ---- helpers -----------------------------------------------------------------------------------------
 def _collector(request: Request):
     ctx = request.app.state.ctx
+    number = served_system(request)
+    if number != 1:   # the running collector's status is heat pump 1's
+        with main_session(request) as main:
+            source = systems.get(main, number)["source"]
+        # uploaded files have no live connection to lose
+        return SimpleNamespace(status={"live": False, "source": source}) if source == "csv" else None
     return None if ctx is None else ctx.collector
 
 

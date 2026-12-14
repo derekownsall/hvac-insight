@@ -20,6 +20,7 @@ The first page shows the last 24 hours at a glance: outside and inside temperatu
 - **Equipment**: how the heat pump is holding up, and the temperature where it stops keeping up
 - **What-if**: what air sealing, insulation or a different schedule might save
 - **Cost**: from your electric bill or a power monitor
+- **More than one heat pump**: one history each, and a heat loss for the whole home
 - **Phone alerts** (optional, through [ntfy](https://ntfy.sh)) when something looks wrong
 
 Each answer says how sure it is. Early estimates appear after 5 usable heating days; full results after 21.
@@ -39,6 +40,19 @@ Heat pumps certified by ENERGY STAR can be looked up by model number, which fill
 ratings for you.
 
 ![Choosing your connections](docs/screenshots/setup.jpg)
+
+## More than one heat pump
+
+Optional, on the **Heat pumps** page. Each further heat pump with its own thermostat is added there and keeps its own
+history, in its own file in the data folder; pick which one the pages show at the top. The whole-home heat loss is
+worked out from all of them together. Two outdoor units that switch on together from one thermostat are one entry with
+"units running together" set to 2, and several zone thermostats on one unit are one entry that lists them all.
+
+This has only been tested with simulated data, not a real home with two heat pumps.
+
+- A second MRCOOL thermostat is checked every two minutes, not streamed live.
+- Phone alerts still watch the first heat pump only.
+- Back up the whole data folder, not just `hvac.sqlite3`.
 
 ## Quick start
 

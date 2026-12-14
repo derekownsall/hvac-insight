@@ -296,11 +296,20 @@ class Collector:
                 return d
         return None
 
+    def _note_devices(self, devices: list) -> None:
+        """Keep the account's thermostat names, so the Heat pumps page can offer them."""
+        found = [{"mac": str(d["macAddress"]), "name": str(d.get("deviceName") or d["macAddress"])}
+                 for d in devices if isinstance(d, dict) and d.get("macAddress")]
+        if found and json.dumps(found) != config.get_setting(self.conn, "mrcool_devices"):
+            config.set_setting(self.conn, "mrcool_devices", json.dumps(found))
+            self.conn.commit()
+
     async def poll_once(self) -> None:
         raw = await self.client.devices_raw()
         data = raw.get("data") if isinstance(raw, dict) else None
         devices = data.get("listDevices") if isinstance(data, dict) else None
         devices = devices if isinstance(devices, list) else []
+        self._note_devices(devices)
         if not self.mac:
             picked = self._pick_device(devices)
             if picked and picked.get("macAddress"):
@@ -324,6 +333,12 @@ class Collector:
             if stop.is_set():
                 return
             await self._wait(stop, self.record_every_s)
+
+    async def run_polling(self, stop: asyncio.Event) -> None:
+        """For a further heat pump: read its record now and then, with no second websocket on the account."""
+        row = self.conn.execute("SELECT MAX(received_at) FROM raw_event WHERE source IN ('live', 'record')").fetchone()
+        self._last_event = row[0]
+        await self._poll_loop(stop)
 
     async def run(self, stop: asyncio.Event) -> None:
         row = self.conn.execute(

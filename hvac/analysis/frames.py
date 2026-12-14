@@ -400,7 +400,7 @@ def _local_dates(conn: sqlite3.Connection, start: datetime, end: datetime) -> tu
     return as_utc_ts(start).tz_convert(tz).date().isoformat(), as_utc_ts(end).tz_convert(tz).date().isoformat()
 
 
-def load_days(conn: sqlite3.Connection, start: datetime, end: datetime) -> pd.DataFrame:
+def load_days(conn: sqlite3.Connection, start: datetime, end: datetime, thermometers: bool = True) -> pd.DataFrame:
     """Day rows between the local dates of start and end, ``data_json`` expanded into columns.
     Indexed by naive local date."""
     d0, _ = _local_dates(conn, start, end)
@@ -422,7 +422,20 @@ def load_days(conn: sqlite3.Connection, start: datetime, end: datetime) -> pd.Da
         records.append(rec)
     df = pd.DataFrame(records, columns=None if records else ["coverage_pct", "excluded_reason"])
     df.index = pd.DatetimeIndex(pd.to_datetime([r["date"] for r in rows]), name="date")
-    return house_temp.apply(conn, df, str(_local_tz(conn)))   # optional thermometers
+    _skip_backup_furnace(conn, df)
+    return house_temp.apply(conn, df, str(_local_tz(conn))) if thermometers else df   # optional thermometers
+
+
+def _skip_backup_furnace(conn: sqlite3.Connection, days: pd.DataFrame) -> None:
+    """A furnace running as backup makes the heat pump run less, so those days cannot measure the house."""
+    row = conn.execute("SELECT value FROM setting WHERE key = 'backup_heat'").fetchone()
+    if row is None or row[0] != "furnace" or days.empty:
+        return
+    tz = _local_tz(conn)
+    used = {pd.Timestamp(r[0], unit="s", tz="UTC").tz_convert(tz).tz_localize(None).normalize()
+            for r in conn.execute("SELECT start_ts FROM cycle WHERE aux = 1")}
+    hit = days.index.isin(list(used)) & days["excluded_reason"].isna().to_numpy()
+    days.loc[hit, "excluded_reason"] = "backup furnace"
 
 
 def load_tags(conn: sqlite3.Connection, start: datetime, end: datetime, include_suggested: bool = False) -> pd.DataFrame:

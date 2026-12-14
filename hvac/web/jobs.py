@@ -116,6 +116,7 @@ def data_version(conn: sqlite3.Connection) -> tuple:
     """What a cached result depends on: when any of these move, the same request is computed again."""
     q = lambda sql: tuple(conn.execute(sql).fetchone())  # noqa: E731
     return (
+        conn.execute("PRAGMA database_list").fetchone()[2],   # which heat pump's file
         q("SELECT MAX(date), COUNT(*) FROM day"),
         q("SELECT MAX(id), MAX(created_at) FROM model_fit"),
         q("SELECT MAX(id), MAX(ts) FROM config_change"),
@@ -157,11 +158,9 @@ def respond(job: Job):
 
 def conn_factory_of(request) -> Callable[[], sqlite3.Connection]:
     """How the worker opens its own connection: the app context's factory (or the default database)."""
-    ctx = request.app.state.ctx
-    if ctx is not None:
-        return ctx.conn_factory
-    from hvac import db
-    return db.connect
+    from hvac.web.app import connection_factory
+
+    return connection_factory(request)
 
 
 def jobs_of(app) -> Jobs:

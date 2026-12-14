@@ -1,0 +1,117 @@
+'use strict';
+/* The Heat pumps page. */
+(function () {
+  const $ = id => document.getElementById(id);
+  const el = (tag, attrs, ...kids) => { const e = document.createElement(tag); Object.assign(e, attrs); e.append(...kids); return e; };
+  const add = $('sy-add');
+
+  async function call(path, body) {
+    const options = body === undefined ? {} : { method: 'POST', body: body instanceof FormData ? body : JSON.stringify(body) };
+    if (body !== undefined && !(body instanceof FormData)) options.headers = { 'Content-Type': 'application/json' };
+    const r = await fetch(path, options);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : 'request failed (' + r.status + ')');
+    return j;
+  }
+
+  const unit = basis => basis === 'power' ? 'kWh' : 'run minutes';
+  const sentence = t => t.charAt(0).toUpperCase() + t.slice(1);
+  const loss = (f, basis) => f.heat_loss == null ? sentence(f.why || 'Not known yet.')
+    : f.heat_loss.toFixed(1) + ' ' + unit(basis) + ' for each degree-day; heating starts below ' + f.balance_point.toFixed(0) + ' °F outdoors.';
+  const field = (label, input) => el('label', {}, label, input);
+  const choice = (value, options) => {
+    const s = el('select', {}, ...options.map(([v, t]) => el('option', { value: v, textContent: t })));
+    s.value = value;
+    return s;
+  };
+
+  function card(s) {
+    const name = el('input', { type: 'text', value: s.name, maxLength: 40 });
+    const tons = el('input', { type: 'number', value: s.tons == null ? '' : s.tons, min: 0.5, max: 20, step: 0.5 });
+    const units = el('input', { type: 'number', value: s.units, min: 1, max: 4 });
+    const backup = choice(s.backup, [['none', 'None'], ['strips', 'Electric strips'], ['furnace', 'A furnace']]);
+    const note = el('span', { className: 'more' });
+    const save = el('button', { type: 'button', className: 'small', textContent: 'Save' });
+    const fields = [field('Name', name), field('Size in tons', tons), field('Units running together', units), field('Backup heat', backup)];
+    let entities = null;
+    if (s.id !== 1 && s.source === 'home_assistant') {
+      entities = el('input', { type: 'text', value: s.entities, spellcheck: false });
+      fields.push(field('Thermostats (commas between zones)', entities));
+    }
+    save.addEventListener('click', async () => {
+      const body = { id: s.id, name: name.value, tons: tons.value, units: units.value, backup: backup.value };
+      if (entities) body.entities = entities.value;
+      try { await call('/api/systems/update', body); load(); } catch (e) { note.textContent = 'Not saved: ' + e.message + '.'; }
+    });
+    const parts = [
+      el('span', { className: 'label', textContent: s.name }),
+      el('p', { className: 'more', textContent: s.run_hours_week == null ? 'No full day of readings yet.' : s.run_hours_week + ' h running in the last 7 days.' + (s.share == null ? '' : ' About ' + Math.round(s.share * 100) + '% of the total; this share can swing a lot when two units warm the same air.') }),
+      el('p', { className: 'more', textContent: 'On its own: ' + loss(s.fit) }),
+      el('details', {}, el('summary', { textContent: 'Settings' }), ...fields, save, note,
+        ...(s.id === 1 ? [el('p', { className: 'more' }, 'Its thermostat is chosen on the ', el('a', { href: '/setup', textContent: 'Setup' }), ' page.')] : [])),
+    ];
+    if (s.id !== 1) {
+      const file = el('input', { type: 'file', accept: '.csv,text/csv' });
+      file.addEventListener('change', async () => {
+        const form = new FormData();
+        form.append('file', file.files[0]);
+        note.textContent = 'Reading the file.';
+        try { note.textContent = (await call('/api/systems/' + s.id + '/import', form)).message; load(); } catch (e) { note.textContent = 'Not uploaded: ' + e.message + '.'; }
+      });
+      const remove = el('button', { type: 'button', className: 'small', textContent: 'Remove' });
+      remove.addEventListener('click', async () => {
+        if (!window.confirm('Remove "' + s.name + '"? Its readings are kept in its file.')) return;
+        await call('/api/systems/remove', { id: s.id });
+        document.cookie = 'system=1; path=/; max-age=31536000; SameSite=Lax';
+        location.reload();
+      });
+      parts[3].append(field('Upload past readings (CSV)', file), remove);
+    }
+    return el('div', {}, ...parts);
+  }
+
+  async function load() {
+    const j = await call('/api/systems');
+    $('sy-home').textContent = loss(j.home, j.home.basis);
+    $('sy-home-note').textContent = j.systems.length < 2 ? 'With one heat pump this is the same as the Performance page.'
+      : j.home.heat_loss == null ? ''
+      : j.home.basis === 'power' ? 'Added up from each heat pump\'s power monitor, so it is an electricity figure.'
+      : j.home.equal_weights ? 'Run times added with every unit counted as the same size. Enter each size in tons to improve this.'
+      : 'Run times added, weighted by size. Treat it as rough for variable-speed units.';
+    $('sy-list').replaceChildren(...j.systems.map(card));
+    const taken = j.systems.map(s => s.device_mac);
+    const free = j.thermostats.filter(t => !taken.includes(t.mac));
+    add.elements.device_mac.replaceChildren(...free.map(t => el('option', { value: t.mac, textContent: t.name })));
+    $('sy-mac-note').textContent = free.length ? '' : 'Your MRCOOL sign-in shows no other thermostat.';
+    $('sy-unseen').elements.text.value = j.unseen_heat;
+  }
+
+  function source() {
+    const s = add.elements.source.value;
+    $('sy-mac').hidden = s !== 'smarthvac';
+    $('sy-entities').hidden = $('sy-power').hidden = s !== 'home_assistant';
+  }
+  add.elements.source.addEventListener('change', source);
+
+  add.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    try {
+      const s = await call('/api/systems/add', Object.fromEntries(new FormData(add)));
+      $('sy-add-note').textContent = 'Added ' + s.name + '. Readings start within a minute or two.';
+      add.elements.name.value = '';
+      load();
+    } catch (e) { $('sy-add-note').textContent = 'Not added: ' + e.message + '.'; }
+  });
+
+  $('sy-unseen').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    try {
+      await call('/api/systems/unseen', { text: ev.target.elements.text.value });
+      $('sy-unseen-note').textContent = 'Saved.';
+      load();
+    } catch (e) { $('sy-unseen-note').textContent = 'Not saved: ' + e.message + '.'; }
+  });
+
+  source();
+  load().catch(e => { $('sy-home').textContent = 'Could not load: ' + e.message + '.'; });
+})();

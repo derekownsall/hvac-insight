@@ -111,7 +111,9 @@ def _builtin_jobs() -> dict[str, JobFactory]:
     from hvac.analysis.cycles import refresh_recent_cycles
     from hvac.analysis.engine import analysis_job
     from hvac.cloud.client import CieloClient
+    from hvac import systems
     from hvac.sources import factory, rooms
+    from hvac.sources import systems as system_readers
     from hvac.weather.fetcher import WeatherJobs
 
     async def collector_job(ctx: AppContext) -> None:
@@ -140,6 +142,12 @@ def _builtin_jobs() -> dict[str, JobFactory]:
             conn = ctx.conn_factory()
             try:
                 refresh_recent_cycles(conn, datetime.now(timezone.utc))
+                for s in systems.all_systems(conn)[1:]:
+                    other = systems.open_system(conn, s["id"])
+                    try:
+                        refresh_recent_cycles(other, datetime.now(timezone.utc))
+                    finally:
+                        other.close()
             finally:
                 conn.close()
 
@@ -153,7 +161,10 @@ def _builtin_jobs() -> dict[str, JobFactory]:
     async def sensors_job(ctx: AppContext) -> None:
         await rooms.run(ctx.conn_factory, ctx.http, ctx.stop, time.time)
 
-    return {"sensors": sensors_job, "cycles": cycles_job, "collector": collector_job, "power": power_job, "weather": weather_job, "analysis": analysis_job,
+    async def systems_job(ctx: AppContext) -> None:
+        await system_readers.run(ctx)
+
+    return {"systems": systems_job, "sensors": sensors_job, "cycles": cycles_job, "collector": collector_job, "power": power_job, "weather": weather_job, "analysis": analysis_job,
             "alerts": alerts_job}
 
 

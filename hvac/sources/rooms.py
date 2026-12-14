@@ -32,7 +32,7 @@ _WEEK_S = 7 * 86400
 
 # ---- the list of sensors ---------------------------------------------------------------------------------------------
 def sensors(conn: sqlite3.Connection) -> list[dict]:
-    rows = conn.execute("SELECT id, name, place, source, entity, humidity_entity, zone, target_heat, target_cool "
+    rows = conn.execute("SELECT id, name, place, source, entity, humidity_entity, zone, target_heat, target_cool, system "
                         "FROM room_sensor ORDER BY place, name")
     return [dict(r) for r in rows]
 
@@ -42,7 +42,7 @@ def get(conn: sqlite3.Connection, sensor_id: str) -> dict | None:
 
 
 def add(conn: sqlite3.Connection, name: str, place: str, source: str, *, entity: str = "",
-        humidity_entity: str = "") -> dict:
+        humidity_entity: str = "", system: int = 1) -> dict:
     """Add a sensor (ValueError with a plain reason). Its id comes from the name."""
     name = " ".join(str(name or "").split())
     if not name or len(name) > 60:
@@ -58,6 +58,7 @@ def add(conn: sqlite3.Connection, name: str, place: str, source: str, *, entity:
             raise ValueError("choose the temperature sensor in Home Assistant")
     else:
         entity = humidity_entity = ""
+    system = _system(conn, system)
     taken = {s["id"] for s in sensors(conn)}
     if len(taken) >= MAX_SENSORS:
         raise ValueError(f"no more than {MAX_SENSORS} thermometers")
@@ -67,12 +68,23 @@ def add(conn: sqlite3.Connection, name: str, place: str, source: str, *, entity:
         n += 1
         sensor_id = f"{base}_{n}"
     with conn:
-        conn.execute("INSERT INTO room_sensor(id, name, place, source, entity, humidity_entity) VALUES (?,?,?,?,?,?)",
-                     (sensor_id, name, place, source, entity, humidity_entity))
+        conn.execute("INSERT INTO room_sensor(id, name, place, source, entity, humidity_entity, system) "
+                     "VALUES (?,?,?,?,?,?,?)", (sensor_id, name, place, source, entity, humidity_entity, system))
     return get(conn, sensor_id)
 
 
-def update(conn: sqlite3.Connection, sensor_id: str, zone: str, target_heat, target_cool) -> None:
+def _system(conn: sqlite3.Connection, value) -> int:
+    """The number of an existing heat pump (ValueError otherwise)."""
+    try:
+        number = int(value or 1)
+    except (TypeError, ValueError):
+        number = 0
+    if number != 1 and not conn.execute("SELECT 1 FROM heat_system WHERE id = ?", (number,)).fetchone():
+        raise ValueError("no such heat pump")
+    return number
+
+
+def update(conn: sqlite3.Connection, sensor_id: str, zone: str, target_heat, target_cool, system=None) -> None:
     """Change a thermometer's zone (blank = the thermostat's) and comfort temperatures."""
     zone = " ".join(str(zone or "").split())
     if len(zone) > 40:
@@ -89,6 +101,8 @@ def update(conn: sqlite3.Connection, sensor_id: str, zone: str, target_heat, tar
     with conn:
         conn.execute("UPDATE room_sensor SET zone = ?, target_heat = ?, target_cool = ? WHERE id = ?",
                      (zone, *targets, sensor_id))
+        if system is not None:
+            conn.execute("UPDATE room_sensor SET system = ? WHERE id = ?", (_system(conn, system), sensor_id))
 
 
 def remove(conn: sqlite3.Connection, sensor_id: str) -> None:
@@ -187,7 +201,7 @@ def import_csv(conn: sqlite3.Connection, sensor_id: str, text: str, celsius: boo
 
 
 # ---- what the pages show ---------------------------------------------------------------------------------------------
-def _difference(conn: sqlite3.Connection, sensor: dict, now: int) -> float | None:
+def _difference(conn: sqlite3.Connection, sensor: dict, now: int, readings: sqlite3.Connection | None = None) -> float | None:
     """Mean of (this sensor - the reference) over the last week: the thermostat for a room, the weather service
     outside. Each reading is compared with the latest reference value from the two hours before it."""
     own = between(conn, sensor["id"], now - _WEEK_S, now)
@@ -195,7 +209,7 @@ def _difference(conn: sqlite3.Connection, sensor: dict, now: int) -> float | Non
         sql = "SELECT ts, indoor_temp FROM sample WHERE ts BETWEEN ? AND ? AND indoor_temp IS NOT NULL ORDER BY ts"
     else:
         sql = "SELECT ts, temp FROM weather WHERE ts BETWEEN ? AND ? AND temp IS NOT NULL ORDER BY ts"
-    ref = conn.execute(sql, (now - _WEEK_S - _COMPARE_WITHIN_S, now)).fetchall()
+    ref = (readings or conn).execute(sql, (now - _WEEK_S - _COMPARE_WITHIN_S, now)).fetchall()
     times = [r[0] for r in ref]
     diffs = []
     for r in own:
@@ -206,16 +220,21 @@ def _difference(conn: sqlite3.Connection, sensor: dict, now: int) -> float | Non
 
 
 def summary(conn: sqlite3.Connection, now: int) -> list[dict]:
+    from hvac import systems
+
     out = []
     for s in sensors(conn):
         last = latest(conn, s["id"])
+        readings = conn if s["system"] == 1 or s["place"] != "inside" else systems.open_system(conn, s["system"])
         out.append(s | {
             "ts": None if last is None else last["ts"] * 1000,
             "temp": None if last is None else last["temp"],
             "rh": None if last is None else last["rh"],
-            "difference": _difference(conn, s, now),
+            "difference": _difference(conn, s, now, readings),
             "compared_with": "the thermostat" if s["place"] == "inside" else "the weather service",
         })
+        if readings is not conn:
+            readings.close()
     return out
 
 

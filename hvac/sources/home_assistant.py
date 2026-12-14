@@ -270,6 +270,26 @@ def _changed_at(state) -> float | None:
         return None
 
 
+def merge_zones(samples: list[Sample]) -> Sample:
+    """Several zone thermostats on one unit as one reading: it runs when any zone calls."""
+    if len(samples) == 1:
+        return samples[0]
+
+    def mean(name: str) -> float | None:
+        values = [v for s in samples if (v := getattr(s, name)) is not None]
+        return round(sum(values) / len(values), 1) if values else None
+
+    def any_of(name: str):
+        values = [v for s in samples if (v := getattr(s, name)) is not None]
+        return max(values) if values else None
+
+    modes = [s.mode for s in samples if s.mode]
+    return replace(samples[0], indoor_temp=mean("indoor_temp"), indoor_rh=mean("indoor_rh"), heat_sp=mean("heat_sp"),
+                   cool_sp=mean("cool_sp"), mode=modes[0] if modes else samples[0].mode,
+                   equipment_status=any_of("equipment_status"), fan_running=any_of("fan_running"),
+                   aux_power=any_of("aux_power"))
+
+
 # ---- the thermostat -----------------------------------------------------------------------------------------------------
 class HomeAssistantThermostat(base.SourceBase):
     provider = "home_assistant"
@@ -308,11 +328,14 @@ class HomeAssistantThermostat(base.SourceBase):
         try:
             if self._unit is None:
                 self._unit = await self.api.temperature_unit()
-            state = await self.api.state(self.entity)
+            entities = [e.strip() for e in self.entity.split(",") if e.strip()]
+            states = [await self.api.state(e) for e in entities]
             ts = int(self.now())
-            sample = parse_climate(state, self._unit, ts)
-            if sample is None:
-                return self._fail(f"{self.entity} is unavailable in Home Assistant")
+            parsed = [parse_climate(s, self._unit, ts) for s in states]
+            if any(p is None for p in parsed):   # a missing zone would look like the unit running less
+                missing = ", ".join(e for e, p in zip(entities, parsed) if p is None)
+                return self._fail(f"{missing} is unavailable in Home Assistant")
+            sample, state = merge_zones(parsed), states[0]
             sample = replace(sample, status_changed_ts=self._since(sample, state, ts))
             self.record(sample)
             self._previous = (sample.equipment_status, sample.status_changed_ts)

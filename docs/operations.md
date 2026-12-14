@@ -38,6 +38,8 @@ Folder from the environment variable `HVAC_DATA` (default: `data` in the project
 
 ## Backup and restore
 
+With more than one heat pump there is also a `system-2.sqlite3` (and so on) beside it: back these up the same way.
+
 Stop the app, then copy the whole data folder somewhere safe. To restore, stop the app, put the folder back and start it.
 The database runs in WAL mode, so copy `hvac.sqlite3` together with any `hvac.sqlite3-wal` and `hvac.sqlite3-shm` files,
 or make a consistent copy while running with `sqlite3 hvac.sqlite3 ".backup backup.sqlite3"`.

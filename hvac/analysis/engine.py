@@ -153,7 +153,7 @@ _COLUMNS = "id, kind, window_start, window_end, params_json, cov_json, metrics_j
 def latest(conn: sqlite3.Connection, kind: str) -> AnalysisResult | None:
     """The newest stored result of ``kind`` (the one whose window ends last), or None."""
     row = conn.execute(f"SELECT {_COLUMNS} FROM model_fit WHERE kind = ? ORDER BY window_end DESC, id DESC LIMIT 1", (kind,)).fetchone()
-    return None if row is None else _load(row)
+    return None if row is None else unseen_refusal(conn, kind) or _load(row)
 
 
 def latest_window(conn: sqlite3.Connection, kind: str) -> tuple[pd.Timestamp, pd.Timestamp, AnalysisResult] | None:
@@ -162,7 +162,7 @@ def latest_window(conn: sqlite3.Connection, kind: str) -> tuple[pd.Timestamp, pd
     if row is None:
         return None
     stamp = lambda v: pd.NaT if v is None else pd.Timestamp(int(v), unit="s", tz="UTC")  # noqa: E731
-    return stamp(row["window_start"]), stamp(row["window_end"]), _load(row)
+    return stamp(row["window_start"]), stamp(row["window_end"]), unseen_refusal(conn, kind) or _load(row)
 
 
 def history(conn: sqlite3.Connection, kind: str, *, rolling_only: bool = False) -> list[tuple[pd.Timestamp, pd.Timestamp, AnalysisResult]]:
@@ -242,6 +242,17 @@ def _refresh_derived(conn: sqlite3.Connection, now: pd.Timestamp, tz: ZoneInfo, 
         load_tags(conn, start, now), load_config_changes(conn, start, now, baseline_only=True), tzname,
     )
     save_days(conn, days)
+
+
+_NEEDS_ALL_HEAT = ("cp_heat", "cp_heat_night", "cp_5p", "rc_heat", normal_year.KIND)
+
+
+def unseen_refusal(conn: sqlite3.Connection, kind: str) -> AnalysisResult | None:
+    """A heating figure is refused while the home has a heat source the app gets no data from."""
+    unseen = config.get_setting(conn, "unseen_heat")
+    if not unseen or kind not in _NEEDS_ALL_HEAT:
+        return None
+    return AnalysisResult.refuse(kind, f"there is a heat source the app cannot see ({unseen}), so this would be wrong")
 
 
 def _window_results(kind: str, inp: EngineInput) -> AnalysisResult:
@@ -436,9 +447,17 @@ def _prepare(conn_factory: Callable[[], sqlite3.Connection]) -> tuple[float | No
 
 
 def _run_once(conn_factory: Callable[[], sqlite3.Connection], should_stop: Callable[[], bool] | None = None) -> None:
+    from hvac import systems
+
     conn = conn_factory()
     try:
         run_nightly(conn, datetime.now(timezone.utc), should_stop=should_stop)
+        for s in systems.all_systems(conn)[1:]:   # each further heat pump, in its own database
+            other = systems.open_system(conn, s["id"])
+            try:
+                run_nightly(other, datetime.now(timezone.utc), should_stop=should_stop)
+            finally:
+                other.close()
     finally:
         conn.close()
 
