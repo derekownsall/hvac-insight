@@ -179,18 +179,39 @@ def _replay(args: argparse.Namespace) -> int:
 
     conn = db.connect()
     try:
-        print(f"replayed {replay(conn)} events")
+        for one in _each_heat_pump(conn):
+            print(f"replayed {replay(one)} events")
     finally:
         conn.close()
     return 0
 
 
+def _each_heat_pump(conn):
+    """The main database, then each further heat pump's own (printing its name), closed after use."""
+    from hvac import systems
+
+    yield conn
+    for s in systems.all_systems(conn)[1:]:
+        print(f"{s['name']}:")
+        other = systems.open_system(conn, s["id"])
+        try:
+            yield other
+        finally:
+            other.close()
+
+
 def _import_csv_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("path", help="CSV file: a thermostat export or an ecobee monthly report")
+    p.add_argument("path", nargs="?", help="CSV file: a thermostat export or an ecobee monthly report")
     p.add_argument("--preset", choices=["auto", "generic", "ecobee"], default="auto")
     p.add_argument("--map", action="append", default=[], metavar="FIELD=COLUMN",
                    help="name a column, e.g. --map indoor_temp=Temperature (repeat for more)")
     p.add_argument("--celsius", action="store_true", help="the generic file's temperatures are in °C")
+    p.add_argument("--date-order", choices=["auto", "dmy", "mdy"], default="auto",
+                   help="how dates such as 05/01/2026 are read (auto: worked out from the whole file)")
+    p.add_argument("--replace", action="store_true",
+                   help="first remove readings imported earlier within this file's time range")
+    p.add_argument("--remove-imported", action="store_true",
+                   help="remove every imported reading (live readings stay); no file is read")
 
 
 def _import_csv(args: argparse.Namespace) -> int:
@@ -205,13 +226,20 @@ def _import_csv(args: argparse.Namespace) -> int:
             print(f"--map takes FIELD=COLUMN, not {item!r}")
             return 2
         mapping[field.strip()] = column.strip()
+    if bool(args.path) == args.remove_imported:
+        print("give a CSV file, or --remove-imported alone")
+        return 2
     conn = db.connect()
     try:
-        r = csv_import.import_file(conn, args.path, preset=args.preset, mapping=mapping, celsius=args.celsius)
-        print(f"{r['rows']} rows read ({r['preset']}): {r['added']} added, {r['already']} already there, "
-              f"{r['overlap']} left out because they were recorded live, {r['bad']} unusable")
+        if args.remove_imported:
+            print(csv_import.remove_imported(conn)["message"])
+            return 0
+        r = csv_import.import_file(conn, args.path, preset=args.preset, mapping=mapping, celsius=args.celsius,
+                                   date_order=args.date_order, replace=args.replace)
+        print(f"({r['preset']}) {csv_import.describe(r)}")
+        if r["changed_from"] is not None:
+            csv_import.refresh_after_import(conn, r["changed_from"])
         if r["added"]:
-            csv_import.refresh_after_import(conn, r["first_ts"])
             first, last = (datetime.fromtimestamp(r[k]).date().isoformat() for k in ("first_ts", "last_ts"))
             print(f"For outdoor weather over the imported days run: python -m hvac weather backfill {first} {last}")
             print("The analyses take the new days in at the next nightly run (or run: python -m hvac analyze).")
@@ -364,7 +392,8 @@ def _analyze(args: argparse.Namespace) -> int:
 
     conn = db.connect()
     try:
-        _print_results(engine.run_nightly(conn, datetime.now(timezone.utc), rebuild=args.rebuild))
+        for one in _each_heat_pump(conn):
+            _print_results(engine.run_nightly(one, datetime.now(timezone.utc), rebuild=args.rebuild))
     finally:
         conn.close()
     return 0
@@ -379,8 +408,9 @@ def _rebuild(args: argparse.Namespace) -> int:
 
     conn = db.connect()
     try:
-        print(f"replayed {replay(conn)} events")
-        _print_results(engine.run_nightly(conn, datetime.now(timezone.utc), rebuild=True))
+        for one in _each_heat_pump(conn):
+            print(f"replayed {replay(one)} events")
+            _print_results(engine.run_nightly(one, datetime.now(timezone.utc), rebuild=True))
     finally:
         conn.close()
     return 0

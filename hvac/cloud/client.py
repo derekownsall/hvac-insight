@@ -29,6 +29,8 @@ WEB_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.36"
 )
 REFRESH_AFTER_S = 3000  # the integration refreshes at 3300 s; stay a bit earlier
+AUTH_RETRY_S = 6 * 3600  # a rejected sign-in is tried once more this often, in case the rejection was the cloud's fault
+_monotonic = time.monotonic
 
 
 class CloudError(Exception):
@@ -48,14 +50,16 @@ def _parse(text: str) -> dict:
 
 
 def _check_auth_reply(what: str, status: int, data: dict) -> None:
-    """401/403, or HTTP 200 with a JSON status other than 200, is a rejection;
-    anything else that is not a clean 200 is a cloud problem."""
+    """Only an explicit 401/403 (HTTP, or the JSON status of a 200 reply) is a rejection; anything else that is
+    not a clean 200 (rate limit, maintenance page) is a cloud problem that passes by itself."""
     if status in (401, 403):
         raise AuthError(f"{what}: HTTP {status}; run `python -m hvac login` again")
     if status != 200:
         raise CloudError(f"{what}: HTTP {status}")
-    if data.get("status") != 200:
+    if str(data.get("status")) in ("401", "403"):
         raise AuthError(f"{what}: rejected (status {data.get('status')}); run `python -m hvac login` again")
+    if data.get("status") != 200:
+        raise CloudError(f"{what}: unexpected reply (status {data.get('status')})")
 
 
 async def ping(ws) -> None:
@@ -69,7 +73,9 @@ class CieloClient:
         self.file = Path(session_path)
         self.s: dict = {}
         self._stamp = None  # (mtime_ns, size) of session.json as last read or written by us
-        self._auth_blocked = False  # a refresh was rejected: do not ask the cloud again until session.json changes
+        # a refresh was rejected: do not ask the cloud again until session.json changes or AUTH_RETRY_S has passed
+        self._auth_blocked = False
+        self._blocked_at = 0.0
         self._lock = asyncio.Lock()  # one token refresh at a time (the websocket loop and the poll loop share this client)
         self.reload_if_changed()
 
@@ -104,11 +110,17 @@ class CieloClient:
         os.replace(tmp, self.file)
         self._stamp = self._file_stamp()
 
+    def _block(self) -> None:
+        self._auth_blocked = True
+        self._blocked_at = _monotonic()
+
     def _check_usable(self) -> None:
         """Pick up a new session.json; refuse without touching the cloud when we are signed out or were rejected."""
         self.reload_if_changed()
         if not self.logged_in:
             raise AuthError("not signed in: run `python -m hvac login` first")
+        if self._auth_blocked and _monotonic() - self._blocked_at >= AUTH_RETRY_S:
+            self._auth_blocked = False   # one more try; another rejection blocks it again
         if self._auth_blocked:
             raise AuthError(
                 "the cloud rejected the saved sign-in: run `python -m hvac login` again "
@@ -194,10 +206,12 @@ class CieloClient:
                 return
             if only_if_stale and not self.needs_refresh():
                 return
+            if self._auth_blocked:   # rejected while this caller was waiting its turn
+                raise AuthError("the cloud rejected the saved sign-in: run `python -m hvac login` again")
             try:
                 await self._refresh_locked()
             except AuthError:
-                self._auth_blocked = True
+                self._block()
                 raise
 
     async def _refresh_locked(self) -> None:
@@ -219,7 +233,7 @@ class CieloClient:
             d = data["data"]
             self.s["access_token"] = d["accessToken"]
         except (KeyError, TypeError) as exc:
-            raise AuthError("token refresh reply had no token") from exc
+            raise CloudError("token refresh reply had no token") from exc
         self.s["refresh_token"] = d.get("refreshToken", self.s["refresh_token"])
         self.s["token_time"] = time.time()
         self._save()
@@ -243,7 +257,7 @@ class CieloClient:
                 await self.refresh(seen_token=token)
                 continue
             if status in (401, 403):
-                self._auth_blocked = True
+                self._block()
                 raise AuthError(f"GET {url} unauthorized after refresh")
             if status != 200:
                 raise CloudError(f"GET {url} -> HTTP {status}: {text[:300]}")
@@ -262,7 +276,7 @@ class CieloClient:
             return await self._ws_connect()
         except aiohttp.WSServerHandshakeError as exc:
             if exc.status in (401, 403):
-                self._auth_blocked = True
+                self._block()
                 raise AuthError(f"websocket rejected: HTTP {exc.status}; run `python -m hvac login` again") from exc
             raise CloudError(f"websocket handshake failed: HTTP {exc.status}") from exc
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:

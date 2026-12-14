@@ -33,6 +33,7 @@ DEFAULTS: dict[str, str] = {
     "dashboard_url": "http://localhost:8765",
     "web_host": "127.0.0.1",  # this PC only; the dashboard has no login. Docker sets HVAC_WEB_HOST.
     "web_port": "8765",
+    "web_allowed_hosts": "",            # further host names the dashboard answers to (comma separated)
     "alerts_muted": "",
     "device_mac": "",
     # connections (hvac.sources); tokens are files in the data folder, never settings

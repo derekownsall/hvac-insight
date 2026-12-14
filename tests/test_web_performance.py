@@ -293,8 +293,10 @@ def test_timeline_model_overlay(rc_world, tmp_path):
     assert "model" not in r.json()["series"]
 
 
-def test_normal_year_card_shows_hours_with_intervals(db10, tmp_path):
+def test_normal_year_card_shows_hours_with_intervals(db10, tmp_path, monkeypatch):
     import shutil
+
+    monkeypatch.setattr(engine, "_future", lambda: 2**62)  # the stored dates are this test's "now"
 
     path = tmp_path / "n.sqlite3"
     shutil.copy(db10, path)
@@ -339,8 +341,9 @@ def test_rc_trend_follows_k_ua(tmp_path):
     assert [p["value"] for p in trend] == [0.12, 0.10]
 
 
-def test_trend_leaves_out_the_overlapping_nightly_windows(tmp_path):
+def test_trend_leaves_out_the_overlapping_nightly_windows(tmp_path, monkeypatch):
     """Final review B I2: one trailing window per night must not become one trend point per night."""
+    monkeypatch.setattr(engine, "_future", lambda: 2**62)  # the stored dates are this test's "now"
     conn = db.connect(tmp_path / "t.sqlite3")
     conn.execute("INSERT INTO setting(key, value) VALUES ('tz', 'America/New_York')")
     conn.commit()

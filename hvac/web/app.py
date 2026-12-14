@@ -11,6 +11,9 @@ page code and the API share one set of numbers. Rules every response follows:
 * The dashboard has no login, so it listens on 127.0.0.1 unless the `web_host` setting (or the
   `HVAC_WEB_HOST` environment variable, used by Docker) says otherwise; writes from another
   site's page (a browser `Origin` that is not this host) are refused.
+* Every request, reads included, must ask for a name the app knows in its `Host` header, so that a
+  web page whose own domain name has been pointed at this PC (DNS rebinding) gets nothing. See
+  `host_allowed`; further names go in the `web_allowed_hosts` setting or `HVAC_ALLOWED_HOSTS`.
 
 Later tasks add a page with `register_router(router, ("/path", "Nav label"))` and render it with
 `render_page`.
@@ -20,10 +23,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import html
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 from collections.abc import Callable, Iterator
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -50,7 +55,7 @@ WEB_DIR = Path(__file__).parent
 DEFAULT_TZ = "America/New_York"
 JSON_BODY_LIMIT = 1024 * 1024                # every write except an attachment upload
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024          # one attachment
-UPLOAD_PATH = re.compile(r"^/api/(log/\d+/attachments|setup/import-csv|systems/\d+/import)$")
+UPLOAD_PATH = re.compile(r"^/api/(log/\d+/attachments|setup/import-csv|systems/\d+/import|sensors/import)$")
 UPLOAD_OVERHEAD = 1024 * 1024                # multipart framing allowed on top of the file itself
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 _CSP = (
@@ -64,7 +69,8 @@ class SafeJSONResponse(JSONResponse):
     """Strict JSON: NaN/inf/NaT/NA become null, timestamps become ISO strings, numpy scalars Python ones."""
 
     def render(self, content) -> bytes:
-        return json.dumps(_clean(content), allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        text = json.dumps(_clean(content), allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+        return text.encode("utf-8", "replace")   # a lone surrogate echoed back must not crash the answer
 
 
 def _intervals(intervals: dict) -> dict:
@@ -121,7 +127,7 @@ _PICKED_PAGES = ("/power",)   # pages whose first render reads the picked heat p
 
 def chosen_system(request: Request) -> int:
     value = request.query_params.get("system") or request.cookies.get("system") or "1"
-    return int(value) if value.isdigit() and len(value) < 4 else 1
+    return int(value) if value.isascii() and value.isdigit() and len(value) < 4 else 1
 
 
 def served_system(request: Request) -> int:
@@ -198,6 +204,7 @@ def epoch_ms(ts) -> int | None:
 
 
 _DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_YEARS = (1900, 2200)   # outside this, date arithmetic (a day earlier, 90 days back) can leave the calendar
 
 
 def parse_when(value: str, tz: ZoneInfo, name: str, *, end: bool = False) -> pd.Timestamp:
@@ -205,6 +212,8 @@ def parse_when(value: str, tz: ZoneInfo, name: str, *, end: bool = False) -> pd.
     ``end`` its end); a time without an offset is local; anything unreadable is a 422."""
     text = value.strip()
     try:
+        if text[:4].isdigit() and not _YEARS[0] <= int(text[:4]) <= _YEARS[1]:
+            raise ValueError("year out of range")
         if _DATE_ONLY.match(text):
             a, b = local_day_bounds(date.fromisoformat(text), tz)
             return b if end else a
@@ -235,7 +244,9 @@ def valid_date(value) -> str:
     """A real calendar date as YYYY-MM-DD, else a 422."""
     if isinstance(value, str) and _DATE_ONLY.match(value.strip()):
         try:
-            return date.fromisoformat(value.strip()).isoformat()
+            day = date.fromisoformat(value.strip())
+            if _YEARS[0] <= day.year <= _YEARS[1]:
+                return day.isoformat()
         except ValueError:
             pass
     raise HTTPException(422, "date must be a real calendar date written YYYY-MM-DD")
@@ -314,13 +325,76 @@ _page("/health", "health.html", "Data health", "Data health")
 _page("/settings", "settings.html", "Settings", "Settings")
 
 
+# ---- which host names are answered -----------------------------------------------------------------
+_HOST_HEADER = re.compile(r"^(\[[0-9A-Fa-f:.%A-Za-z]+\]|[^\[\]:/@\\?#\s]+)(:\d{1,5})?$")
+
+
+def _host_name(header: str) -> str | None:
+    """The name in a Host header, lower-cased, without port, brackets or final dot; None if it is not one."""
+    m = _HOST_HEADER.match(header)
+    return None if m is None else m[1].strip("[]").lower().rstrip(".") or None
+
+
+def _is_ip(name: str) -> bool:
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+def host_allowed(header: str, configured: Callable[[], list[str]]) -> bool:
+    """Whether a request that asks for ``header`` is answered: an IP address (which cannot be rebound), localhost,
+    this PC's own name, a Tailscale ``*.ts.net`` name, or one of ``configured`` (only looked up if needed)."""
+    name = _host_name(header)
+    if name is None:
+        return False
+    own = socket.gethostname().lower()
+    if name == "localhost" or _is_ip(name) or name.endswith(".ts.net") or name in (own, f"{own}.local"):
+        return True
+    return any(name == entry or (entry.startswith("*.") and name.endswith(entry[1:])) for entry in configured())
+
+
+def _configured_hosts(ctx) -> list[str]:
+    """Names from the environment and the settings `web_allowed_hosts`, `dashboard_url` and `web_host`."""
+    listed = [os.environ.get("HVAC_ALLOWED_HOSTS", ""), os.environ.get("HVAC_WEB_HOST", "")]
+    conn = ctx.conn_factory() if ctx is not None else db.connect()
+    try:
+        listed += [config.get_setting(conn, "web_allowed_hosts"), config.get_setting(conn, "web_host")]
+        url = config.get_setting(conn, "dashboard_url")
+    finally:
+        conn.close()
+    try:
+        listed.append(urlparse(url).hostname or "")
+    except ValueError:
+        pass
+    out = []
+    for entry in re.split(r"[,\s]+", ",".join(listed).lower()):
+        entry = re.sub(r":\d+$", "", entry).rstrip(".")
+        if entry:
+            out.append(entry)
+    return out
+
+
+def _refused_host(header: str) -> str:
+    shown = re.sub(r"[^A-Za-z0-9.:_\[\]-]", "?", header[:100])
+    name = _host_name(header) or "the-name"
+    name = re.sub(r"[^a-z0-9._-]", "", name)[:100]
+    return (f"This dashboard does not answer to the name '{shown}'. Open it by its IP address or as "
+            f"http://localhost:8765. To allow the name, set the environment variable HVAC_ALLOWED_HOSTS={name} "
+            "(Docker: under 'environment' in docker-compose.yml) and restart, or run "
+            f"python -m hvac settings set web_allowed_hosts {name} (separate several names with commas).")
+
+
 # ---- security and size guard ------------------------------------------------------------------------
 class _Guard:
-    """Pure ASGI middleware: refuses writes from another site, caps request bodies (streamed, so an
-    oversize upload is cut off instead of buffered whole), and adds the security headers."""
+    """Pure ASGI middleware: refuses requests for a host name it does not know and writes from another site, caps
+    request bodies (streamed, so an oversize upload is cut off instead of buffered whole), and adds the security
+    headers."""
 
-    def __init__(self, app):
+    def __init__(self, app, hosts: Callable[[], list[str]] = list):
         self.app = app
+        self.hosts = hosts
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -348,8 +422,12 @@ class _Guard:
             await SafeJSONResponse({"detail": detail}, status_code=status, headers={"Connection": "close"})(scope, receive, send_with_headers)
 
         wrapped = receive
+        headers = Headers(scope=scope)
+        asked = headers.getlist("host")
+        if len(asked) != 1 or not host_allowed(asked[0], self.hosts):
+            await refuse(403, _refused_host(asked[0] if asked else ""))
+            return
         if scope["method"] not in _SAFE_METHODS:
-            headers = Headers(scope=scope)
             origin = headers.get("origin")
             if origin is not None and urlparse(origin).netloc.lower() != headers.get("host", "").lower():
                 await refuse(403, "cross-site request refused")
@@ -450,7 +528,13 @@ def create_app(ctx=None, now: Callable[[], datetime] | None = None) -> FastAPI:
             return SafeJSONResponse({"detail": "internal error; see the log"}, status_code=500)
         return _error_page(500, "Something went wrong; the details are in the log.")
 
-    app.add_middleware(_Guard)
+    @app.exception_handler(OverflowError)
+    @app.exception_handler(UnicodeEncodeError)
+    async def unusable_value(request: Request, exc: Exception):   # a 400-digit number or id, a lone surrogate
+        log.info("unusable value on %s %s: %s", request.method, request.url.path, type(exc).__name__)
+        return SafeJSONResponse({"detail": "a number is too large, or a text is not valid Unicode"}, status_code=422)
+
+    app.add_middleware(_Guard, hosts=lambda: _configured_hosts(ctx))
     return app
 
 
@@ -466,20 +550,48 @@ def bind_address(conn) -> tuple[str, int]:
     return host, port
 
 
+def can_listen(host: str) -> bool:
+    """Whether this PC can serve on ``host``: an address of its own (or 0.0.0.0 / ::), or a name for one."""
+    if re.fullmatch(r"[\d.]+", host) and not _is_ip(host):
+        return False   # "127.0.0" would be read as some other address
+    try:
+        found = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    except (OSError, UnicodeError):
+        return False
+    for family, kind, proto, _, address in found:
+        try:
+            with socket.socket(family, kind, proto) as s:
+                s.bind(address)
+                return True
+        except OSError:
+            continue
+    return False
+
+
 class _Server(uvicorn.Server):
     @contextlib.contextmanager
     def capture_signals(self):
         yield  # the runner owns Ctrl+C / SIGTERM; it sets ctx.stop and web_job asks this server to exit
 
 
+_RECHECK_HOST_S = 60
+
+
 async def web_job(ctx) -> None:
     """Runner job: serve the dashboard until ``ctx.stop`` is set, then shut the server down cleanly.
-    A port that cannot be bound raises RuntimeError, so the supervisor logs it and retries later."""
+    A port that cannot be bound raises RuntimeError, so the supervisor logs it and retries later. An address this PC
+    does not have (a typo, or a network that is not up yet) does not lock the owner out: the dashboard is served on
+    127.0.0.1, and restarted once the address appears."""
     conn = ctx.conn_factory()
     try:
         host, port = bind_address(conn)
     finally:
         conn.close()
+    wanted = None
+    if not await asyncio.to_thread(can_listen, host):
+        log.error("web_host %r is not an address of this computer; serving on 127.0.0.1 only. Fix it on the Settings "
+                  "page or with: python -m hvac settings set web_host 127.0.0.1", host)
+        wanted, host = host, "127.0.0.1"
     cfg = uvicorn.Config(
         create_app(ctx), host=host, port=port, log_config=None, access_log=False, lifespan="off", ws="none",
         timeout_graceful_shutdown=3,
@@ -494,8 +606,16 @@ async def web_job(ctx) -> None:
 
     task = asyncio.create_task(serve(), name="web-server")
     waiter = asyncio.create_task(ctx.stop.wait())
+    appeared = False
     try:
-        await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        while True:
+            done, _ = await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED,
+                                         timeout=None if wanted is None else _RECHECK_HOST_S)
+            if done:
+                break
+            if await asyncio.to_thread(can_listen, wanted):
+                appeared = True
+                break
     except asyncio.CancelledError:
         server.should_exit = True
         task.cancel()
@@ -504,3 +624,5 @@ async def web_job(ctx) -> None:
         waiter.cancel()
     server.should_exit = True
     await task
+    if appeared:
+        raise RuntimeError(f"{wanted} is available now; restarting the web server to serve on it")

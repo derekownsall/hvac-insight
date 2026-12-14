@@ -23,7 +23,15 @@ restarts a crashed job itself after 60 seconds; start-up errors go to `data/logs
 The password is typed by you at `python -m hvac login`; it is used once to get tokens and is never stored. The tokens are
 in `session.json` in the data folder. If the Health page or an alert says the sign-in was refused (password changed,
 session expired), run `python -m hvac login` again. The running app picks up the new tokens within a few minutes (no restart needed); until
-then it stops asking the cloud with the rejected sign-in.
+then it stops asking the cloud with the rejected sign-in, apart from one more try every 6 hours.
+
+## Wrong PC clock, offline thermostat, outages
+
+- A thermostat the cloud reports as offline is recorded as a gap ("thermostat offline"), not as its last state.
+- A PC clock set before 2025 is ignored; a clock put back makes no gap; a gap made by a clock that ran ahead is removed
+  once the clock is right. `python -m hvac rebuild` (run with the clock right) also repairs gaps.
+- A connection alert that could not reach ntfy is delivered afterwards. The Health page shows when the weather was last
+  fetched; after an outage the missing archive days are fetched from the last stored day on.
 
 ## Where the data lives
 
@@ -40,7 +48,10 @@ Folder from the environment variable `HVAC_DATA` (default: `data` in the project
 
 With more than one heat pump there is also a `system-2.sqlite3` (and so on) beside it: back these up the same way.
 
-Stop the app, then copy the whole data folder somewhere safe. To restore, stop the app, put the folder back and start it.
+Stop the app, then copy the whole data folder somewhere safe. To restore, stop the app, **first delete any
+`hvac.sqlite3-wal` and `hvac.sqlite3-shm` (and `system-*.sqlite3-wal` / `-shm`) in the data folder**, then put the backup
+back and start it. Those files belong to the database that was there before; left beside a restored file they can
+damage it.
 The database runs in WAL mode, so copy `hvac.sqlite3` together with any `hvac.sqlite3-wal` and `hvac.sqlite3-shm` files,
 or make a consistent copy while running with `sqlite3 hvac.sqlite3 ".backup backup.sqlite3"`.
 
@@ -54,7 +65,9 @@ Everything except the raw events, the weather and the house log can be recompute
 - `python -m hvac analyze` runs the analyses now; `python -m hvac analyze --rebuild` first rebuilds every cycle and day
   from the first sample.
 - `python -m hvac rebuild` replays the raw events into samples and configuration changes, rebuilds every derived table and
-  re-runs the analyses. Use it after a parser fix or if derived tables look wrong.
+  re-runs the analyses, for every heat pump. Use it after a parser fix or if derived tables look wrong. It is safe to
+  interrupt: the replay is all or nothing, and unfinished analyses are redone at the next start. Edits and files on
+  automatic log entries are kept.
 - The nightly run happens at 02:00 local time, and once at start-up if the last run is more than a day old.
 
 ## First-time setup of the house

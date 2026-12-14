@@ -6,48 +6,65 @@ enough of them; else it is worked out from the certified ratings and marked ``ro
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import date
 
-import numpy as np
-
 from hvac import config, tariff
 from hvac.analysis import engine
+from hvac.sources.base import CIRCUITS
 
 MIN_RUNNING_MINUTES = 60           # this much measured heating (or cooling) before the monitor replaces the estimate
 LOOK_BACK_S = 400 * 86400
 BTUH_PER_WATT = 3.412142
 
 
+# one row per minute and circuit while running, then the two averages: all in the database, not reading by reading
+_MEASURED = """
+WITH run(a, b) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)),
+per(circuit, minute, watts) AS MATERIALIZED (
+    SELECT p.circuit, CAST(p.ts AS INTEGER) / 60, AVG(p.watts)
+    FROM run CROSS JOIN (SELECT 'heat_pump' AS name UNION ALL SELECT 'air_handler') AS c
+    CROSS JOIN power AS p ON p.circuit = c.name AND p.ts >= MAX(run.a, ?) AND p.ts < run.b
+    WHERE p.watts IS NOT NULL GROUP BY 1, 2)
+SELECT COUNT(*), AVG(o.watts), AVG(i.watts) FROM per AS o
+LEFT JOIN per AS i ON i.circuit = 'air_handler' AND i.minute = o.minute
+WHERE o.circuit = 'heat_pump'
+"""
+
+
+def _running(conn: sqlite3.Connection, mode: str) -> list[list[int]]:
+    """The stretches covered by the cycles of ``mode`` without backup heat, overlaps joined."""
+    out: list[list[int]] = []
+    for start, end in conn.execute("SELECT start_ts, end_ts FROM cycle WHERE mode = ? AND COALESCE(aux, 0) = 0 "
+                                   "AND end_ts IS NOT NULL ORDER BY start_ts", (mode,)):
+        if out and start <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], end)
+        elif end > start:
+            out.append([start, end])
+    return out
+
+
 def _measured(conn: sqlite3.Connection, mode: str = "heat") -> dict | None:
     """Mean kW of the heat pump (plus the air handler at the same minutes) over minutes of ``mode`` ("heat" or "cool")
     without backup heat."""
-    rows = conn.execute(
-        "SELECT ts, circuit, watts FROM power WHERE circuit IN ('heat_pump', 'air_handler') AND watts IS NOT NULL "
-        "AND ts >= (SELECT COALESCE(MAX(ts), 0) FROM power) - ? ORDER BY ts", (LOOK_BACK_S,)).fetchall()
-    cycles = conn.execute("SELECT start_ts, end_ts FROM cycle WHERE mode = ? AND COALESCE(aux, 0) = 0 "
-                          "AND end_ts IS NOT NULL ORDER BY start_ts", (mode,)).fetchall()
-    if not rows or not cycles:
+    newest = [conn.execute("SELECT MAX(ts) FROM power WHERE circuit = ?", (c,)).fetchone()[0]   # the index answers it
+              for c in CIRCUITS]
+    newest = max((t for t in newest if t is not None), default=None)
+    running = _running(conn, mode)
+    if newest is None or not running:
         return None
-    starts = np.array([c[0] for c in cycles], dtype="float64")
-    reach = np.maximum.accumulate(np.array([c[1] for c in cycles], dtype="float64"))
-    ts = np.array([r[0] for r in rows], dtype="float64")
-    at = np.searchsorted(starts, ts, side="right") - 1
-    running = (at >= 0) & (ts < reach[np.clip(at, 0, None)])
-    minutes: dict[str, dict[int, list[float]]] = {"heat_pump": {}, "air_handler": {}}
-    for row, on in zip(rows, running):
-        if on:
-            minutes[row[1]].setdefault(int(row[0]) // 60, []).append(float(row[2]))
-    outdoor = {m: sum(v) / len(v) for m, v in minutes["heat_pump"].items()}
-    if len(outdoor) < MIN_RUNNING_MINUTES:
+    since = newest - LOOK_BACK_S
+    running = [r for r in running if r[1] > since]
+    count, outdoor, indoor = conn.execute(_MEASURED, (json.dumps(running), since)).fetchone()
+    if count < MIN_RUNNING_MINUTES:
         return None
-    indoor = [sum(v) / len(v) for m, v in minutes["air_handler"].items() if m in outdoor]
-    watts = sum(outdoor.values()) / len(outdoor) + (sum(indoor) / len(indoor) if indoor else 0.0)
+    watts = outdoor + (indoor or 0.0)
     if watts <= 0:
         return None
-    what = "outdoor unit and air handler" if indoor else "heat pump circuit only"
+    what = "outdoor unit and air handler" if indoor is not None else "heat pump circuit only"
     return {"kw": watts / 1000, "rough": False,
-            "source": f"measured by the power monitor over {len(outdoor) / 60:.0f} hours of "
+            "source": f"measured by the power monitor over {count / 60:.0f} hours of "
                       f"{'heating' if mode == 'heat' else 'cooling'} ({what})"}
 
 

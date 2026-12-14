@@ -1,6 +1,11 @@
+import os
+
 import pytest
 
 from hvac import db
+
+# TestClient calls itself "testserver"; the dashboard answers only to names it knows
+os.environ["HVAC_ALLOWED_HOSTS"] = "testserver"
 
 
 @pytest.fixture

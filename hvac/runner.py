@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import sqlite3
 import sys
@@ -57,11 +58,29 @@ def registered_jobs() -> dict[str, JobFactory]:
 
 
 # ---- logging ---------------------------------------------------------------------
+class _LogHandler(RotatingFileHandler):
+    """Windows cannot rename a file another program has open (someone watching the log). Then keep appending and
+    rotate later, instead of losing every line until it is closed."""
+
+    def doRollover(self) -> None:
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        probe = self.baseFilename + ".rotating"
+        try:
+            os.replace(self.baseFilename, probe)   # try before the backups are shuffled
+            os.replace(probe, self.baseFilename)
+        except OSError:
+            self.stream = self._open()
+            return
+        super().doRollover()
+
+
 def setup_logging(log_dir: Path | None = None) -> RotatingFileHandler:
     """Log to <data>/logs/hvac.log (rotating). Returns the handler so callers can remove it."""
     log_dir = Path(log_dir) if log_dir is not None else config.data_dir() / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(
+    handler = _LogHandler(
         log_dir / "hvac.log", maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8"
     )
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))

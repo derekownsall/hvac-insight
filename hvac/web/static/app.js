@@ -228,6 +228,21 @@
     text('now-cold-sub', lim ? 'The heat pump keeps up until it is about ' + num(lim.limit_f, 0) + ' °F outside' + (lim.interval ? ' (' + range(lim.interval, 0) + ')' : '') + ', from the ' + (lim.kind === 'hot_limit_phys' ? 'thermal model' : 'measured hours') + '.' : 'The hot limit is not known yet: it needs hot days of cooling.');
   }
 
+  /* What the Now page says about running and the setting. In auto the direction is what the equipment last did; until
+     it has done something, mode_name is "auto" and both setpoints are shown. */
+  function nowWords(s) {
+    const word = s.mode_name === 'cool' ? 'cooling' : s.mode_name === 'auto' ? null : 'heating';
+    const status = s.running ? word || 'running'
+      : s.running == null ? 'Not known. The thermostat does not say whether it is running.'
+        : s.mode_name === 'off' ? 'No, the system is switched off.' : 'No, it is idle.';
+    const auto = s.auto ? ' (auto mode)' : '';
+    const setting = s.mode_name === 'auto'
+      ? 'Set to ' + num(s.heat_sp, 0) + ' °F for heating and ' + num(s.cool_sp, 0) + ' °F for cooling' + auto
+      : 'Set to ' + num(s.setpoint, 0) + ' °F for ' + (s.mode_name === 'off' ? 'nothing (off)' : word) + auto;
+    return { status, setting };
+  }
+  // end nowWords
+
   // ---- Now ------------------------------------------------------------------------------
   async function pageNow() {
     let first = true, serverNow = null;
@@ -252,15 +267,15 @@
         text('now-since', '');
       } else if (s.running) {
         const mins = j.running_since ? (j.now - j.running_since) / 60000 : null;
-        const what = s.mode_name === 'cool' ? 'cooling' : 'heating';
-        status.replaceChildren('Yes, ' + what + (s.aux_power ? ' with the backup heat on' : '') + (mins != null ? ' for ' : ''), ...(mins != null ? D(mins) : []), '.');
+        const what = nowWords(s).status;
+        status.replaceChildren('Yes, ' + (what === 'running' ? 'it is running' : what) + (s.aux_power ? ' with the backup heat on' : '') + (mins != null ? ' for ' : ''), ...(mins != null ? D(mins) : []), '.');
         text('now-since', j.running_since ? 'Since ' + clock(j.running_since) + '.' : '');
       } else {
-        status.replaceChildren(s.mode_name === 'off' ? 'No, the system is switched off.' : 'No, it is idle.');
+        status.replaceChildren(nowWords(s).status);
         text('now-since', s.mode_name === 'off' ? '' : [s.idle_since ? 'Stopped at ' + clock(s.idle_since) + '.' : '', s.hold_active ? 'Holding the setting.' : ''].join(' ').trim());
       }
       put('now-indoor', ...(s && fin(s.indoor_temp) ? N(s.indoor_temp, 1, '°F') : [h('span', { class: 'waiting' }, 'No reading yet.')]));
-      text('now-setpoint', s ? 'Set to ' + num(s.setpoint, 0) + ' °F for ' + (s.mode_name === 'cool' ? 'cooling' : s.mode_name === 'off' ? 'nothing (off)' : 'heating') + (fin(s.indoor_rh) ? ', ' + num(s.indoor_rh, 0) + '% humidity.' : '.') : '');
+      text('now-setpoint', s ? nowWords(s).setting + (fin(s.indoor_rh) ? ', ' + num(s.indoor_rh, 0) + '% humidity.' : '.') : '');
       const o = j.outdoor;
       put('now-outdoor', ...(o && fin(o.temp) ? N(o.temp, 1, '°F') : [h('span', { class: 'waiting' }, 'No recent weather.')]));
       text('now-outdoor-sub', o ? 'Wind ' + num(o.wind, 0) + ' mph' + (!fin(o.ghi) || !(o.sun_elevation > 0) ? '.' : o.ghi > 450 ? ', bright sun.' : o.ghi > 150 ? ', some sun.' : ', little sun.') : 'Weather is fetched every hour once the location is set in Settings.');
@@ -618,6 +633,10 @@
     text('h-link-sub', (c.last_event != null ? 'Last heard ' + stamp(c.last_event) + '.' : '') + (c.last_error ? ' Last error: ' + c.last_error + '.' : ''));
     text('h-samples', j.samples.count ? j.samples.count.toLocaleString('en-US') + ' readings stored.' : 'No readings stored yet.');
     text('h-samples-sub', j.samples.count ? 'From ' + stamp(j.samples.first) + ' to ' + stamp(j.samples.last) + '.' : '');
+
+    const sensors = j.power_status || [];   // an app not restarted since an update sends none
+    document.getElementById('h-power').hidden = !sensors.length;
+    put('h-power-list', ...sensors.map(p => h('li', { class: p.ok ? null : 'status-problem' }, p.label + ' (' + p.entity + '): ' + p.message + '.')));
 
     const cov = j.coverage;
     const good = cov.filter(d => fin(d.coverage_pct) && d.coverage_pct >= 95).length;

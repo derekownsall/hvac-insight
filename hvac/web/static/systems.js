@@ -54,12 +54,28 @@
         ...(s.id === 1 ? [el('p', { className: 'more' }, 'Its thermostat is chosen on the ', el('a', { href: '/setup', textContent: 'Setup' }), ' page.')] : [])),
     ];
     if (s.id !== 1) {
+      const preset = choice('auto', [['auto', 'Detect'], ['ecobee', 'ecobee monthly report'], ['generic', 'Generic columns']]);
+      const order = choice('auto', [['auto', 'Work it out from the file'], ['mdy', 'Month/day/year'], ['dmy', 'Day/month/year']]);
+      const celsius = el('input', { type: 'checkbox' });
+      const replace = el('input', { type: 'checkbox' });
+      const mapping = el('textarea', { rows: 2, spellcheck: false, placeholder: 'indoor_temp=Room temperature' });
       const file = el('input', { type: 'file', accept: '.csv,text/csv' });
       file.addEventListener('change', async () => {
         const form = new FormData();
         form.append('file', file.files[0]);
+        form.append('preset', preset.value);
+        form.append('date_order', order.value);
+        form.append('celsius', celsius.checked);
+        form.append('replace', replace.checked);
+        form.append('mapping', mapping.value);
+        file.value = '';   // so the same file can be chosen again with other settings
         note.textContent = 'Reading the file.';
         try { note.textContent = (await call('/api/systems/' + s.id + '/import', form)).message; load(); } catch (e) { note.textContent = 'Not uploaded: ' + e.message + '.'; }
+      });
+      const undo = el('button', { type: 'button', className: 'small', textContent: 'Remove imported readings' });
+      undo.addEventListener('click', async () => {
+        if (!window.confirm('Remove every reading imported from files for "' + s.name + '"? Readings recorded live stay.')) return;
+        try { note.textContent = (await call('/api/systems/' + s.id + '/remove-imported', { confirm: true })).message; load(); } catch (e) { note.textContent = 'Not removed: ' + e.message + '.'; }
       });
       const remove = el('button', { type: 'button', className: 'small', textContent: 'Remove' });
       remove.addEventListener('click', async () => {
@@ -68,7 +84,10 @@
         document.cookie = 'system=1; path=/; max-age=31536000; SameSite=Lax';
         location.reload();
       });
-      parts[parts.length - 1].append(field('Upload past readings (CSV)', file), remove);   // the Settings box
+      parts[parts.length - 1].append(field('File layout', preset), field('Date order', order),
+        field('Temperatures are in °C (generic files)', celsius), field('Replace readings imported for the same times', replace),
+        field('Column names, if not recognised (field=Column name)', mapping),
+        field('Upload past readings (CSV)', file), undo, remove);   // the Settings box
     }
     return el('div', {}, ...parts);
   }

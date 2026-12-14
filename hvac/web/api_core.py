@@ -33,11 +33,14 @@ from hvac.analysis.frames import (
     secs,
     state_on_grid,
 )
+from hvac.analysis.direction import AUTO, effective_mode_name
 from hvac.cloud.parse import mode_name
-from hvac.sources import rooms
+from hvac.collector import CLOCK_SLACK_S, offline_since
+from hvac.sources import base as sources_base, rooms
 from hvac.sources.factory import CONNECTION_KEYS, clean_setting
 from hvac.weather.store import load_weather
 from hvac.web.app import (
+    can_listen,
     db_session,
     epoch_ms,
     get_tz,
@@ -81,7 +84,11 @@ def _heard(conn: sqlite3.Connection, collector, now_s: int) -> int | None:
         value = conn.execute(sql, (now_s,)).fetchone()[0]
         if value is not None:
             seen.append(int(value))
-    return max(seen) if seen else None
+    seen = [t for t in seen if t <= now_s + CLOCK_SLACK_S]   # a later stamp came from a wrong PC clock
+    if not seen:
+        return None
+    offline = offline_since(conn)   # messages about an offline thermostat are not news from it
+    return max(seen) if offline is None else min(max(seen), offline)
 
 
 def _connection(collector, heard_s: int | None, now_s: int) -> dict:
@@ -120,10 +127,12 @@ def _banner(conn: dict, tz: ZoneInfo) -> dict | None:
     if conn["ongoing_outage"]:
         minutes = conn["silent_s"] // 60
         ago = f"{minutes} min" if minutes < 120 else f"{minutes // 60} h"
-        return {"level": "error", "text": f"Connection down: nothing heard from the thermostat since {_clock(conn['last_event'], tz)} ({ago} ago)."}
+        why = f" Last error: {conn['last_error']}." if conn["source"] == "home_assistant" and conn["last_error"] else ""
+        return {"level": "error", "text": f"Connection down: nothing heard from the thermostat since {_clock(conn['last_event'], tz)} ({ago} ago).{why}"}
     if conn["known"] and conn["connected"] is False:
         if conn["source"] == "home_assistant":
-            return {"level": "warn", "text": "Home Assistant is not answering right now; HVAC Insight keeps trying."}
+            why = conn["last_error"] or "Home Assistant is not answering right now"
+            return {"level": "warn", "text": f"No new readings: {why.rstrip('.')}. HVAC Insight keeps trying."}
         return {"level": "warn", "text": "The live connection is not up right now; the collector is retrying (records are still polled)."}
     return None
 
@@ -215,21 +224,21 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
     heard = _heard(conn, collector, now_s)
     link = _connection(collector, heard, now_s)
     row = conn.execute(
-        "SELECT ts, indoor_temp, indoor_rh, mode, heat_sp, cool_sp, equipment_status, stage, fan_running, aux_power,"
+        "SELECT ts, indoor_temp, indoor_rh, mode, action_source, heat_sp, cool_sp, equipment_status, stage, fan_running, aux_power,"
         " preset_id, hold_active, status_changed_ts FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1",
         (now_s,),
     ).fetchone()
     state = running_since = None
     if row is not None:
         fresh = link["silent_s"] is not None and link["silent_s"] <= STALE_AFTER_S
-        mode = mode_name(row["mode"])
+        mode = effective_mode_name(row["mode"], row["action_source"])   # auto: what the equipment last did
         running = None if row["equipment_status"] is None or not fresh else bool(row["equipment_status"] == 1)
         changed = row["status_changed_ts"] if row["status_changed_ts"] is not None and row["status_changed_ts"] <= row["ts"] else row["ts"]
         state = {
             "ts": row["ts"] * 1000, "fresh": fresh, "running": running, "mode_name": mode,
-            "indoor_temp": row["indoor_temp"], "indoor_rh": row["indoor_rh"],
+            "auto": row["mode"] == AUTO, "indoor_temp": row["indoor_temp"], "indoor_rh": row["indoor_rh"],
             "heat_sp": row["heat_sp"], "cool_sp": row["cool_sp"],
-            "setpoint": row["cool_sp"] if mode == "cool" else row["heat_sp"],
+            "setpoint": row["cool_sp"] if mode == "cool" else None if mode == "auto" else row["heat_sp"],
             "stage": row["stage"], "aux_power": None if row["aux_power"] is None else bool(row["aux_power"]),
             "fan_running": None if row["fan_running"] is None else bool(row["fan_running"]),
             "hold_active": None if row["hold_active"] is None else bool(row["hold_active"]),
@@ -510,6 +519,21 @@ def _analysis_status(conn: sqlite3.Connection, now_s: int) -> dict:
     }
 
 
+WEATHER_STALE_AFTER_S = 3 * 3600   # it is fetched every 15 minutes
+
+
+def _weather_status(conn: sqlite3.Connection, now_s: int) -> dict:
+    ok = config.get_setting(conn, "weather_last_ok")
+    error = config.get_setting(conn, "weather_last_error") or None
+    last = int(ok) if ok.isdigit() else None
+    problem = None
+    if last is not None and now_s - last > WEATHER_STALE_AFTER_S:
+        problem = f"the weather has not been fetched for {(now_s - last) // 3600} hours"
+    elif last is None and error:
+        problem = "the weather has never been fetched"
+    return {"last_success": None if last is None else last * 1000, "last_error": error, "problem": problem}
+
+
 def build_health(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
     tz = get_tz(conn)
     now_s = int(now.timestamp())
@@ -548,7 +572,8 @@ def build_health(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict
     count, first_ts, last_ts = conn.execute("SELECT COUNT(*), MIN(ts), MAX(ts) FROM sample").fetchone()
     return {
         "tz": tz.key, "connection": link, "banner": _banner(link, tz), "coverage": coverage, "gaps": gaps,
-        "last_raw_event": last_raw, "models": models, "analysis": _analysis_status(conn, now_s),
+        "power_status": sources_base.power_status(conn, now_s),
+        "last_raw_event": last_raw, "models": models, "analysis": _analysis_status(conn, now_s), "weather": _weather_status(conn, now_s),
         "samples": {"count": count, "first": None if first_ts is None else first_ts * 1000, "last": None if last_ts is None else last_ts * 1000},
     }
 
@@ -556,7 +581,11 @@ def build_health(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict
 @router.get("/api/health")
 def api_health(request: Request):
     with db_session(request) as conn:
-        return build_health(conn, _collector(request), now_utc(request))
+        out = build_health(conn, _collector(request), now_utc(request))
+    if served_system(request) != 1:   # the weather is fetched for the home, not for one heat pump
+        with main_session(request) as main:
+            out["weather"] = _weather_status(main, int(now_utc(request).timestamp()))
+    return out
 
 
 # ---- /api/settings ---------------------------------------------------------------------------------------------------
@@ -564,6 +593,7 @@ _NUMBER_RANGES = {
     "lat": (-90.0, 90.0), "lon": (-180.0, 180.0), "house_front_bearing": (0.0, 360.0),
     "rated_btuh_47": (1.0, 1e6), "rated_btuh_17": (1.0, 1e6), "rated_btuh_5": (1.0, 1e6),
     "rated_cooling_btuh": (1.0, 1e6), "seer2": (1.0, 60.0), "eer2": (1.0, 60.0), "hspf2": (1.0, 30.0), "cop_5f": (0.5, 10.0),
+    "electricity_price": (0.001, 5.0),
 }
 # read once at start-up (tz also fixes the nightly schedule and how stored days are keyed: run `rebuild` after changing it)
 _RESTART_KEYS = ("web_host", "web_port", "tz", "device_mac", *CONNECTION_KEYS)
@@ -571,6 +601,8 @@ _TOPIC = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _HOST = re.compile(r"^[A-Za-z0-9.:\-]{1,253}$")
 _MUTES = re.compile(r"^[a-z0-9_]+(,[a-z0-9_]+)*$")
 _MAC = re.compile(r"^[0-9A-Fa-f:\-]{0,32}$")
+# a host name, or *. and at least two labels
+_ALLOWED_HOST = re.compile(r"^(\*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]{1,253})$")
 
 
 def _number(key: str, value) -> str:
@@ -623,8 +655,10 @@ def validate_setting(key: str, value) -> str:
         return _url(key, text)
     if key == "ntfy_topic" and text and not _TOPIC.match(text):
         raise HTTPException(422, "ntfy_topic may only use letters, digits, - and _ (up to 64)")
-    if key == "web_host" and not _HOST.match(text):
-        raise HTTPException(422, "web_host must be an address such as 127.0.0.1 or 0.0.0.0")
+    if key == "web_host" and not (_HOST.match(text) and can_listen(text)):
+        raise HTTPException(422, "web_host must be an address of this computer, such as 127.0.0.1 or 0.0.0.0")
+    if key == "web_allowed_hosts" and not all(_ALLOWED_HOST.match(n) for n in re.split(r"[,\s]+", text) if n):
+        raise HTTPException(422, "web_allowed_hosts must be host names separated by commas, such as nas.lan")
     if key == "alerts_muted" and text and not _MUTES.match(text):
         raise HTTPException(422, "alerts_muted must be a comma-separated list of alert names")
     if key == "device_mac" and not _MAC.match(text):
@@ -647,8 +681,12 @@ def put_settings(request: Request, payload: dict = Body(...)):
     unknown = sorted(k for k in payload if k not in config.DEFAULTS)
     if unknown:
         raise HTTPException(422, f"unknown setting: {', '.join(map(str, unknown))}")
-    clean = {k: validate_setting(k, v) for k, v in payload.items()}  # all checked before any is stored
     with db_session(request) as conn:
+        # The Settings page sends every field back. An address that is stored but not up at the moment (Tailscale not
+        # started yet) must not stop the other fields from being saved, so an unchanged web_host is left alone.
+        if str(payload.get("web_host", "")).strip() == config.get_setting(conn, "web_host"):
+            payload = {k: v for k, v in payload.items() if k != "web_host"}
+        clean = {k: validate_setting(k, v) for k, v in payload.items()}  # all checked before any is stored
         before = _settings_view(conn)
         for k, v in clean.items():
             config.set_setting(conn, k, v)

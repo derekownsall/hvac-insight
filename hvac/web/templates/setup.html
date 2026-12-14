@@ -7,6 +7,7 @@
   <p id="su-answer" class="answer"></p>
   <p id="su-restart" class="status-caution" role="status" hidden>Saved. Restart HVAC Insight for the change to take effect.</p>
   <p class="details">Every connection only reads. HVAC Insight never changes a setting on the thermostat.</p>
+  <ul id="su-power" class="su-results" aria-label="Power sensors now"></ul>
 
   <form id="su-form" class="su-form" autocomplete="off">
     <fieldset>
@@ -81,9 +82,21 @@
     <label class="su-choice"><input type="checkbox" name="celsius" value="true"><span>Temperatures are in °C (generic files)</span></label>
     <label class="su-field"><span>Column names, only if not recognised (one <code>field=Column name</code> per line)</span>
       <textarea name="mapping" rows="3" spellcheck="false" placeholder="indoor_temp=Room temperature"></textarea></label>
+    <label class="su-field">Date order, for dates such as 05/01/2026
+      <select name="date_order">
+        <option value="auto">Work it out from the file</option>
+        <option value="mdy">Month/day/year</option>
+        <option value="dmy">Day/month/year</option>
+      </select></label>
+    <label class="su-choice"><input type="checkbox" name="replace" value="true"><span>Replace readings imported earlier for the same times</span></label>
     <p><button type="submit" class="btn">Import</button></p>
   </form>
   <p id="su-csv-msg" role="status"></p>
+  <p class="details">Imported the wrong file, or with the wrong setting? This takes every imported reading out again.
+    Readings recorded live are not touched.</p>
+  <p><button type="button" id="su-remove" class="btn">Remove imported readings</button></p>
+  <p id="su-remove-msg" role="status"></p>
 </section>
 <script src="/static/setup.js"></script>
+<script src="/static/imports.js"></script>
 {% endblock %}

@@ -9,13 +9,14 @@ The runner treats the chosen thermostat source as ``ctx.collector``: it needs ``
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import asdict
 
-from hvac import collector
+from hvac import collector, config
 from hvac.cloud.parse import Sample
 
 log = logging.getLogger("hvac.sources")
@@ -39,6 +40,40 @@ def write_power(conn: sqlite3.Connection, ts: int, circuit: str, watts: float) -
         conn.execute("INSERT INTO power(ts, circuit, watts) VALUES (?,?,?)", (int(ts), circuit, float(watts)))
 
 
+# What the power poller last made of each circuit, kept in the database so the pages can say why one gives nothing.
+POWER_STATUS_KEY = "power_status"
+POWER_STATUS_STALE_S = 15 * 60
+CIRCUIT_LABELS = {"heat_pump": "Heat pump", "air_handler": "Air handler", "whole_home": "Whole home"}
+
+
+def set_power_status(conn: sqlite3.Connection, ts: int, circuits: dict[str, dict]) -> None:
+    """``circuits``: circuit -> {"entity", "ok", "message"}. Empty forgets the status."""
+    config.set_setting(conn, POWER_STATUS_KEY, json.dumps({"ts": int(ts), "circuits": circuits}) if circuits else "")
+
+
+def try_set_power_status(conn: sqlite3.Connection, ts: int, circuits: dict[str, dict]) -> None:
+    """The same for a poller: a status that cannot be written must not stop it."""
+    try:
+        set_power_status(conn, ts, circuits)
+    except sqlite3.Error:
+        log.warning("could not store the power sensor status", exc_info=True)
+
+
+def power_status(conn: sqlite3.Connection, now_s: int) -> list[dict]:
+    """[{circuit, label, entity, ok, message, checked}] (``checked`` in epoch ms); empty when none is being read."""
+    try:
+        stored = json.loads(config.get_setting(conn, POWER_STATUS_KEY) or "{}")
+        ts, circuits = int(stored["ts"]), dict(stored["circuits"])
+    except (ValueError, KeyError, TypeError):
+        return []
+    stale = now_s - ts > POWER_STATUS_STALE_S
+    return [{"circuit": c, "label": CIRCUIT_LABELS.get(c, c), "entity": v.get("entity"),
+             "ok": bool(v.get("ok")) and not stale,
+             "message": "it has not been checked lately; is HVAC Insight's power reader running?" if stale
+             else v.get("message"), "checked": ts * 1000}
+            for c, v in circuits.items()]
+
+
 class SourceBase:
     """A thermostat source. Subclasses implement ``run(stop)`` and call ``record`` / ``note_error``."""
 
@@ -58,12 +93,9 @@ class SourceBase:
 
     def record(self, sample: Sample) -> None:
         ts = int(self.now())
-        if self._last_event is not None and ts - self._last_event > self.gap_after_s:
-            with self.conn:
-                self.conn.execute("INSERT INTO gap(start_ts, end_ts, cause) VALUES (?,?,?)",
-                                  (self._last_event, ts, self._cause))
+        heard = collector.note_heard(self.conn, self._last_event, ts, self._cause, self.gap_after_s)
         store_sample(self.conn, self.provider, sample, ts)
-        self._last_event = ts
+        self._last_event = heard
         self._cause = "unknown"
         self.status.update(connected=True, last_event_ts=ts, last_error=None, auth_failed=False)
 

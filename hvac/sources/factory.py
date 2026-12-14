@@ -8,6 +8,7 @@ import sqlite3
 import aiohttp
 
 from hvac import config
+from hvac.sources import base
 from hvac.sources import home_assistant as ha
 from hvac.sources import shelly
 
@@ -72,8 +73,8 @@ class NoLiveSource:
 
 def _ha_client(conn: sqlite3.Connection, http) -> ha.HomeAssistantClient | None:
     url = config.get_setting(conn, "ha_url")
-    token = ha.load_token(url, saved_url=url) if url else None
-    return ha.HomeAssistantClient(http, url, token) if token else None
+    # without a token too: the pollers wait for one to be saved
+    return ha.HomeAssistantClient(http, url, ha.load_token(url, saved_url=url)) if url else None
 
 
 def build_thermostat(conn: sqlite3.Connection, http):
@@ -95,6 +96,8 @@ def build_thermostat(conn: sqlite3.Connection, http):
 def build_power(conn: sqlite3.Connection, http):
     """The power poller the settings ask for, or None."""
     kind = config.get_setting(conn, "power_source")
+    if kind == "none":
+        base.set_power_status(conn, 0, {})   # nothing is being checked: forget what an earlier choice said
     if kind == "home_assistant":
         entities = {circuit: config.get_setting(conn, key) for circuit, key in HA_POWER_KEYS.items()}
         return ha.HomeAssistantPower(conn, _ha_client(conn, http), entities)

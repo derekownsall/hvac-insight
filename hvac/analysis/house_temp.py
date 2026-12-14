@@ -8,7 +8,6 @@ one does not put a step in the history.
 """
 from __future__ import annotations
 
-import json
 import sqlite3
 
 import pandas as pd
@@ -25,12 +24,52 @@ def hourly(conn: sqlite3.Connection, sensor_id: str, start: int = 0, end: int | 
     return pd.DataFrame({"temp": [r[1] for r in rows], "rh": [r[2] for r in rows]}, index=index, dtype="float64")
 
 
-def _daily(conn: sqlite3.Connection, sensor_id: str, tz: str) -> pd.Series:
-    temp = hourly(conn, sensor_id)["temp"]
+# Each thermometer's daily means, kept between calls: the adjustment compares a day with the thermometer's whole history,
+# so every page would otherwise read every reading again. Only the days that gained readings are worked out again.
+_CACHE: dict[tuple[str, str, str], tuple[int, int, float, pd.Series]] = {}   # -> count, last rowid, total, daily means
+
+
+def _days_of(temp: pd.Series, tz: str) -> pd.Series:
     if temp.empty:
         return temp
     by_day = temp.groupby(temp.index.tz_convert(tz).tz_localize(None).normalize())
     return by_day.mean()[by_day.count() >= MIN_HOURS]
+
+
+def _daily(conn: sqlite3.Connection, sensor_id: str, tz: str) -> pd.Series:
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    count, last, total = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(rowid), 0), TOTAL(temp) FROM room_sample WHERE sensor_id = ?", (sensor_id,)).fetchone()
+    key = (path, sensor_id, tz)
+    held = _CACHE.get(key) if path else None
+    if held is not None and held[:3] == (count, last, total):
+        return held[3]
+    daily = None
+    if held is not None and not held[3].empty:
+        new, added, first = conn.execute(
+            "SELECT COUNT(*), TOTAL(temp), MIN(ts) FROM room_sample WHERE sensor_id = ? AND rowid > ?",
+            (sensor_id, held[1])).fetchone()
+        if new and held[0] + new == count and abs(held[2] + added - total) < 1e-6:   # readings were only added
+            hour = pd.Timestamp(first // 3600 * 3600, unit="s", tz="UTC")
+            day = hour.tz_convert(tz).tz_localize(None).normalize()
+            since = int(day.tz_localize(tz, ambiguous=True, nonexistent="shift_forward").timestamp()) // 3600 * 3600
+            fresh = _days_of(hourly(conn, sensor_id, since)["temp"], tz)
+            daily = pd.concat([held[3][held[3].index < day], fresh[fresh.index >= day]]) if not fresh.empty \
+                else held[3][held[3].index < day]
+    if daily is None:
+        daily = _days_of(hourly(conn, sensor_id)["temp"], tz)
+    if path:
+        _CACHE[key] = (count, last, total, daily)
+    return daily
+
+
+def _all_days(conn: sqlite3.Connection) -> pd.DataFrame:
+    """The two figures of every stored day that the adjustment needs, taken out by the database."""
+    rows = conn.execute(
+        "SELECT date, CASE WHEN json_valid(data_json) THEN json_extract(data_json, '$.indoor_mean') END,"
+        " CASE WHEN json_valid(data_json) THEN json_extract(data_json, '$.out_mean') END FROM day").fetchall()
+    return pd.DataFrame({"indoor_mean": [r[1] for r in rows], "out_mean": [r[2] for r in rows]},
+                        index=pd.DatetimeIndex(pd.to_datetime([r[0] for r in rows])))
 
 
 def apply(conn: sqlite3.Connection, days: pd.DataFrame, tz: str, base: pd.DataFrame | None = None,
@@ -40,15 +79,7 @@ def apply(conn: sqlite3.Connection, days: pd.DataFrame, tz: str, base: pd.DataFr
     if not sensors or days.empty:
         return days
     if base is None:
-        rows = conn.execute("SELECT date, data_json FROM day").fetchall()
-        data = []
-        for r in rows:
-            try:
-                item = json.loads(r[1] or "{}")
-            except ValueError:
-                item = {}
-            data.append(item if isinstance(item, dict) else {})
-        base = pd.DataFrame(data, index=pd.DatetimeIndex(pd.to_datetime([r[0] for r in rows])))
+        base = _all_days(conn)
     index = pd.DatetimeIndex(base.index)
     indoor, out = (pd.to_numeric(base[k], errors="coerce") if k in base else pd.Series(float("nan"), index=index)
                    for k in ("indoor_mean", "out_mean"))

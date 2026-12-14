@@ -32,7 +32,7 @@ from hvac.analysis import coldlimit, rc_model, towt
 from hvac.analysis.frames import as_utc_ts
 from hvac.analysis.humidity import moisture_gkg
 from hvac.analysis.stats import AnalysisResult
-from hvac.cloud.parse import mode_name
+from hvac.analysis.direction import AUTO, MARKS, effective_mode_name
 
 EMPIRICAL = "hot_limit_emp"
 PHYSICAL = "hot_limit_phys"
@@ -59,18 +59,19 @@ def cooling_weather(conn, now) -> bool:
     on auto, the equipment last ran to cool, or (nothing run lately) the next 24 hours reach ``SEASON_HIGH_F``."""
     now = as_utc_ts(now)
     now_s = int(now.timestamp())
-    row = conn.execute("SELECT mode FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1", (now_s,)).fetchone()
+    row = conn.execute("SELECT mode, action_source FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1", (now_s,)).fetchone()
     if row is None:
         return False
-    mode = mode_name(row["mode"])
+    mode = effective_mode_name(row["mode"], None)   # auto is judged by what last ran, below
     if mode in ("heat", "cool"):
         return mode == "cool"
     ran = conn.execute(
-        "SELECT mode FROM sample WHERE ts <= ? AND ts > ? AND equipment_status = 1 AND mode IN (1, 2) ORDER BY ts DESC, rowid DESC LIMIT 1",
-        (now_s, now_s - RUN_LOOKBACK_DAYS * 86400),
+        "SELECT mode, action_source FROM sample WHERE ts <= ? AND ts > ? AND equipment_status = 1"
+        " AND (mode IN (1, 2) OR (mode = ? AND action_source IN (?, ?))) ORDER BY ts DESC, rowid DESC LIMIT 1",
+        (now_s, now_s - RUN_LOOKBACK_DAYS * 86400, AUTO, *MARKS),
     ).fetchone()
     if ran is not None:
-        return mode_name(ran["mode"]) == "cool"
+        return effective_mode_name(ran["mode"], ran["action_source"]) == "cool"
     temps = coldlimit.load_forecast_hours(conn, now, now + pd.Timedelta(hours=24))["temp"].dropna()
     return bool(len(temps)) and float(temps.max()) >= SEASON_HIGH_F
 
@@ -332,7 +333,7 @@ def setpoint_from_history(hours: pd.DataFrame, index: pd.DatetimeIndex, current:
 
 def _latest_reading(conn, now: pd.Timestamp):
     return conn.execute(
-        "SELECT indoor_temp, mode, cool_sp FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1", (int(now.timestamp()),)
+        "SELECT indoor_temp, mode, action_source, cool_sp FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1", (int(now.timestamp()),)
     ).fetchone()
 
 
@@ -356,7 +357,7 @@ def build_forecast(conn, now, tz: str = DEFAULT_TZ, hours: pd.DataFrame | None =
     row = _latest_reading(conn, now)
     if row is None or row["indoor_temp"] is None or row["cool_sp"] is None:
         return None, "no thermostat reading is recorded yet"
-    if mode_name(row["mode"]) != "cool":
+    if effective_mode_name(row["mode"], row["action_source"]) != "cool":
         return None, "the thermostat is not in cool mode"
     fh = coldlimit._complete_prefix(coldlimit.load_forecast_hours(conn, now, now + pd.Timedelta(days=coldlimit.FORECAST_DAYS)))
     if len(fh) < coldlimit.MIN_FORECAST_H:

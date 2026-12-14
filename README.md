@@ -6,6 +6,8 @@ HVAC Insight records your thermostat and the local weather on your own computer,
 language: How much heating and cooling does the house need? Did the air sealing help? Will the heat pump keep up? What is
 it costing? It only reads. It never sends a command to your thermostat.
 
+**[▶ Watch the 7-minute video](https://derekownsall.github.io/hvac-insight/)**
+
 ![The Now page, on example data](docs/screenshots/now.jpg)
 
 <sub>All screenshots use simulated example data.</sub>
@@ -147,6 +149,10 @@ Phone alerts go through ntfy if you turn them on.
 
 The dashboard has **no login**, so by default it only answers on the computer it runs on. Do not expose it to the
 internet.
+
+It also refuses requests sent to a name it does not recognise. This computer's name, IP addresses and Tailscale
+`*.ts.net` names work as they are; if you reach it by another name and get "403", add the name with the
+`HVAC_ALLOWED_HOSTS` environment variable.
 
 ## More
 

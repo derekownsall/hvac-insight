@@ -136,13 +136,13 @@ def import_readings(request: Request, file: UploadFile, sensor: str = Form(...),
         if rooms.get(conn, sensor) is None:
             raise HTTPException(404, "no such thermometer")
         try:
-            result = rooms.import_csv(conn, sensor, csv_import.decode(data), celsius=celsius)
+            result = rooms.import_csv(conn, sensor, csv_import.decode(data), celsius=celsius, now=_now_s(request))
             _recalculate(conn)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         tz = get_tz(conn)
     return result | {"message": f"{result['rows']} rows read: {result['added']} added, {result['already']} already "
-                                f"there or out of range, {result['bad']} unusable. Times were read in {tz.key}."}
+                                f"there, {result['bad']} unusable or out of range. Times were read in {tz.key}."}
 
 
 @router.post("/api/sensors/find")

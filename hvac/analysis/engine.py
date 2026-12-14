@@ -30,6 +30,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -57,6 +58,7 @@ from hvac.analysis.frames import (
     local_day_bounds,
 )
 from hvac.analysis.stats import AnalysisResult
+from hvac.collector import CLOCK_SLACK_S, MIN_PLAUSIBLE_TS, REBUILD_PENDING_KEY
 from hvac.weather.store import load_weather
 
 log = logging.getLogger(__name__)
@@ -65,12 +67,16 @@ DEFAULT_WINDOW_DAYS = 60
 REBUILD_DAYS = 14
 RUN_HOUR_LOCAL = 2
 STALE_AFTER_S = 24 * 3600
+MAX_CACHED_INPUTS = 4   # analysis inputs held in memory at once during a run
 MIN_ROLLING_DAYS = 14   # a rolling window cut short by a configuration change to less than this is skipped
 _EPOCH = pd.Timestamp(0, unit="s", tz="UTC")
 _RESERVED_METRIC_KEYS = {"details", "n", "ok", "refusal", "rolling"}
 DIRTY_KEY = "analysis_dirty_from"       # setting: earliest local date whose exclusion changed since the last full run
 STALE_KINDS_KEY = "analysis_stale_kinds"  # setting: JSON list of kinds whose every stored window is out of date
 LAST_RUN_KEY = "last_analysis_run"      # setting: JSON about the latest nightly run (shown on the Health page)
+UNFINISHED_KEY = "analysis_unfinished"  # setting: a run started and has not finished (stopped or killed)
+FUTURE_S = 86400                        # a result stamped this far after the clock was made by a clock that was wrong
+_IS_FUTURE = "(COALESCE(created_at, 0) > ?)"   # sorts such rows last: shown only when there is nothing else
 
 
 @dataclass
@@ -114,6 +120,10 @@ def register_analysis(
 
 
 # ---------------------------------------------------------------------------------- storage
+def _future() -> int:
+    return int(datetime.now(timezone.utc).timestamp()) + FUTURE_S
+
+
 def _save(conn: sqlite3.Connection, kind: str, result: AnalysisResult, ws: int, we: int, created: int, rolling: bool | None = None) -> None:
     """Store one result. ``rolling`` True/False marks a rolling or a trailing window (a trailing save replaces the
     older trailing rows); None stores the row unmarked and prunes nothing (direct callers such as test fixtures)."""
@@ -152,13 +162,20 @@ _COLUMNS = "id, kind, window_start, window_end, params_json, cov_json, metrics_j
 
 def latest(conn: sqlite3.Connection, kind: str) -> AnalysisResult | None:
     """The newest stored result of ``kind`` (the one whose window ends last), or None."""
-    row = conn.execute(f"SELECT {_COLUMNS} FROM model_fit WHERE kind = ? ORDER BY window_end DESC, id DESC LIMIT 1", (kind,)).fetchone()
+    row = _newest(conn, kind)
     return None if row is None else _shown(conn, kind, row)
+
+
+def _newest(conn: sqlite3.Connection, kind: str) -> sqlite3.Row | None:
+    return conn.execute(
+        f"SELECT {_COLUMNS} FROM model_fit WHERE kind = ? ORDER BY {_IS_FUTURE}, window_end DESC, id DESC LIMIT 1",
+        (kind, _future()),
+    ).fetchone()
 
 
 def latest_window(conn: sqlite3.Connection, kind: str) -> tuple[pd.Timestamp, pd.Timestamp, AnalysisResult] | None:
     """Like ``latest`` but with the window: (window_start, window_end, result), or None."""
-    row = conn.execute(f"SELECT {_COLUMNS} FROM model_fit WHERE kind = ? ORDER BY window_end DESC, id DESC LIMIT 1", (kind,)).fetchone()
+    row = _newest(conn, kind)
     if row is None:
         return None
     stamp = lambda v: pd.NaT if v is None else pd.Timestamp(int(v), unit="s", tz="UTC")  # noqa: E731
@@ -170,7 +187,10 @@ def history(conn: sqlite3.Connection, kind: str, *, rolling_only: bool = False) 
     plus the latest trailing one. ``rolling_only=True`` leaves out the trailing window and any row stored before
     rows were marked (run ``python -m hvac analyze --rebuild`` once to mark them): the rolling windows are the
     independent points a trend or change-point test should use, and the trailing one overlaps the newest of them."""
-    rows = conn.execute(f"SELECT {_COLUMNS} FROM model_fit WHERE kind = ? ORDER BY window_end, id", (kind,)).fetchall()
+    rows = conn.execute(f"SELECT {_COLUMNS}, {_IS_FUTURE} AS future FROM model_fit WHERE kind = ? ORDER BY window_end, id",
+                        (_future(), kind)).fetchall()
+    if not all(r["future"] for r in rows):
+        rows = [r for r in rows if not r["future"]]
     stamp = lambda v: pd.NaT if v is None else pd.Timestamp(int(v), unit="s", tz="UTC")  # noqa: E731
     if rolling_only:
         rows = [r for r in rows if json.loads(r["metrics_json"] or "{}").get("rolling") is True]
@@ -206,8 +226,17 @@ def _baseline(conn: sqlite3.Connection, end: pd.Timestamp, first_sample: pd.Time
     return change or first_sample or _EPOCH
 
 
+def _samples(conn: sqlite3.Connection, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    """``load_samples``, with "known until" taken from messages that are not stamped in the future."""
+    samples = load_samples(conn, start, end)
+    limit = int(max(end, pd.Timestamp.now(tz="UTC")).timestamp()) + CLOCK_SLACK_S
+    samples.attrs["known_until"] = _ts(
+        conn.execute("SELECT MAX(received_at) FROM raw_event WHERE received_at <= ?", (limit,)).fetchone()[0])
+    return samples
+
+
 def _make_input(conn: sqlite3.Connection, ws: pd.Timestamp, we: pd.Timestamp, baseline: pd.Timestamp, settings: dict[str, str]) -> EngineInput:
-    samples = load_samples(conn, ws, we)
+    samples = _samples(conn, ws, we)
     gaps = load_gaps(conn, ws, we)
     weather = load_weather(conn, ws, we, "1h")
     hours = hourly_frame(samples, weather, ws, we, gaps=gaps, known_until=samples.attrs.get("known_until"))
@@ -239,7 +268,7 @@ def _refresh_derived(conn: sqlite3.Connection, now: pd.Timestamp, tz: ZoneInfo, 
         start = max(start, first_midnight)
         cycle_start = start
     rebuild_cycles(conn, cycle_start, now)
-    samples = load_samples(conn, start, now)
+    samples = _samples(conn, start, now)
     days = build_days(
         samples, load_cycles(conn, start, now), load_gaps(conn, start, now), load_weather(conn, start, now, "1h"),
         load_tags(conn, start, now), load_config_changes(conn, start, now, baseline_only=True), tzname,
@@ -358,6 +387,26 @@ def _contains_day(dirty: str | None, ws: pd.Timestamp, we: pd.Timestamp, tzname:
     return bool(ws < b and we > a)
 
 
+def _set_flag(conn: sqlite3.Connection, key: str, on: bool) -> None:
+    with conn:
+        if on:
+            conn.execute("INSERT INTO setting(key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'", (key,))
+        else:
+            conn.execute("DELETE FROM setting WHERE key = ?", (key,))
+
+
+def _flag(conn: sqlite3.Connection, key: str) -> bool:
+    return conn.execute("SELECT 1 FROM setting WHERE key = ? AND value = '1'", (key,)).fetchone() is not None
+
+
+def _drop_future_results(conn: sqlite3.Connection, now: pd.Timestamp, tz: ZoneInfo) -> None:
+    """Results and days a wrong PC clock produced. Both are derived, so they can simply be made again."""
+    last = max(now, pd.Timestamp.now(tz="UTC"))
+    with conn:
+        conn.execute("DELETE FROM model_fit WHERE created_at > ?", (_future(),))
+        conn.execute("DELETE FROM day WHERE date > ?", ((last.tz_convert(tz).date() + timedelta(days=1)).isoformat(),))
+
+
 def run_nightly(
     conn: sqlite3.Connection, now: datetime, rebuild: bool = False, should_stop: Callable[[], bool] | None = None
 ) -> dict[str, AnalysisResult]:
@@ -373,6 +422,10 @@ def run_nightly(
     settings = _settings(conn)
     tz = _tz(settings)
     tzname = str(tz)
+    _set_flag(conn, UNFINISHED_KEY, True)
+    rebuild_pending = _flag(conn, REBUILD_PENDING_KEY)   # a replay rewrote the samples: every day is out of date
+    rebuild = rebuild or rebuild_pending
+    _drop_future_results(conn, now_ts, tz)
     first = _ts(conn.execute("SELECT MIN(ts) FROM sample").fetchone()[0])
     info: dict = {"at": int(datetime.now(timezone.utc).timestamp()), "error": None, "input_errors": []}
     dirty = _dirty_from(conn)
@@ -386,16 +439,21 @@ def run_nightly(
             info["error"] = f"could not rebuild the daily tables ({type(exc).__name__}: {exc}); results may be out of date"
 
     created = int(datetime.now(timezone.utc).timestamp())
-    inputs: dict[tuple[pd.Timestamp, pd.Timestamp], EngineInput | Exception] = {}
+    # windows are shared between kinds, but a year of samples each adds up: only the most recently used are kept
+    inputs: OrderedDict[tuple[pd.Timestamp, pd.Timestamp], EngineInput | Exception] = OrderedDict()
 
     def run(kind: str, ws: pd.Timestamp, we: pd.Timestamp, baseline: pd.Timestamp, rolling: bool) -> AnalysisResult:
         key = (ws, we)
-        if key not in inputs:
+        if key in inputs:
+            inputs.move_to_end(key)
+        else:
+            while len(inputs) >= MAX_CACHED_INPUTS:
+                inputs.popitem(last=False)
             try:
                 inputs[key] = _make_input(conn, ws, we, baseline, settings)
             except Exception as exc:
                 log.exception("could not build the analysis input for %s .. %s", ws, we)
-                inputs[key] = exc
+                inputs[key] = exc.with_traceback(None)   # a traceback would hold on to the data
         built = inputs[key]
         if isinstance(built, Exception):
             info["input_errors"].append(kind)
@@ -442,6 +500,10 @@ def run_nightly(
             conn.execute("DELETE FROM setting WHERE key = ?", (STALE_KINDS_KEY,))
     info["input_errors"] = sorted(set(info["input_errors"]))
     _record_run(conn, info)
+    if not stopping():
+        _set_flag(conn, UNFINISHED_KEY, False)
+        if rebuild_pending and info["error"] is None:
+            _set_flag(conn, REBUILD_PENDING_KEY, False)
     log.info("analysis run finished: %s", ", ".join(f"{k}={'ok' if r.ok else 'refused'}" for k, r in out.items()))
     return out
 
@@ -463,8 +525,10 @@ def _prepare(conn_factory: Callable[[], sqlite3.Connection]) -> tuple[float | No
     """(age in seconds of the newest stored analysis or None if never run, tz setting). Worker thread."""
     conn = conn_factory()
     try:
-        row = conn.execute("SELECT MAX(created_at) FROM model_fit").fetchone()
+        row = conn.execute("SELECT MAX(created_at) FROM model_fit WHERE created_at <= ?", (_future(),)).fetchone()
         age = None if row is None or row[0] is None else datetime.now(timezone.utc).timestamp() - float(row[0])
+        if _flag(conn, UNFINISHED_KEY) or _flag(conn, REBUILD_PENDING_KEY):
+            age = None   # the last run did not finish: catch up now
         return age, config.get_setting(conn, "tz") or "America/New_York"
     finally:
         conn.close()
@@ -476,12 +540,17 @@ def _run_once(conn_factory: Callable[[], sqlite3.Connection], should_stop: Calla
     conn = conn_factory()
     try:
         run_nightly(conn, datetime.now(timezone.utc), should_stop=should_stop)
-        for s in systems.all_systems(conn)[1:]:   # each further heat pump, in its own database
+        others = systems.all_systems(conn)[1:]
+        if others:   # the main database carries the "not finished" mark for all of them
+            _set_flag(conn, UNFINISHED_KEY, True)
+        for s in others:   # each further heat pump, in its own database
             other = systems.open_system(conn, s["id"])
             try:
                 run_nightly(other, datetime.now(timezone.utc), should_stop=should_stop)
             finally:
                 other.close()
+        if others and not (should_stop and should_stop()):
+            _set_flag(conn, UNFINISHED_KEY, False)
     finally:
         conn.close()
 

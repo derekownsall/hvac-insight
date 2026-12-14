@@ -4,6 +4,8 @@ services:
     restart: unless-stopped
     environment:
       HVAC_DATA: /data
+      # Opened by a name other than an IP address, localhost or *.ts.net? List it here:
+      # HVAC_ALLOWED_HOSTS: nas.lan
     volumes:
       - ./data:/data
     ports:

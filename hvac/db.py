@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS raw_event (
     source TEXT NOT NULL CHECK (source IN ('live', 'record', 'import')),
     payload_json TEXT NOT NULL
 );
+-- created on every open, so databases made before these indexes (and every heat pump's) get them
+CREATE INDEX IF NOT EXISTS idx_raw_event_received ON raw_event(received_at);
+CREATE INDEX IF NOT EXISTS idx_raw_event_device ON raw_event(id) WHERE source IN ('record', 'import');
 
 CREATE TABLE IF NOT EXISTS sample (
     ts INTEGER NOT NULL,

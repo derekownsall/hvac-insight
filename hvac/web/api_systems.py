@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
-from fastapi import APIRouter, Body, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Body, Form, HTTPException, Request, UploadFile
 
 from hvac import config, systems
 from hvac.analysis import changepoint
@@ -37,7 +37,8 @@ def list_systems(request: Request):
                 days = load_days(conn, now - timedelta(days=60), now)
                 week = load_days(conn, now - timedelta(days=7), now)
                 run = week["runtime_heat_min"].sum() + week["runtime_cool_min"].sum() if "runtime_heat_min" in week else None
-                heard = conn.execute("SELECT MAX(received_at) FROM raw_event").fetchone()[0]
+                heard = conn.execute("SELECT MAX(received_at) FROM raw_event WHERE received_at <= ?",
+                                     (int(now.timestamp()) + 300,)).fetchone()[0]
             finally:
                 conn.close()
             unseen = config.get_setting(main, "unseen_heat")
@@ -120,7 +121,9 @@ def set_unseen(request: Request, payload: dict = Body(...)):
 
 
 @router.post("/api/systems/{system_id}/import")
-def import_readings(system_id: int, request: Request, file: UploadFile):
+def import_readings(system_id: int, request: Request, file: UploadFile, preset: str = Form("auto"),
+                    celsius: bool = Form(False), mapping: str = Form(""), date_order: str = Form("auto"),
+                    replace: bool = Form(False)):
     data = file.file.read(csv_import.MAX_BYTES + 1)
     if len(data) > csv_import.MAX_BYTES:
         raise HTTPException(413, f"the file is larger than {csv_import.MAX_BYTES // (1024 * 1024)} MB")
@@ -130,14 +133,31 @@ def import_readings(system_id: int, request: Request, file: UploadFile):
         conn = systems.open_system(main, system_id)
     try:
         try:
-            result = csv_import.import_text(conn, csv_import.decode(data))
+            result = csv_import.import_text(conn, csv_import.decode(data), preset=preset, celsius=celsius,
+                                            mapping=csv_import.parse_mapping(mapping), date_order=date_order,
+                                            replace=replace)
         except csv_import.CsvError as exc:
             raise HTTPException(422, str(exc)) from None
-        if result["added"]:
-            csv_import.refresh_after_import(conn, result["first_ts"])
+        if result["changed_from"] is not None:
+            csv_import.refresh_after_import(conn, result["changed_from"])
     finally:
         conn.close()
-    return result | {"message": f"{result['rows']} rows read: {result['added']} added, {result['already']} already there."}
+    return result | {"message": csv_import.describe(result)}
+
+
+@router.post("/api/systems/{system_id}/remove-imported")
+def remove_imported(system_id: int, request: Request, payload: dict = Body(...)):
+    """Take back everything imported from files into one heat pump (1: the home's). Live readings stay."""
+    if payload.get("confirm") is not True:
+        raise HTTPException(422, 'send {"confirm": true} to remove every imported reading')
+    with main_session(request) as main:
+        if systems.get(main, system_id) is None:
+            raise HTTPException(404, "no such heat pump")
+        conn = systems.open_system(main, system_id)
+    try:
+        return csv_import.remove_imported(conn)
+    finally:
+        conn.close()
 
 
 @router.get("/systems", include_in_schema=False, name="page_systems")

@@ -2,6 +2,8 @@
 import json
 import math
 
+import pytest
+
 from test_web_core import NOW, FakeCollector, empty_client, data_dir, filled_copy, filled_db, make_client  # noqa: F401
 
 from hvac import config, db
@@ -26,6 +28,11 @@ def _markers(client):
 
 def test_rail_is_empty_on_a_fresh_install(empty_client):
     assert _markers(empty_client) == []
+
+
+@pytest.fixture(autouse=True)
+def _dates_are_current(monkeypatch):
+    monkeypatch.setattr(engine, "_future", lambda: 2**62)  # the stored dates are this test's "now"
 
 
 def _save_balance(path, **details):

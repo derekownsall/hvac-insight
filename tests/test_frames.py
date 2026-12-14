@@ -156,7 +156,8 @@ def heard(conn, *when):
     conn.commit()
 
 
-def test_known_until_comes_from_last_heard_not_from_the_window(conn):
+def test_known_until_comes_from_last_heard_not_from_the_window(conn, monkeypatch):
+    monkeypatch.setattr(frames, "_now", lambda: utc(2027, 1, 5, 0))  # the data below is "today", not a wrong clock
     assert frames.last_heard(conn) is None
     put(conn, sample(ts(2027, 1, 4, 10), 0), sample(ts(2027, 1, 4, 16), 1, changed=ts(2027, 1, 4, 16)))
     heard(conn, ts(2027, 1, 4, 10), ts(2027, 1, 4, 16))

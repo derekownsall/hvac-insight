@@ -81,6 +81,19 @@ def _norm_mac(v: Any) -> str:
     return str(v).upper().replace(":", "").replace("-", "") if v is not None else ""
 
 
+def is_offline(source: str, msg: Any, mac: str) -> bool:
+    """The cloud says the thermostat ``mac`` is not connected to it: ``deviceStatus`` (records) or
+    ``device_status`` (websocket) is 0. An online thermostat reports 1. The rest of such a message is the last state
+    the cloud heard, not what the equipment is doing now. A missing or unreadable field means online."""
+    if not isinstance(msg, dict):
+        return False
+    if source == "record":
+        return _int(msg.get("deviceStatus")) == 0
+    if msg.get("message_type") != "StateUpdate" or _norm_mac(msg.get("mac_address")) != _norm_mac(mac):
+        return False
+    return _int(msg.get("device_status")) == 0
+
+
 def parse_live(msg: dict, mac: str, received_at: int) -> Sample | None:
     """Sample from a websocket StateUpdate for ``mac``; None for anything else."""
     if not isinstance(msg, dict):

@@ -8,6 +8,7 @@ This module only reads from the cloud (the keep-alive "ping" goes through
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import logging
 import sqlite3
@@ -21,7 +22,7 @@ import aiohttp
 
 from hvac import config
 from hvac.cloud.client import AuthError, CieloClient, CloudError, ping
-from hvac.cloud.parse import Sample, config_snapshot, parse_live, parse_record, same_state
+from hvac.cloud.parse import Sample, config_snapshot, is_offline, parse_live, parse_record, same_state
 
 log = logging.getLogger("hvac.collector")
 
@@ -31,10 +32,53 @@ THERMOSTAT_TYPE = "THERMOSTAT-ECO"
 WS_SILENT_S = 1800  # no websocket frame at all for this long: assume the connection is half-open and reconnect
 STALE_WINDOW_S = 3600  # an update older than the stored one is dropped only if it arrives this soon
 _CAUSE_RANK = {"unknown": 0, "network": 1, "cloud": 2, "sign-in": 3}
+MIN_PLAUSIBLE_TS = 1735689600  # 2025-01-01 UTC: a PC clock before this is not set (the app did not exist)
+CLOCK_SLACK_S = 300            # a stamp this much later than the clock is from the future: the clock was wrong
+_RECENT_EVENTS = 2000          # how far back (in messages) to look for the newest believable one
+OFFLINE_CAUSE = "thermostat offline"
+_CSV_ROW = '{"provider": "csv",%'   # how a stored row of an imported CSV file begins
+_CONFIG_PREFIX = "Thermostat configuration changed: "
+_CONFIG_DETAILS = "Detected from the device record; see config_change for old and new values."
+REBUILD_PENDING_KEY = "rebuild_pending"  # setting: a replay ran; the next analysis run rebuilds every day
 
 
 def _norm_mac(v) -> str:
     return str(v).upper().replace(":", "").replace("-", "") if v is not None else ""
+
+
+# ---- gaps and the PC clock ---------------------------------------------------
+def offline_since(conn: sqlite3.Connection) -> int | None:
+    """Since when the thermostat has been offline (an open gap), or None."""
+    return conn.execute("SELECT MIN(start_ts) FROM gap WHERE end_ts IS NULL AND cause = ?", (OFFLINE_CAUSE,)).fetchone()[0]
+
+
+def _newest_heard(conn: sqlite3.Connection, limit: int, before_id: int | None) -> int | None:
+    return conn.execute(
+        "SELECT MAX(received_at) FROM (SELECT received_at FROM raw_event WHERE source IN ('live', 'record')"
+        " AND id < ? AND received_at BETWEEN ? AND ? ORDER BY id DESC LIMIT ?)",
+        (before_id if before_id is not None else 2**62, MIN_PLAUSIBLE_TS, limit, _RECENT_EVENTS),
+    ).fetchone()[0]
+
+
+def note_heard(
+    conn: sqlite3.Connection, last: int | None, ts: int, cause: str, gap_after_s: int, before_id: int | None = None
+) -> int | None:
+    """A message arrived at ``ts`` (by the PC clock): record the silence before it as a gap. Returns the new
+    "last heard" time. ``before_id``: the raw row of this message, if it is already stored.
+
+    The PC clock can be wrong. An unset clock is ignored; a clock put back makes no gap; and once a clock that ran
+    ahead is right again, the gap it made (one that spans the present, which is impossible) is removed."""
+    if ts < MIN_PLAUSIBLE_TS:
+        return last
+    if conn.execute("SELECT 1 FROM gap WHERE start_ts <= ? AND end_ts > ? LIMIT 1", (ts, ts + CLOCK_SLACK_S)).fetchone():
+        with conn:
+            conn.execute("DELETE FROM gap WHERE start_ts <= ? AND end_ts > ?", (ts, ts + CLOCK_SLACK_S))
+    if last is not None and (ts - last > gap_after_s or last > ts + CLOCK_SLACK_S):
+        last = _newest_heard(conn, ts + CLOCK_SLACK_S, before_id)
+        if last is not None and ts - last > gap_after_s:
+            with conn:
+                conn.execute("INSERT INTO gap(start_ts, end_ts, cause) VALUES (?,?,?)", (last, ts, cause))
+    return ts
 
 
 # ---- raw first, then parse ---------------------------------------------------
@@ -105,8 +149,8 @@ def _check_config(conn: sqlite3.Connection, dev: dict, received_at: int) -> None
                     (
                         _local_date(conn, received_at),
                         "configuration",
-                        "Thermostat configuration changed: " + ", ".join(changed),
-                        "Detected from the device record; see config_change for old and new values.",
+                        _CONFIG_PREFIX + ", ".join(changed),
+                        _CONFIG_DETAILS,
                     ),
                 )
         conn.execute(
@@ -117,7 +161,9 @@ def _check_config(conn: sqlite3.Connection, dev: dict, received_at: int) -> None
 
 
 def ingest(conn: sqlite3.Connection, raw_id: int, source: str, payload, received_at: int, mac: str) -> None:
-    """Parse one stored raw event into `sample` / `config_change` / `log_entry`."""
+    """Parse one stored raw event into `sample` / `config_change` / `log_entry` (and the offline gaps)."""
+    measured_now = source != "import"
+    csv = isinstance(payload, dict) and payload.get("provider") == "csv"
     if source == "import":
         if not isinstance(payload, dict) or payload.get("kind") not in SPIKE_SOURCE:
             return
@@ -125,9 +171,11 @@ def ingest(conn: sqlite3.Connection, raw_id: int, source: str, payload, received
         payload = payload.get("data")
     sample: Sample | None = None
     dev: dict | None = None
+    offline = False
     if source == "live" and isinstance(payload, dict) and "provider" in payload:
         sample = Sample(**payload["sample"])   # a non-SmartHVAC source (hvac.sources) already parsed it
     elif source == "live":
+        offline = is_offline(source, payload, mac)
         sample = parse_live(payload, mac, received_at)
     elif source == "record":
         if not isinstance(payload, dict) or not payload:
@@ -135,7 +183,19 @@ def ingest(conn: sqlite3.Connection, raw_id: int, source: str, payload, received
         if payload.get("macAddress") and mac and _norm_mac(payload["macAddress"]) != _norm_mac(mac):
             return
         dev = payload
+        offline = is_offline(source, payload, mac)
         sample = parse_record(dev, received_at)
+    if not csv and received_at < MIN_PLAUSIBLE_TS:
+        sample = None   # the PC clock was not set: the raw event is kept, but it cannot be placed in time
+    elif offline:
+        sample = None   # the cloud is repeating the last state it heard: time from here on is unknown
+        if measured_now and offline_since(conn) is None:
+            with conn:
+                conn.execute("INSERT INTO gap(start_ts, end_ts, cause) VALUES (?,NULL,?)", (received_at, OFFLINE_CAUSE))
+    elif sample is not None and measured_now and offline_since(conn) is not None:
+        with conn:
+            conn.execute("UPDATE gap SET end_ts = ? WHERE end_ts IS NULL AND cause = ? AND start_ts <= ?",
+                         (received_at, OFFLINE_CAUSE, received_at))
     if sample is not None:
         prev = _latest_sample(conn, received_at)
         stale = (
@@ -192,14 +252,8 @@ class Collector:
         self.status["last_error"] = f"{type(exc).__name__}: {exc}"
         log.warning("collector error (%s): %s", cause, exc)
 
-    def _note_event(self, ts: int) -> None:
-        if self._last_event is not None and ts - self._last_event > self.gap_after_s:
-            with self.conn:
-                self.conn.execute(
-                    "INSERT INTO gap(start_ts, end_ts, cause) VALUES (?,?,?)",
-                    (self._last_event, ts, self._cause),
-                )
-        self._last_event = ts
+    def _note_event(self, ts: int, raw_id: int) -> None:
+        self._last_event = note_heard(self.conn, self._last_event, ts, self._cause, self.gap_after_s, raw_id)
         self._cause = "unknown"
         self.status["last_event_ts"] = ts
         self.status["auth_failed"] = False
@@ -209,7 +263,7 @@ class Collector:
         """Store the raw event, then parse it. A parser failure never loses the raw event."""
         ts = int(self.now())
         raw_id = store_raw(self.conn, source, payload, ts)
-        self._note_event(ts)
+        self._note_event(ts, raw_id)
         try:
             ingest(self.conn, raw_id, source, payload, ts, self.mac)
         except Exception as exc:  # parser/db trouble: the raw row is already safe
@@ -406,28 +460,123 @@ def import_raw(conn: sqlite3.Connection, path: Path) -> int:
     return count
 
 
-def replay(conn: sqlite3.Connection) -> int:
-    """Rebuild every derived row from `raw_event`. Returns the number of events processed."""
+class _Held:
+    """The connection as ``ingest`` sees it during a replay: its ``with conn:`` blocks do not commit."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.execute = conn.execute
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+
+def replay(conn: sqlite3.Connection, now: float | None = None) -> int:
+    """Rebuild every derived row from `raw_event`. Returns the number of events processed.
+
+    One transaction: a replay that is killed partway leaves everything as it was. Automatic log entries keep their
+    edits and attached files. Afterwards the next analysis run rebuilds every day (``REBUILD_PENDING_KEY``)."""
     mac = _find_mac(conn)
-    with conn:
-        conn.execute("DELETE FROM sample")
-        conn.execute("DELETE FROM config_change")
-        conn.execute("DELETE FROM log_entry WHERE auto = 1 AND category = 'configuration'")
-        conn.execute("DELETE FROM setting WHERE key = 'last_config_json'")
+    limit = int(time.time() if now is None else now) + CLOCK_SLACK_S
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        count = _replay(conn, _Held(conn), mac, limit)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return count
+
+
+def _replay(conn: sqlite3.Connection, held: _Held, mac: str, limit: int) -> int:
+    old_entries = conn.execute("SELECT id, date, title, details FROM log_entry WHERE auto = 1 ORDER BY id").fetchall()
+    last_entry = conn.execute("SELECT MAX(id) FROM log_entry").fetchone()[0] or 0
+    conn.execute("DELETE FROM sample")
+    conn.execute("DELETE FROM config_change")
+    conn.execute("DELETE FROM setting WHERE key = 'last_config_json'")
+    conn.execute("DELETE FROM gap WHERE cause = ?", (OFFLINE_CAUSE,))
+    # Messages stamped in the future and followed by ones that are not were stamped by a clock that ran ahead.
+    set_back_at = conn.execute(
+        "SELECT MAX(id) FROM raw_event WHERE source IN ('live', 'record') AND received_at <= ? AND payload_json NOT LIKE ?",
+        (limit, _CSV_ROW),
+    ).fetchone()[0] or 0
+    heard: list[tuple[int, bool]] = []   # (received_at, from a CSV file) of the live readings kept
     count = 0
     last_id = 0
     while True:
         rows = conn.execute(
-            "SELECT id, received_at, source, payload_json FROM raw_event WHERE id > ? ORDER BY id LIMIT 1000",
-            (last_id,),
+            "SELECT id, received_at, source, payload_json, payload_json LIKE ? AS csv FROM raw_event"
+            " WHERE id > ? ORDER BY id LIMIT 1000",
+            (_CSV_ROW, last_id),
         ).fetchall()
         if not rows:
-            return count
+            break
         for row in rows:
             last_id = row["id"]
             count += 1
+            live = row["source"] != "import"
+            if live and not row["csv"]:
+                if row["received_at"] > limit and row["id"] < set_back_at:
+                    continue
+                if row["received_at"] < MIN_PLAUSIBLE_TS:
+                    continue
+            if live:
+                heard.append((row["received_at"], bool(row["csv"])))
+            conn.execute("SAVEPOINT one_event")
             try:
-                payload = json.loads(row["payload_json"])
-                ingest(conn, row["id"], row["source"], payload, row["received_at"], mac)
+                ingest(held, row["id"], row["source"], json.loads(row["payload_json"]), row["received_at"], mac)
             except Exception:
+                conn.execute("ROLLBACK TO one_event")
                 log.exception("could not replay raw event %s", row["id"])
+            conn.execute("RELEASE one_event")
+    _repair_gaps(conn, sorted(heard))
+    _keep_old_entries(conn, old_entries, last_entry)
+    conn.execute("INSERT INTO setting(key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+                 (REBUILD_PENDING_KEY,))
+    return count
+
+
+def _repair_gaps(conn: sqlite3.Connection, heard: list[tuple[int, bool]], gap_after_s: int = 600) -> None:
+    """Make the silence gaps agree with the messages: drop impossible ones (past the newest message, backwards, from
+    an unset clock, or with a message inside), then add any silence that has none. A kept gap keeps its cause."""
+    if not heard:
+        return
+    times = [t for t, _ in heard]
+    newest = times[-1] + CLOCK_SLACK_S
+    dropped = []
+    for g in conn.execute("SELECT id, start_ts, end_ts, cause FROM gap WHERE cause IS NOT ?", (OFFLINE_CAUSE,)).fetchall():
+        a, b = g["start_ts"], g["end_ts"]
+        inside = bisect.bisect_right(times, a)
+        bad = (b is None or b <= a or a < MIN_PLAUSIBLE_TS
+               or (b > newest and g["cause"] != "not in the imported file")
+               or (inside < len(times) and times[inside] < b))
+        if bad:
+            conn.execute("DELETE FROM gap WHERE id = ?", (g["id"],))
+            dropped.append((a, newest if b is None else b, g["cause"]))
+    for (a, a_csv), (b, b_csv) in zip(heard, heard[1:]):
+        if b - a <= gap_after_s or (a_csv and b_csv):   # holes within a CSV file are the importer's to record
+            continue
+        if conn.execute("SELECT 1 FROM gap WHERE start_ts < ? AND end_ts > ? LIMIT 1", (b, a)).fetchone():
+            continue
+        cause = next((c for x, y, c in dropped if x < b and y > a and c not in (None, "unknown")), "unknown")
+        conn.execute("INSERT INTO gap(start_ts, end_ts, cause) VALUES (?,?,?)", (a, b, cause))
+
+
+def _keep_old_entries(conn: sqlite3.Connection, old: list, last_entry: int) -> None:
+    """The replay wrote the automatic log entries again. Where one existed already, keep the old row (it may have
+    been edited or carry files) and drop the new copy. An old entry nothing regenerates is removed only if it was
+    never touched."""
+    unused = list(old)
+    for new in conn.execute("SELECT id, date, title FROM log_entry WHERE id > ? ORDER BY id", (last_entry,)).fetchall():
+        same_day = [o for o in unused if o["date"] == new["date"]]
+        match = next((o for o in same_day if o["title"] == new["title"]), same_day[0] if same_day else None)
+        if match is not None:
+            unused.remove(match)
+            conn.execute("DELETE FROM log_entry WHERE id = ?", (new["id"],))
+    for o in unused:
+        if (o["title"] or "").startswith(_CONFIG_PREFIX) and o["details"] == _CONFIG_DETAILS:
+            conn.execute("DELETE FROM log_entry WHERE id = ? AND id NOT IN (SELECT log_entry_id FROM attachment)",
+                         (o["id"],))

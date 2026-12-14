@@ -2,6 +2,15 @@
 {% block head %}<link rel="stylesheet" href="/static/tools.css">{% if monitor %}<link rel="stylesheet" href="/static/power.css">{% endif %}{% endblock %}
 {% block content %}
 <div class="tools">
+{% if sensors %}
+<section aria-labelledby="pw-sensors-ask">
+  <h2 class="ask" id="pw-sensors-ask">Are the power sensors reporting?</h2>
+  <ul class="tool-list">
+    {% for s in sensors %}<li{% if not s.ok %} class="status-problem"{% endif %}>{{ s.label }} ({{ s.entity }}): {{ s.message }}.</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
 {% if not monitor %}
 <section aria-labelledby="pw-ask">
   <h1 class="ask" id="pw-ask">How much electricity does the heat pump use?</h1>

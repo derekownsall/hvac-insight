@@ -14,7 +14,8 @@
   const span = (cls, text) => h('span', { class: cls }, text);
   const cap = s => s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
   const stamp = ms => ms == null ? '–' : stampFmt.format(ms);
-  const label = p => p === 'all' ? 'All presets' : (p === 'none' ? 'No preset' : 'Preset ' + p);
+  let names = {};   // preset number -> name, where the thermostat gives names
+  const label = p => p === 'all' ? 'All presets' : (p === 'none' || names[p] === 'none' ? 'No preset' : names[p] ? cap(names[p].replace(/_/g, ' ')) : 'Preset ' + p);
   const bandLabel = b => b === 'all' ? 'all temperatures' : b + ' °F';
   // the words and element ids that differ between heating and cooling setbacks
   const MODES = {

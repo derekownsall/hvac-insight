@@ -14,9 +14,9 @@ from datetime import datetime
 from fastapi import APIRouter, Body, Form, HTTPException, Request, UploadFile
 
 from hvac import config
-from hvac.sources import csv_import, factory, shelly
+from hvac.sources import base, csv_import, factory, shelly
 from hvac.sources import home_assistant as ha
-from hvac.web.app import db_session, get_tz, register_router, render_page
+from hvac.web.app import db_session, get_tz, now_utc, register_router, render_page
 from hvac.web.api_core import validate_setting
 
 router = APIRouter()
@@ -50,6 +50,7 @@ def _view(request: Request, conn: sqlite3.Connection) -> dict:
         "token_saved": bool(url) and ha.load_token(url, saved_url=url) is not None,
         "smarthvac_signed_in": (config.data_dir() / "session.json").exists(),
         "status": status,
+        "power_status": base.power_status(conn, int(now_utc(request).timestamp())),
     }
 
 
@@ -151,9 +152,9 @@ async def _test_home_assistant(http, chosen: dict, token: str, say) -> None:
         if chosen["power_source"] == "home_assistant":
             for circuit, key in factory.HA_POWER_KEYS.items():
                 if chosen[key]:
-                    watts = ha.parse_power(await client.state(chosen[key]))
+                    watts, why = ha.read_power(await client.state(chosen[key]))
                     say(watts is not None, f"{_LABELS[circuit]} power ({chosen[key]}): "
-                        + ("no reading in W or kW right now." if watts is None else f"{watts:.0f} W."))
+                        + (f"no reading, {why}." if watts is None else f"{watts:.0f} W."))
     except ha.HomeAssistantError as exc:
         say(False, f"Home Assistant: {exc}.")
 
@@ -209,27 +210,21 @@ def save_setup(request: Request, payload: dict = Body(...)):
 
 @router.post("/api/setup/import-csv")
 def import_csv(request: Request, file: UploadFile, preset: str = Form("auto"), celsius: bool = Form(False),
-               mapping: str = Form("")):
-    columns = {}
-    for item in mapping.replace(";", "\n").splitlines():
-        field, sep, column = item.partition("=")
-        if not item.strip():
-            continue
-        if not sep or not field.strip() or not column.strip():
-            raise HTTPException(422, f"column names are written field=Column name, one per line, not {item[:60]!r}")
-        columns[field.strip()] = column.strip()
+               mapping: str = Form(""), date_order: str = Form("auto"), replace: bool = Form(False)):
     data = file.file.read(csv_import.MAX_BYTES + 1)
     if len(data) > csv_import.MAX_BYTES:
         raise HTTPException(413, f"the file is larger than {csv_import.MAX_BYTES // (1024 * 1024)} MB")
     with db_session(request) as conn:
         try:
-            result = csv_import.import_text(conn, csv_import.decode(data), preset=preset, mapping=columns, celsius=celsius)
+            result = csv_import.import_text(conn, csv_import.decode(data), preset=preset, celsius=celsius,
+                                            mapping=csv_import.parse_mapping(mapping), date_order=date_order,
+                                            replace=replace)
         except csv_import.CsvError as exc:
             raise HTTPException(422, str(exc)) from None
-        message = (f"{result['rows']} rows read: {result['added']} added, {result['already']} already there, "
-                   f"{result['overlap']} left out because they were recorded live, {result['bad']} unusable.")
+        message = csv_import.describe(result)
+        if result["changed_from"] is not None:
+            csv_import.refresh_after_import(conn, result["changed_from"])
         if result["added"]:
-            csv_import.refresh_after_import(conn, result["first_ts"])
             tz = get_tz(conn)
             first, last = (datetime.fromtimestamp(result[k], tz).date().isoformat() for k in ("first_ts", "last_ts"))
             message += (f" Days {first} to {last}. Analyses take them in at the next nightly run; outdoor weather for "

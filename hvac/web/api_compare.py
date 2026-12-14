@@ -66,6 +66,8 @@ def _request(payload: dict) -> tuple:
         raise HTTPException(422, "season must be auto, heating or cooling")
     if payload.get("log_id") is not None:
         log_id = _int(payload, "log_id", 1)
+        if log_id >= 2 ** 63:   # no database id is that large
+            raise HTTPException(422, "no such log entry")
         each = _int(payload, "days_each_side", 1, MAX_DAYS_EACH_SIDE) if "days_each_side" in payload else compare.DEFAULT_DAYS_EACH_SIDE
         return ("log", season, log_id, each)
     before = (_date(payload, "before_start"), _date(payload, "before_end"))

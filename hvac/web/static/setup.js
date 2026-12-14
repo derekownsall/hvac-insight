@@ -63,6 +63,12 @@
     $('su-signed').textContent = view.smarthvac_signed_in ? 'A sign-in is saved.' : 'No sign-in is saved yet.';
     $('su-token-hint').textContent = view.token_saved ? 'A token is saved. Leave this empty to keep it.'
       : 'In Home Assistant: your profile, Security, Long-lived access tokens. It is stored on this computer only.';
+    $('su-power').replaceChildren(...(view.power_status || []).map(p => {
+      const li = document.createElement('li');
+      li.className = p.ok ? '' : 'su-bad';
+      li.textContent = p.label + ' power (' + p.entity + '): ' + p.message + '.';
+      return li;
+    }));
     for (const name of RADIOS) form.elements[name].value = view.saved[name];
     for (const name of TEXT_FIELDS) form.elements[name].value = view.saved[name];
     for (const name of Object.keys(SELECTS)) fill(name, [], view.saved[name]);

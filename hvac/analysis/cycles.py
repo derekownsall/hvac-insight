@@ -69,8 +69,9 @@ def _mean_outdoor_temp(weather_1h: pd.DataFrame, starts: np.ndarray, ends: np.nd
 def build_cycles(samples: pd.DataFrame, gaps: pd.DataFrame | None, weather_1h: pd.DataFrame) -> pd.DataFrame:
     """Cycles in ``samples`` as rows of the ``cycle`` table (UTC ``start``/``end``).
 
-    ``mode`` is the sample's ``mode_name`` at the start; ``auto`` becomes ``heat`` when the indoor
-    temperature is below ``heat_sp + 1`` and ``cool`` otherwise (``unknown`` if either is missing).
+    ``mode`` is the sample's ``mode_name`` at the start (in auto, what the equipment said it was doing). Only when
+    nothing said so does ``auto`` become ``heat`` for an indoor temperature below ``heat_sp + 1`` and ``cool``
+    otherwise (``unknown`` if either is missing).
     ``off_before_s`` is the time since the directly preceding cycle ended, only when that cycle is
     complete and no gap lies between the two. ``out_temp`` is the mean outdoor temperature over the cycle."""
     if len(samples) == 0:

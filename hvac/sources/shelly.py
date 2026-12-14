@@ -138,8 +138,10 @@ class ShellyPower:
 
     async def poll_once(self) -> bool:
         error = None
+        found: dict[str, float] = {}
         try:
-            for circuit, watts in (await self.client.read(self.channels)).items():
+            found = await self.client.read(self.channels)
+            for circuit, watts in found.items():
                 base.write_power(self.conn, int(self.now()), circuit, watts)
         except ShellyError as exc:
             error = str(exc)
@@ -149,6 +151,11 @@ class ShellyPower:
         if error and error != self.status["last_error"]:
             log.warning("shelly: %s", error)
         self.status["last_error"] = error
+        base.try_set_power_status(self.conn, int(self.now()), {
+            circuit: {"entity": f"Shelly channel {channel}", "ok": circuit in found and error is None,
+                      "message": error or (f"reading {found[circuit]:.0f} W" if circuit in found
+                                           else "the Shelly has no reading for this channel")}
+            for circuit, channel in self.channels.items()})
         return error is None
 
     async def run(self, stop: asyncio.Event) -> None:

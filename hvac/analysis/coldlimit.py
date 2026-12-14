@@ -39,7 +39,7 @@ from hvac import config
 from hvac.analysis import rc_model, towt
 from hvac.analysis.frames import as_utc_ts, hourly_frame, load_gaps, load_samples
 from hvac.analysis.stats import AnalysisResult
-from hvac.cloud.parse import mode_name
+from hvac.analysis.direction import effective_mode_name
 from hvac.weather.store import LINEAR_COLUMNS, load_weather
 
 log = logging.getLogger(__name__)
@@ -370,11 +370,11 @@ def build_forecast(conn, now, tz: str = DEFAULT_TZ, hours: pd.DataFrame | None =
         why = "it has not run yet" if stored is None else (stored.refusal or "its result is unusable")
         return None, f"the heating thermal model is not available yet ({why})"
     row = conn.execute(
-        "SELECT ts, indoor_temp, mode, heat_sp FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1", (int(now.timestamp()),)
+        "SELECT ts, indoor_temp, mode, action_source, heat_sp FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1", (int(now.timestamp()),)
     ).fetchone()
     if row is None or row["indoor_temp"] is None or row["heat_sp"] is None:
         return None, "no thermostat reading is recorded yet"
-    if mode_name(row["mode"]) != "heat":
+    if effective_mode_name(row["mode"], row["action_source"]) != "heat":
         return None, "the thermostat is not in heat mode"
     fh = load_forecast_hours(conn, now, now + pd.Timedelta(days=FORECAST_DAYS))
     fh = _complete_prefix(fh)

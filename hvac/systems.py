@@ -183,7 +183,10 @@ def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
 
 
 def _fingerprint(conn: sqlite3.Connection, where: str, table: str) -> tuple:
-    sums = ", ".join(f"total({c})" for c in _columns(conn, table))
+    # measurements are summed as whole thousandths: sums of fractions depend on the order of the rows, which differs
+    # between the two files, and would read as a change
+    sums = ", ".join(f"total(round({c} * 1000))" if c in db.WEATHER_COLUMNS else f"total({c})"
+                     for c in _columns(conn, table))
     return tuple(conn.execute(f"SELECT COUNT(*), {sums} FROM {where}.{table}").fetchone())
 
 
@@ -199,6 +202,9 @@ def _copy_weather(other: sqlite3.Connection) -> None:
     names = ", ".join(_columns(other, "weather"))
     other.execute(f"INSERT OR REPLACE INTO main.weather({names}) SELECT {names} FROM home.weather "
                   "WHERE ? IS NULL OR fetched_at IS NULL OR fetched_at >= ?", (since, since))
+    # the home drops forecasts that are past; drop the same ones here, or the totals never agree again
+    other.execute("DELETE FROM main.weather WHERE source = 'forecast' AND NOT EXISTS (SELECT 1 FROM home.weather h "
+                  "WHERE h.ts = main.weather.ts AND h.resolution = main.weather.resolution AND h.source = 'forecast')")
     for table in ("weather", "typical_year"):
         if _fingerprint(other, "main", table) != _fingerprint(other, "home", table):
             _replace_table(other, table)

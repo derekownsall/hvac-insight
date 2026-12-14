@@ -7,6 +7,7 @@ it is not sent anywhere else, and redirects are not followed with it.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -21,6 +22,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from hvac import config
+from hvac.analysis.direction import MARKS, direction_of, mark
 from hvac.cloud.parse import Sample
 from hvac.sources import base
 from hvac.sources.poll import poll_forever
@@ -33,11 +35,18 @@ _TOKEN = re.compile(r"^[!-~]{1,4096}$")   # printable ASCII without spaces: what
 
 _MODES = {"off": 0, "heat": 1, "cool": 2, "heat_cool": 3, "auto": 3}
 _RUNNING = {"heating": 1, "cooling": 1, "preheating": 1, "defrosting": 1, "drying": 1, "idle": 0, "off": 0, "fan": 0}
-_PRESETS = {"none": 0, "home": 1, "away": 2, "sleep": 3, "eco": 4, "boost": 5, "comfort": 6, "activity": 7}
+_PRESETS = {"none": 0, "home": 1, "away": 2, "sleep": 3, "eco": 4, "boost": 5, "comfort": 6, "activity": 7,
+            "away_indefinitely": 8, "temp": 9, "vacation": 10}
+_HOLDS = ("temp", "vacation", "away_indefinitely", "indefinite", "next_transition")   # ecobee's names for a hold
+PRESET_NAMES_KEY = "preset_names"   # setting: {preset id: the name Home Assistant gave}
+_HEATING_ACTIONS = ("heating", "preheating", "defrosting", "aux", "aux_heating", "emergency")
+TEMP_RANGE_F = (-60.0, 160.0)
+MAX_WATTS = 100_000.0
+NOISE_WATTS = 5.0   # a CT clamp at rest can read a few watts below zero
 _NO_VALUE = (None, "", "unknown", "unavailable", "none")
 
-SIGN_IN_HINT = ("Home Assistant refused the access token. Open the Setup page, paste a new long-lived access token, "
-                "save and restart HVAC Insight.")
+SIGN_IN_HINT = ("Home Assistant refused the access token. Open the Setup page, paste a new long-lived access token and "
+                "save; it is used within a minute.")
 
 
 class HomeAssistantError(Exception):
@@ -121,10 +130,23 @@ def load_token(url: str, saved_url: str | None = None) -> str | None:
 
 # ---- the API (GET only) -------------------------------------------------------------------------------------------------
 class HomeAssistantClient:
-    def __init__(self, http, url: str, token: str):
+    def __init__(self, http, url: str, token: str | None):
         self.http = http
         self.url = url.rstrip("/")
         self._token = token
+
+    def refresh_token(self) -> bool:
+        """Take up the token saved for this address, if there is one; True when there is a token to send. For the
+        long-running pollers, so that a token saved on the Setup page works without a restart."""
+        saved = load_token(self.url, saved_url=self.url)
+        changed = saved is not None and saved != self._token
+        if changed:
+            self._token = saved
+        return changed
+
+    @property
+    def has_token(self) -> bool:
+        return bool(self._token)
 
     async def get(self, path: str):
         try:
@@ -188,10 +210,30 @@ def _text(value) -> str | None:
     return None if value.lower() in _NO_VALUE[1:4] else value
 
 
+def _equipment(attributes: dict) -> set[str] | None:
+    """What ecobee says is running ("heatPump,auxHeat1,fan") as lower-case names; None when not told."""
+    running = attributes.get("equipment_running")
+    if not isinstance(running, str):
+        return None
+    return {name.strip().lower() for name in running.split(",") if name.strip()}
+
+
+def _direction(equipment: set[str] | None, action: str | None) -> str | None:
+    """Whether the compressor or backup heat is heating or cooling right now. The equipment names win: ecobee also has
+    humidifiers, dehumidifiers and water heaters ("compHotWater"), none of which count."""
+    if equipment is not None:
+        if any(n.startswith("compcool") for n in equipment):
+            return "cool"
+        return "heat" if any(n.startswith(("heatpump", "auxheat")) for n in equipment) else None
+    if action == "cooling":
+        return "cool"
+    return "heat" if action in _HEATING_ACTIONS else None
+
+
 def _aux(attributes: dict, action: str | None) -> bool | None:
-    running = attributes.get("equipment_running")   # ecobee: "heatPump,auxHeat1,fan"
-    if isinstance(running, str):
-        return "aux" in running.lower()
+    equipment = _equipment(attributes)
+    if equipment is not None:
+        return any(n.startswith("auxheat") for n in equipment)
     if action in ("aux", "aux_heating", "emergency"):
         return True
     flag = attributes.get("aux_heat")
@@ -205,6 +247,15 @@ def _preset(name: str | None) -> int | None:
         return None
     key = name.lower()
     return _PRESETS[key] if key in _PRESETS else 100 + zlib.crc32(key.encode("utf-8")) % 100000
+
+
+def _held(preset: str | None) -> bool | None:
+    key = (preset or "").lower()
+    return True if key in _HOLDS or "hold" in key else None
+
+
+def _within(value: float | None, low: float, high: float) -> float | None:
+    return value if value is not None and low <= value <= high else None
 
 
 def parse_climate(state, unit: str, ts: int) -> Sample | None:
@@ -221,7 +272,7 @@ def parse_climate(state, unit: str, ts: int) -> Sample | None:
         value = _number(attributes.get(key))
         if value is None:
             return None
-        return round(value * 9 / 5 + 32, 1) if unit == "°C" else value
+        return _within(round(value * 9 / 5 + 32, 1) if unit == "°C" else value, *TEMP_RANGE_F)
 
     target, low, high = temp("temperature"), temp("target_temp_low"), temp("target_temp_high")
     heat_sp = cool_sp = None
@@ -234,33 +285,57 @@ def parse_climate(state, unit: str, ts: int) -> Sample | None:
 
     action = _text(attributes.get("hvac_action"))
     action = action.lower() if action else None
-    running = _RUNNING.get(action) if action else (0 if raw_mode == "off" else None)
-    if action in ("aux", "aux_heating", "emergency"):
-        running = 1
+    equipment = _equipment(attributes)
+    direction = _direction(equipment, action)
+    if equipment is not None:
+        running = int(direction is not None)
+    else:   # "drying" counts here: without names it is the compressor of a mini split in dry mode
+        running = _RUNNING.get(action) if action else (0 if raw_mode == "off" else None)
+        if action in ("aux", "aux_heating", "emergency"):
+            running = 1
     fan_mode = _text(attributes.get("fan_mode"))
-    if running == 1 or action == "fan" or (fan_mode or "").lower() == "on":
+    if running == 1 or action == "fan" or "fan" in (equipment or ()) or (fan_mode or "").lower() == "on":
         fan = True
     else:
-        fan = False if action in _RUNNING else None
+        fan = False if equipment is not None or action in _RUNNING else None
     preset = _text(attributes.get("preset_mode"))
     if preset is None and attributes.get("preset_mode") == "none":
         preset = "none"
     return Sample(
-        ts=ts, indoor_temp=temp("current_temperature"), indoor_rh=_number(attributes.get("current_humidity")),
+        ts=ts, indoor_temp=temp("current_temperature"),
+        indoor_rh=_within(_number(attributes.get("current_humidity")), 0.0, 100.0),
         mode=mode, heat_sp=heat_sp, cool_sp=cool_sp, equipment_status=running, stage=None, fan_running=fan,
         aux_power=_aux(attributes, action), preset_id=_preset(preset),
-        hold_active=True if preset and "hold" in preset.lower() else None, action_source=None, status_changed_ts=None,
+        hold_active=_held(preset), action_source=mark(direction), status_changed_ts=None,
     )
+
+
+def read_power(state) -> tuple[float | None, str]:
+    """(watts, "") from a power sensor's state, or (None, why there is no reading)."""
+    state = state if isinstance(state, dict) else {}
+    attributes = state.get("attributes")
+    unit = attributes.get("unit_of_measurement") if isinstance(attributes, dict) else None
+    raw = state.get("state")
+    if raw in ("unavailable", "unknown", None, ""):
+        return None, f"Home Assistant reports it {'unknown' if raw == 'unknown' else 'unavailable'}"
+    value = _number(raw)
+    scale = {"W": 1.0, "kW": 1000.0}.get(unit) if isinstance(unit, str) else None
+    if scale is None:
+        return None, f"it is not a power sensor: its unit is {unit or 'missing'}, not W or kW"
+    if value is None:
+        return None, "its value is not a number"
+    watts = value * scale
+    if -NOISE_WATTS <= watts < 0:
+        return 0.0, ""
+    if not 0 <= watts <= MAX_WATTS:
+        hint = " (is a clamp the wrong way round?)" if watts < 0 else ""
+        return None, f"it reads {watts:.0f} W, which is not a plausible power draw{hint}"
+    return watts, ""
 
 
 def parse_power(state) -> float | None:
     """A power sensor's value in watts, or None."""
-    state = state if isinstance(state, dict) else {}
-    attributes = state.get("attributes")
-    unit = attributes.get("unit_of_measurement") if isinstance(attributes, dict) else None
-    value = _number(state.get("state"))
-    scale = {"W": 1.0, "kW": 1000.0}.get(unit) if isinstance(unit, str) else None
-    return None if value is None or scale is None else value * scale
+    return read_power(state)[0]
 
 
 def _changed_at(state) -> float | None:
@@ -283,11 +358,19 @@ def merge_zones(samples: list[Sample]) -> Sample:
         values = [v for s in samples if (v := getattr(s, name)) is not None]
         return max(values) if values else None
 
-    modes = [s.mode for s in samples if s.mode]
+    # one unit does one thing: a calling zone says which; idle zones set to different modes are as good as auto
+    calling = next((s for s in samples if s.equipment_status == 1 and direction_of(s.action_source)), None)
+    modes = sorted({s.mode for s in samples if s.mode})
+    if calling is not None:
+        mode = calling.mode or (1 if direction_of(calling.action_source) == "heat" else 2)
+    elif len(modes) > 1:
+        mode = 3
+    else:
+        mode = modes[0] if modes else samples[0].mode
     return replace(samples[0], indoor_temp=mean("indoor_temp"), indoor_rh=mean("indoor_rh"), heat_sp=mean("heat_sp"),
-                   cool_sp=mean("cool_sp"), mode=modes[0] if modes else samples[0].mode,
-                   equipment_status=any_of("equipment_status"), fan_running=any_of("fan_running"),
-                   aux_power=any_of("aux_power"))
+                   cool_sp=mean("cool_sp"), mode=mode, equipment_status=any_of("equipment_status"),
+                   fan_running=any_of("fan_running"), aux_power=any_of("aux_power"), hold_active=any_of("hold_active"),
+                   action_source=None if calling is None else calling.action_source)
 
 
 # ---- the thermostat -----------------------------------------------------------------------------------------------------
@@ -297,15 +380,17 @@ class HomeAssistantThermostat(base.SourceBase):
     def __init__(self, conn: sqlite3.Connection, http, url: str, token: str | None, entity: str,
                  poll_s: float = POLL_S, now: Callable[[], float] = time.time):
         super().__init__(conn, now=now)
-        self.api = HomeAssistantClient(http, url, token) if url and token else None
+        self.api = HomeAssistantClient(http, url, token) if url else None
         self.entity = entity
         self.poll_s = poll_s
-        self._unit: str | None = None
+        # which way the equipment last ran: carried onto idle readings in auto
+        row = conn.execute("SELECT action_source FROM sample WHERE action_source IN (?, ?) ORDER BY ts DESC, rowid DESC "
+                           "LIMIT 1", MARKS).fetchone()
+        self._mark: str | None = None if row is None else row[0]
         self._previous: tuple[int | None, int | None] | None = None   # (equipment_status, since when)
         self.status.update(source=self.provider, sign_in_hint=SIGN_IN_HINT)
 
     def _fail(self, message: str, **kind) -> bool:
-        self._unit = None   # ask again after trouble: Home Assistant may have been reconfigured
         self.note_error(message, **kind)
         return False
 
@@ -324,18 +409,41 @@ class HomeAssistantThermostat(base.SourceBase):
         changed = _changed_at(state)
         return int(min(max(changed, self._last_event), ts)) if changed is not None else ts
 
+    def _remember_presets(self, states) -> None:
+        """Keep the name behind each preset number, for the pages."""
+        found = {}
+        for state in states:
+            attributes = state.get("attributes") if isinstance(state, dict) else None
+            name = _text(attributes.get("preset_mode")) if isinstance(attributes, dict) else None
+            if name is not None:
+                found[str(_preset(name))] = name[:60]
+        if not found:
+            return
+        try:
+            known = json.loads(config.get_setting(self.conn, PRESET_NAMES_KEY) or "{}")
+        except ValueError:
+            known = {}
+        merged = known | found
+        if merged != known:
+            config.set_setting(self.conn, PRESET_NAMES_KEY, json.dumps(merged, sort_keys=True))
+
     async def poll_once(self) -> bool:
         try:
-            if self._unit is None:
-                self._unit = await self.api.temperature_unit()
+            self.api.refresh_token()
+            unit = await self.api.temperature_unit()   # every time: it can be changed while we run
             entities = [e.strip() for e in self.entity.split(",") if e.strip()]
             states = [await self.api.state(e) for e in entities]
             ts = int(self.now())
-            parsed = [parse_climate(s, self._unit, ts) for s in states]
+            parsed = [parse_climate(s, unit, ts) for s in states]
             if any(p is None for p in parsed):   # a missing zone would look like the unit running less
                 missing = ", ".join(e for e, p in zip(entities, parsed) if p is None)
                 return self._fail(f"{missing} is unavailable in Home Assistant")
             sample, state = merge_zones(parsed), states[0]
+            if sample.action_source is not None:
+                self._mark = sample.action_source
+            elif sample.mode == 3:
+                sample = replace(sample, action_source=self._mark)
+            self._remember_presets(states)
             sample = replace(sample, status_changed_ts=self._since(sample, state, ts))
             self.record(sample)
             self._previous = (sample.equipment_status, sample.status_changed_ts)
@@ -349,12 +457,29 @@ class HomeAssistantThermostat(base.SourceBase):
             return self._fail(f"could not record the reading ({type(exc).__name__}); see the log")
 
     async def run(self, stop: asyncio.Event) -> None:
+        missing = ("Home Assistant is not set up yet: open the Setup page, enter the address and token, "
+                   "choose the thermostat, save and restart")
         if self.api is None or not self.entity:
-            self.note_error("Home Assistant is not set up yet: open the Setup page, enter the address and token, "
-                            "choose the thermostat, save and restart")
+            self.note_error(missing)
             await stop.wait()
             return
-        await poll_forever(stop, self.poll_once, self.poll_s)
+        if not self.api.has_token and not self.api.refresh_token():
+            self.note_error("there is no Home Assistant access token yet: open the Setup page, paste one and save")
+            if not await _wait_for_token(self.api, stop, self.poll_s):
+                return
+        await poll_forever(stop, self.poll_once, self.poll_s, changed=self.api.refresh_token)
+
+
+async def _wait_for_token(api: HomeAssistantClient, stop: asyncio.Event, poll_s: float) -> bool:
+    """Wait until a token is saved; False if asked to stop first."""
+    while not stop.is_set():
+        if api.refresh_token():
+            return True
+        try:
+            await asyncio.wait_for(stop.wait(), poll_s)
+        except TimeoutError:
+            pass
+    return False
 
 
 # ---- power --------------------------------------------------------------------------------------------------------------
@@ -373,22 +498,34 @@ class HomeAssistantPower:
     async def poll_once(self) -> dict[str, float]:
         written: dict[str, float] = {}
         error = None
+        circuits = {circuit: {"entity": entity, "ok": False, "message": "not checked"}
+                    for circuit, entity in self.entities.items()}
+        if self.api is not None:
+            self.api.refresh_token()
         for circuit, entity in self.entities.items():
             try:
-                watts = parse_power(await self.api.state(entity))
+                watts, why = read_power(await self.api.state(entity))
                 if watts is not None:
                     base.write_power(self.conn, int(self.now()), circuit, watts)
                     written[circuit] = watts
+                    why = f"reading {watts:.0f} W"
+                circuits[circuit].update(ok=watts is not None, message=why)
             except HomeAssistantError as exc:
                 error = str(exc)
+                circuits[circuit]["message"] = error
                 if isinstance(exc, AuthFailed) or "reach" in error:
+                    for later in circuits.values():
+                        if later["message"] == "not checked":
+                            later["message"] = error
                     break   # the others would fail the same way
             except Exception as exc:
                 log.exception("could not record a power reading")
                 error = f"could not record the reading ({type(exc).__name__})"
+                circuits[circuit]["message"] = error
         if error and error != self.status["last_error"]:
             log.warning("home_assistant power: %s", error)
         self.status["last_error"] = error
+        base.try_set_power_status(self.conn, int(self.now()), circuits)
         return written
 
     async def run(self, stop: asyncio.Event) -> None:
@@ -397,9 +534,16 @@ class HomeAssistantPower:
             log.warning(self.status["last_error"])
             await stop.wait()
             return
+        if not self.api.has_token and not self.api.refresh_token():
+            why = "there is no Home Assistant access token yet (see the Setup page)"
+            self.status["last_error"] = why
+            base.try_set_power_status(self.conn, int(self.now()), {
+                circuit: {"entity": entity, "ok": False, "message": why} for circuit, entity in self.entities.items()})
+            if not await _wait_for_token(self.api, stop, self.poll_s):
+                return
 
         async def once() -> bool:
             await self.poll_once()
             return self.status["last_error"] is None
 
-        await poll_forever(stop, once, self.poll_s)
+        await poll_forever(stop, once, self.poll_s, changed=self.api.refresh_token)

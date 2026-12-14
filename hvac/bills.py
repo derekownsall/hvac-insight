@@ -219,6 +219,27 @@ _END = re.compile(rf"(?:service\s+(?:to|end)(?:\s+date)?|end\s+date|to\s+date|bi
                   rf"(?:current|present|this)\s+(?:meter\s+)?read(?:ing)?\s+date)\s*:?\s*(?P<a>{_DATE})", re.I)
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
+# ---- bills written the European way: not read, because a wrong number is worse than none -----------------------------
+_COMMA_AMOUNT = re.compile(r"(?<![\w.,/])(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}(?![\d.,])")
+_NUMERIC_DATE = re.compile(r"(?<![\w/.-])(\d{1,2})(?:/(\d{1,2})/(?:\d{4}|\d{2})|\.(\d{1,2})\.\d{4}|-(\d{1,2})-\d{4})(?![\w/])")
+_NUMERIC_DAY_MONTH = re.compile(r"\d{1,2}[/-]\d{1,2}(?!\d)")
+
+
+def _decimal_commas(text: str) -> bool:
+    """More amounts written 1.234,56 (or 14,00) than 1,234.56."""
+    return len(_COMMA_AMOUNT.findall(text)) > sum(1 for _ in _MONEY.finditer(text))
+
+
+def _maybe_day_first(text: str) -> bool:
+    """Pounds or euros, or a date that only works as day/month."""
+    if re.search(r"£|€|\b(GBP|EUR)\b", text):
+        return True
+    for m in _NUMERIC_DATE.finditer(text):
+        first, second = int(m[1]), int(m[2] or m[3] or m[4])
+        if 12 < first <= 31 and second <= 12:
+            return True
+    return False
+
 
 def _parts(text: str) -> tuple[int | None, int, int] | None:
     """(year or None, month, day) of a matched date; US month/day order for numbers."""
@@ -258,7 +279,15 @@ def _period_of(a: str, b: str) -> tuple[str, str] | None:
     return start.isoformat(), end.isoformat()
 
 
-def _period(rows: list[list[Row]], notes: list[str]) -> tuple[dict, dict]:
+def _period(rows: list[list[Row]], notes: list[str], day_first: bool = False) -> tuple[dict, dict]:
+    skipped = False
+
+    def unreadable(*dates: str) -> bool:
+        nonlocal skipped
+        numeric = day_first and any(_NUMERIC_DAY_MONTH.match(d) for d in dates)
+        skipped = skipped or numeric
+        return numeric
+
     found: list[tuple[int, tuple[str, str], str]] = []
     starts, ends = [], []
     recent: list[tuple[int, str]] = []   # lines that say a period follows
@@ -273,7 +302,7 @@ def _period(rows: list[list[Row]], notes: list[str]) -> tuple[dict, dict]:
             headed = any(0 < row.line - n <= 3 for n, _ in recent)
             ranges = list(_RANGE.finditer(text)) or (list(_PAIR.finditer(text)) if heading or headed else [])
             for m in ranges:
-                pair = _period_of(m["a"], m["b"])
+                pair = None if unreadable(m["a"], m["b"]) else _period_of(m["a"], m["b"])
                 if pair and (heading or headed):
                     at = heading.start() if heading and heading.start() < m.start() else m.start()
                     found.append((1 if heading else 2, pair, row.span(at, m.end())))
@@ -286,8 +315,11 @@ def _period(rows: list[list[Row]], notes: list[str]) -> tuple[dict, dict]:
     if not found:
         for a, line_a in starts:
             for b, line_b in ends:
-                if pair := _period_of(a, b):
+                if not unreadable(a, b) and (pair := _period_of(a, b)):
                     found.append((3, pair, f"{line_a}\n{line_b}"))
+    if skipped:
+        notes.append("This bill may write dates as day/month, so the billing period was not read from numbers such as "
+                     "03/11/2026. Type the two dates from the bill.")
     best = _best([(rank, pair, line) for rank, pair, line in found], "billing period", notes)
     if best["value"] is None:
         return _field(), _field()
@@ -571,7 +603,11 @@ def parse_text(text: str) -> dict:
     flat = [r for line in rows for r in line]
     notes: list[str] = []
     fields: dict[str, dict] = {}
-    fields["start_date"], fields["end_date"] = _period(rows, notes)
+    if _decimal_commas(text):
+        return {"fields": {k: _field() for k in FIELDS},
+                "notes": ["This bill writes numbers with a decimal comma (such as 1.234,56), which this app does not "
+                          f"read, so nothing was guessed. {TYPE_THEM}"]}
+    fields["start_date"], fields["end_date"] = _period(rows, notes, _maybe_day_first(text))
     fields["kwh"] = _kwh(rows, notes)
 
     other = any(r.section == "other" or re.search(r"\btherms?\b", r.text, re.I) for r in flat)

@@ -9,14 +9,17 @@ mode). Advice only: nothing here changes a setpoint or talks to the thermostat.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 
 import pandas as pd
 from fastapi import APIRouter, Request
 
+from hvac import config
 from hvac.analysis import engine, setbacks
 from hvac.analysis.frames import load_gaps, load_samples
 from hvac.analysis.stats import AnalysisResult, _clean
+from hvac.sources.home_assistant import PRESET_NAMES_KEY
 from hvac.web.app import db_session, epoch_ms, get_tz, now_utc, register_router, render_page, render_result
 
 router = APIRouter()
@@ -86,12 +89,21 @@ def _mode_block(conn: sqlite3.Connection, mode: str) -> dict:
     return {"measured": _render(measured), "simulated": _render(simulated), "table": _table(measured, simulated, mode)}
 
 
+def _preset_names(conn: sqlite3.Connection) -> dict[str, str]:
+    """{preset number: name} for connections that have names (Home Assistant); others stay numbers."""
+    try:
+        return dict(json.loads(config.get_setting(conn, PRESET_NAMES_KEY) or "{}"))
+    except (ValueError, TypeError):
+        return {}
+
+
 def build_setbacks(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
     heating, cooling = _mode_block(conn, "heat"), _mode_block(conn, "cool")
     events = _events(conn, now)
     seen = {mode: block["measured"]["ok"] or block["simulated"]["ok"] or any(e["mode"] == mode for e in events)
             for mode, block in (("heat", heating), ("cool", cooling))}
-    return {"tz": get_tz(conn).key, **heating, "cooling": cooling, "events": events, "seen": seen}
+    return {"tz": get_tz(conn).key, **heating, "cooling": cooling, "events": events, "seen": seen,
+            "preset_names": _preset_names(conn)}
 
 
 @router.get("/api/setbacks")

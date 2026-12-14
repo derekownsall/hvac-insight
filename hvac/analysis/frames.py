@@ -27,7 +27,7 @@ import pandas as pd
 
 from hvac.analysis import house_temp
 from hvac import config
-from hvac.cloud.parse import mode_name
+from hvac.analysis.direction import effective_mode_name
 from hvac.weather.store import LINEAR_COLUMNS
 
 log = logging.getLogger(__name__)
@@ -96,13 +96,15 @@ def samples_frame(ts: list[int], rows: list[tuple]) -> pd.DataFrame:
         else:
             data[name] = pd.Series(vals, dtype="str" if vals else "object")
     frame = pd.DataFrame({k: np.asarray(v) if isinstance(v, pd.Series) and v.dtype == "float64" else v for k, v in data.items()})
-    frame["mode_name"] = [mode_name(None if pd.isna(m) else int(m)) for m in frame["mode"]]
+    frame["mode_name"] = [effective_mode_name(None if pd.isna(m) else int(m), a)
+                          for m, a in zip(frame["mode"], frame["action_source"])]
     frame.index = _utc_index(ts)
     return frame
 
 
 def load_samples(conn: sqlite3.Connection, start: datetime, end: datetime) -> pd.DataFrame:
-    """Samples in [start, end] on a UTC ``ts`` index, plus ``mode_name``.
+    """Samples in [start, end] on a UTC ``ts`` index, plus ``mode_name`` (in auto: "heat"/"cool" by what the equipment
+    last did, see ``direction``).
 
     The last sample before ``start`` is included, re-stamped to ``start``, so the state at the
     start of the window is known (its ``status_changed_ts`` is unchanged).
@@ -118,16 +120,23 @@ def load_samples(conn: sqlite3.Connection, start: datetime, end: datetime) -> pd
             stamps.insert(0, s)
             values.insert(0, tuple(prior)[1:])
     frame = samples_frame(stamps, values)
-    frame.attrs["known_until"] = last_heard(conn)
+    frame.attrs["known_until"] = last_heard(conn, as_utc_ts(end))
     return frame
 
 
-def last_heard(conn: sqlite3.Connection) -> pd.Timestamp | None:
+def _now() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC")
+
+
+def last_heard(conn: sqlite3.Connection, until: pd.Timestamp | None = None) -> pd.Timestamp | None:
     """When the thermostat cloud last sent us anything (newest raw event); None if never.
 
     Samples are stored only when something changes, so this, not the last sample, says how
-    far the recorded state is still current. Pass it as ``known_until``."""
-    row = conn.execute("SELECT MAX(received_at) FROM raw_event").fetchone()
+    far the recorded state is still current. Pass it as ``known_until``. A stamp later than both the clock and ``until``
+    came from a wrong PC clock and is ignored."""
+    now = _now()
+    limit = int((now if until is None else max(until, now)).timestamp()) + 300
+    row = conn.execute("SELECT MAX(received_at) FROM raw_event WHERE received_at <= ?", (limit,)).fetchone()
     return None if row is None or row[0] is None else pd.Timestamp(int(row[0]), unit="s", tz="UTC")
 
 

@@ -9,7 +9,9 @@ actually goes out:
 * a cooldown on top: a condition that clears and comes back sooner than the rule's cooldown is not
   announced a second time;
 * muted kinds (setting ``alerts_muted``) are recorded with ``muted=1`` and never sent;
-* a rule may have a ``resolve_fn``; when an active rule's condition is gone it returns the "all clear".
+* a rule may have a ``resolve_fn``; when an active rule's condition is gone it returns the "all clear";
+* an all-clear that cannot be sent is retried, and does not stop the same condition from being announced again;
+* a connection outage that could not be sent and ended meanwhile is reported late.
 
 Nothing here talks to the thermostat cloud: the only network call is the POST to the ntfy server.
 """
@@ -19,8 +21,9 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import numpy as np
@@ -28,6 +31,7 @@ import pandas as pd
 
 from hvac import config
 from hvac.analysis.frames import load_samples
+from hvac.collector import CLOCK_SLACK_S, offline_since
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +46,8 @@ PARSE_ERRORS_PER_HOUR = 10
 HUMID_HIGH, HUMID_HIGH_H = 60.0, 24
 HUMID_LOW, HUMID_LOW_H = 25.0, 48
 FRESH_S = 10 * 60  # a window is only "known" if the thermostat was heard from this recently
+LATE_KINDS = ("connection_down",)   # reported afterwards if they could not be sent while true
+LATE_MAX_S = 7 * 86400
 
 
 @dataclass
@@ -147,7 +153,35 @@ def _in_cooldown(conn: sqlite3.Connection, kind: str, now_s: int, cooldown_s: in
 
 def _recently_failed(conn: sqlite3.Connection, kind: str, now_s: int) -> bool:
     row = conn.execute("SELECT sent, muted, ts FROM alert WHERE kind = ? ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
-    return row is not None and not row["sent"] and not row["muted"] and now_s - row["ts"] < FAILED_ROW_EVERY_S
+    return row is not None and not row["sent"] and not row["muted"] and 0 <= now_s - row["ts"] < FAILED_ROW_EVERY_S
+
+
+def _cleared_key(kind: str) -> str:   # the condition is gone but its all-clear has not been sent yet
+    return f"alert_cleared:{kind}"
+
+
+def _late_key(kind: str) -> str:      # an alert that could not be sent: "<first failure ts>|<message>"
+    return f"alert_undelivered:{kind}"
+
+
+async def _send_late(conn: sqlite3.Connection, ctx: RuleContext, http, rule_kind: str) -> Alert | None:
+    """The condition is over and was never announced: say that it happened."""
+    since, _, message = config.get_setting(conn, _late_key(rule_kind)).partition("|")
+    if not since.isdigit() or int(ctx.now.timestamp()) - int(since) > LATE_MAX_S:
+        config.set_setting(conn, _late_key(rule_kind), "")
+        return None
+    try:
+        zone = ZoneInfo(ctx.settings.get("tz") or "America/New_York")
+    except Exception:
+        zone = ZoneInfo("America/New_York")
+    when = datetime.fromtimestamp(int(since), zone).strftime("%a %b %d %H:%M")
+    late = Alert("connection_restored", "Data connection was down",
+                 f"From about {when}: {message} It is working again. (This alert is delivered late: it could not be "
+                 "sent at the time.)", priority=3, click_path="/health")
+    if not await _deliver(conn, ctx, http, late, rule_kind):
+        return None
+    config.set_setting(conn, _late_key(rule_kind), "")
+    return late
 
 
 def muted_kinds(settings: dict) -> set[str]:
@@ -192,7 +226,8 @@ def _rule_outcome(ctx: RuleContext, rule, active: bool) -> tuple[list[Alert] | N
 
 def compute_outcomes(conn: sqlite3.Connection, ctx: RuleContext) -> dict[str, tuple[list[Alert] | None, Alert | None, bool]]:
     """Every rule's outcome (see ``_rule_outcome``). ``ctx.conn`` and ``conn`` must belong to the calling thread."""
-    return {rule.kind: _rule_outcome(ctx, rule, _is_active(conn, rule.kind)) for rule in list(RULES.values())}
+    return {rule.kind: _rule_outcome(ctx, rule, _is_active(conn, rule.kind) or bool(config.get_setting(conn, _late_key(rule.kind))))
+            for rule in list(RULES.values())}
 
 
 def _reannounce_unsent(conn: sqlite3.Connection, ctx: RuleContext) -> None:
@@ -232,10 +267,23 @@ async def evaluate(conn: sqlite3.Connection, ctx: RuleContext, http, outcomes: d
                     if await _deliver(conn, ctx, http, all_clear, rule.kind):
                         announced.append(all_clear)
                         _set_active(conn, rule.kind, False)
+                        config.set_setting(conn, _cleared_key(rule.kind), "")
+                    else:
+                        config.set_setting(conn, _cleared_key(rule.kind), "1")
                 else:
                     _set_active(conn, rule.kind, False)
+                    config.set_setting(conn, _cleared_key(rule.kind), "")
+            elif all_clear is not None and rule.kind in LATE_KINDS:
+                late = await _send_late(conn, ctx, http, rule.kind)
+                if late is not None:
+                    announced.append(late)
             continue
-        if active or _in_cooldown(conn, rule.kind, now_s, rule.cooldown_s):
+        cooling_down = _in_cooldown(conn, rule.kind, now_s, rule.cooldown_s)
+        if active and config.get_setting(conn, _cleared_key(rule.kind)) and not cooling_down:
+            _set_active(conn, rule.kind, False)   # it had cleared and is back: a new episode
+            config.set_setting(conn, _cleared_key(rule.kind), "")
+            active = False
+        if active or cooling_down:
             continue  # same ongoing condition, or it only just cleared and came back
         delivered_any = False
         for alert in alerts:
@@ -244,6 +292,9 @@ async def evaluate(conn: sqlite3.Connection, ctx: RuleContext, http, outcomes: d
                 delivered_any = True
         if delivered_any:
             _set_active(conn, rule.kind, True)
+            config.set_setting(conn, _late_key(rule.kind), "")
+        elif rule.kind in LATE_KINDS and not config.get_setting(conn, _late_key(rule.kind)):
+            config.set_setting(conn, _late_key(rule.kind), f"{now_s}|{alerts[0].message}")
     return announced
 
 
@@ -266,18 +317,21 @@ async def run_once(
     """One check. With ``conn_factory`` the rules (which read samples and the model cache) run in a worker thread
     on a connection of their own; only the sending happens on the event loop."""
     now = now or datetime.now(timezone.utc)
-    ctx = build_context(conn, now, collector_status)
     if conn_factory is None:
-        return await evaluate(conn, ctx, http)
+        return await evaluate(conn, build_context(conn, now, collector_status), http)
+    status = dict(collector_status or {})   # copied here: the collector keeps changing it on this thread
 
-    def work() -> dict:
+    def work() -> tuple[RuleContext, dict]:
         worker = conn_factory()
         try:
-            return compute_outcomes(worker, build_context(worker, now, collector_status))
+            built = build_context(worker, now, status)
+            return built, compute_outcomes(worker, built)
         finally:
             worker.close()
 
-    return await evaluate(conn, ctx, http, outcomes=await asyncio.to_thread(work))
+    # the context is built once, in the worker: reading two days of samples here would stall the collector
+    built, outcomes = await asyncio.to_thread(work)
+    return await evaluate(conn, replace(built, conn=conn), http, outcomes=outcomes)
 
 
 async def alerts_job(ctx) -> None:
@@ -302,15 +356,20 @@ async def alerts_job(ctx) -> None:
 
 # ---- helpers for the rules ---------------------------------------------------------------------------
 def heard_ts(ctx: RuleContext) -> int | None:
-    """When the cloud last sent anything: the collector's own clock, or the newest raw event."""
+    """When the thermostat was last heard from: the collector's own clock, or the newest raw event. Stamps from the
+    future (a wrong PC clock) do not count, nor do messages about a thermostat that is offline."""
+    limit = int(ctx.now.timestamp()) + CLOCK_SLACK_S
     seen = []
     last = ctx.collector_status.get("last_event_ts")
-    if last is not None:
+    if last is not None and int(last) <= limit:
         seen.append(int(last))
-    row = ctx.conn.execute("SELECT MAX(received_at) FROM raw_event").fetchone()
+    row = ctx.conn.execute("SELECT MAX(received_at) FROM raw_event WHERE received_at <= ?", (limit,)).fetchone()
     if row is not None and row[0] is not None:
         seen.append(int(row[0]))
-    return max(seen) if seen else None
+    if not seen:
+        return None
+    offline = offline_since(ctx.conn)
+    return max(seen) if offline is None else min(max(seen), offline)
 
 
 def _window(ctx: RuleContext, frame: pd.DataFrame | None, minutes: float) -> pd.DataFrame | None:
@@ -382,6 +441,8 @@ def _connection_problem(ctx: RuleContext) -> str | None:
         return "The thermostat cloud refused the sign-in. Run \"python -m hvac login\" on the PC; the running app picks it up within a few minutes."
     heard = heard_ts(ctx)
     if heard is not None and now_s - heard > SILENT_AFTER_S:
+        if offline_since(ctx.conn) is not None:
+            return f"The thermostat has been offline (no Wi-Fi or power) for {(now_s - heard) // 60} minutes."
         return f"Nothing has arrived from the thermostat for {(now_s - heard) // 60} minutes."
     errors = [t for t in status.get("parse_error_ts") or [] if now_s - 3600 < int(t) <= now_s]
     if len(errors) > PARSE_ERRORS_PER_HOUR:
@@ -397,7 +458,7 @@ def connection_down(ctx: RuleContext) -> list[Alert]:
 
 
 def connection_restored(ctx: RuleContext) -> Alert | None:
-    if ctx.collector_status.get("live") is False or _connection_problem(ctx) is not None:
+    if ctx.collector_status.get("live") is False or _connection_problem(ctx) is not None or offline_since(ctx.conn) is not None:
         return None
     return Alert("connection_restored", "Data connection restored", "Readings from the thermostat are arriving again.",
                  priority=3, click_path="/health")

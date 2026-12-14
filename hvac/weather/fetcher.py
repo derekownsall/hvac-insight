@@ -8,8 +8,10 @@ import sqlite3
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
+import aiohttp
 import numpy as np
 import pandas as pd
 
@@ -24,6 +26,9 @@ ARCHIVE_AT = (3, 30)  # local time of the daily archive refresh
 ARCHIVE_LAG_DAYS = 5  # the archive trails real time by about 5 days
 ARCHIVE_WINDOW_DAYS = 10
 DEFAULT_BACKFILL_DAYS = 30
+MAX_HOLD_S = 86400   # the longest a Retry-After is honoured
+LAST_OK_KEY = "weather_last_ok"        # setting: Unix time of the last successful fetch (shown on Health)
+LAST_ERROR_KEY = "weather_last_error"  # setting: what the latest fetch failed with, empty after a success
 
 
 def latest_device_record(conn: sqlite3.Connection) -> dict | None:
@@ -57,6 +62,21 @@ async def ensure_location(conn: sqlite3.Connection, http, device_record: dict | 
     return lat, lon
 
 
+def _retry_after(exc: Exception, now: float) -> float | None:
+    """Seconds the service asked us to wait (429 / 503 with Retry-After), else None."""
+    if not isinstance(exc, aiohttp.ClientResponseError) or exc.status not in (429, 503) or not exc.headers:
+        return None
+    value = exc.headers.get("Retry-After", "")
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = parsedate_to_datetime(value).timestamp() - now
+        except (TypeError, ValueError):
+            return None
+    return min(max(seconds, 0.0), MAX_HOLD_S)
+
+
 def weather_point(lat: float, lon: float) -> tuple[float, float]:
     """The location sent to the weather service: rounded to 0.01 degree (about 1 km, finer than its grid), so a
     precise house location found on the Your house page never leaves this computer for the weather. The sun
@@ -69,6 +89,7 @@ class WeatherJobs:
         self.conn = conn
         self.http = http
         self.now_fn = now_fn
+        self._hold: dict[str, float] = {}   # service ("forecast" or "archive") -> do not ask again before this time
 
     # -- helpers --
     def _tz(self) -> ZoneInfo:
@@ -78,7 +99,9 @@ class WeatherJobs:
         return datetime.fromtimestamp(self.now_fn(), self._tz()).date()
 
     async def _location(self) -> tuple[float, float]:
-        return await ensure_location(self.conn, self.http, latest_device_record(self.conn))
+        known = config.get_float(self.conn, "lat") is not None and config.get_float(self.conn, "lon") is not None
+        # the device record is only needed to work out a location that is not set yet; it means reading raw events
+        return await ensure_location(self.conn, self.http, None if known else latest_device_record(self.conn))
 
     def next_archive_run(self) -> float:
         """Unix time of the next 03:30 in the configured time zone."""
@@ -137,16 +160,46 @@ class WeatherJobs:
             start = datetime.fromtimestamp(first, self._tz()).date()
         return (start, end) if start <= end else None
 
-    async def _guarded(self, name: str, job) -> None:
+    def _held(self, service: str) -> bool:
+        return self.now_fn() < self._hold.get(service, 0.0)
+
+    async def _guarded(self, name: str, job) -> bool:
+        """Run one fetch unless its service asked us to wait; True if it succeeded."""
+        service = "forecast" if name == "recent" else "archive"
+        if self._held(service):
+            return False
         try:
             await job()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # network and parse problems must not stop the loop
             log.warning("weather job %s failed: %s", name, exc)
+            wait = _retry_after(exc, self.now_fn())
+            if wait is not None:
+                self._hold[service] = self.now_fn() + wait
+            status = getattr(exc, "status", None)   # no message text: it can hold the location
+            config.set_setting(self.conn, LAST_ERROR_KEY, f"{name}: {type(exc).__name__}" + (f" {status}" if status else ""))
+            return False
+        config.set_setting(self.conn, LAST_OK_KEY, str(int(self.now_fn())))
+        config.set_setting(self.conn, LAST_ERROR_KEY, "")
+        return True
+
+    def _last_archive_day(self) -> date | None:
+        last = self.conn.execute("SELECT MAX(ts) FROM weather WHERE source = 'archive'").fetchone()[0]
+        return None if last is None else datetime.fromtimestamp(last, self._tz()).date()
+
+    def _archive_window(self) -> tuple[date, date]:
+        """The daily archive refresh: the last few days, reaching back to the last stored day after an outage."""
+        today = self._today()
+        start, end = today - timedelta(days=ARCHIVE_WINDOW_DAYS), today - timedelta(days=ARCHIVE_LAG_DAYS)
+        last = self._last_archive_day()
+        return (start if last is None else min(start, last)), end
 
     async def run(self, stop: asyncio.Event) -> None:
         next_archive = self.next_archive_run()
+        last = self._last_archive_day()
+        if last is not None and last < self._today() - timedelta(days=ARCHIVE_WINDOW_DAYS):
+            next_archive = self.now_fn()   # behind: do not wait for the night (the app may be restarted before it)
         backfilled = False
         while not stop.is_set():
             if not backfilled:
@@ -157,14 +210,9 @@ class WeatherJobs:
                     await self._guarded("backfill", lambda: self.refresh_archive(*window))
                     backfilled = self._backfill_range() is None
             await self._guarded("recent", self.refresh_recent)
-            if self.now_fn() >= next_archive:
-                today = self._today()
-                await self._guarded(
-                    "archive",
-                    lambda: self.refresh_archive(
-                        today - timedelta(days=ARCHIVE_WINDOW_DAYS), today - timedelta(days=ARCHIVE_LAG_DAYS)
-                    ),
-                )
+            if self.now_fn() >= next_archive and not self._held("archive"):
+                window = self._archive_window()
+                await self._guarded("archive", lambda: self.refresh_archive(*window))
                 next_archive = self.next_archive_run()
             try:
                 await asyncio.wait_for(stop.wait(), timeout=RECENT_EVERY_S)

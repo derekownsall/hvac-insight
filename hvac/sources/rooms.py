@@ -118,9 +118,9 @@ def _within(value, low: float, high: float) -> float | None:
 
 
 def record(conn: sqlite3.Connection, sensor_id: str, ts: int, temp_f: float | None, rh: float | None) -> bool:
-    """Store one reading. False if the temperature is impossible or this time is already there."""
-    temp = _within(temp_f, -60.0, 160.0)
-    if temp is None:
+    """Store one reading. False if the temperature or time is impossible or this time is already there."""
+    temp = _within(temp_f, *csv_import.TEMP_LIMITS)
+    if temp is None or not csv_import.MIN_TS <= ts <= csv_import.MAX_TS:
         return False
     if conn.execute("SELECT 1 FROM room_sample WHERE sensor_id = ? AND ts = ?", (sensor_id, int(ts))).fetchone():
         return False
@@ -131,13 +131,14 @@ def record(conn: sqlite3.Connection, sensor_id: str, ts: int, temp_f: float | No
 
 
 def latest(conn: sqlite3.Connection, sensor_id: str) -> sqlite3.Row | None:
-    return conn.execute("SELECT ts, temp, rh FROM room_sample WHERE sensor_id = ? ORDER BY ts DESC LIMIT 1",
-                        (sensor_id,)).fetchone()
+    # a row with an impossible time (stored before times were checked) is never read back
+    return conn.execute("SELECT ts, temp, rh FROM room_sample WHERE sensor_id = ? AND ts BETWEEN ? AND ? "
+                        "ORDER BY ts DESC LIMIT 1", (sensor_id, csv_import.MIN_TS, csv_import.MAX_TS)).fetchone()
 
 
 def between(conn: sqlite3.Connection, sensor_id: str, start: int, end: int) -> list[sqlite3.Row]:
     return conn.execute("SELECT ts, temp, rh FROM room_sample WHERE sensor_id = ? AND ts BETWEEN ? AND ? ORDER BY ts",
-                        (sensor_id, start, end)).fetchall()
+                        (sensor_id, max(start, csv_import.MIN_TS), min(end, csv_import.MAX_TS))).fetchall()
 
 
 async def poll_home_assistant(conn: sqlite3.Connection, client: ha.HomeAssistantClient, now: int) -> None:
@@ -170,33 +171,50 @@ async def poll_home_assistant(conn: sqlite3.Connection, client: ha.HomeAssistant
         record(conn, s["id"], now, temp, rh)
 
 
-def import_csv(conn: sqlite3.Connection, sensor_id: str, text: str, celsius: bool = False) -> dict:
-    """Readings from a file with a time column, a temperature column and optionally humidity."""
-    header, rows, _ = csv_import._table(text)
+def import_csv(conn: sqlite3.Connection, sensor_id: str, text: str, celsius: bool = False,
+               now: float | None = None) -> dict:
+    """Readings from a file with a time column, a temperature column and optionally humidity. ``bad`` counts rows that
+    are unreadable, impossible or (when ``now`` is given) in the future."""
+    header, rows, _, delimiter = csv_import._table(text)
     time_at = csv_import._find(header, ("timestamp", "datetime", "time", "date"))
-    temp_at = csv_import._find(header, ("temperature", "temp", "indoortemp"))
+    temp_at = csv_import._find(header, ("temperature", "temp", "indoortemp", "indoortemperature"))
     rh_at = csv_import._find(header, ("humidity", "rh", "relativehumidity"))
     if time_at is None or temp_at is None:
         raise ValueError("the file needs a time column (timestamp, time or date) and a temperature column")
     date_at = csv_import._find(header, ("date",))
     tz = ZoneInfo(config.get_setting(conn, "tz") or "UTC")
+    unit = csv_import._unit(header[temp_at])[1]
+    celsius = celsius if unit is None else unit == "c"
     result = {"rows": len(rows), "added": 0, "already": 0, "bad": 0}
+    latest = None if now is None else now + csv_import.FUTURE_SLACK_S
+
+    def cell(row: list[str], i: int | None) -> str:
+        return row[i].strip() if i is not None and i < len(row) else ""
+
+    def stamp(row: list[str]) -> str:
+        text = cell(row, time_at)
+        return f"{cell(row, date_at)} {text}" if date_at is not None and date_at != time_at else text
+
+    stamps = [stamp(row) for row in rows]
+    dmy = csv_import.day_first(stamps, latest=latest)
+    times = [csv_import._parse_time(t, dmy) for t in stamps]
+    decimal_comma = delimiter != ","
     previous = None
-    for row in rows:
-        cell = lambda i: row[i].strip() if i is not None and i < len(row) else ""  # noqa: E731, B023
-        stamp = cell(time_at)
-        if date_at is not None and date_at != time_at:
-            stamp = f"{cell(date_at)} {stamp}"
-        when = csv_import._parse_time(stamp)
-        temp = csv_import._fahrenheit(csv_import._number(cell(temp_at)), celsius)
-        if when is None or temp is None:
-            result["bad"] += 1
-            continue
-        previous = csv_import._epoch(when, tz, previous)
-        if record(conn, sensor_id, previous, temp, csv_import._number(cell(rh_at))):
-            result["added"] += 1
-        else:
-            result["already"] += 1
+    with csv_import.IMPORT_LOCK:
+        for i in csv_import.oldest_first(times):
+            when = times[i]
+            temp = csv_import._fahrenheit(csv_import._number(cell(rows[i], temp_at), decimal_comma), celsius)
+            if when is None or not 1999 <= when.year <= 2100 or _within(temp, *csv_import.TEMP_LIMITS) is None:
+                result["bad"] += 1
+                continue
+            previous = ts = csv_import._epoch(when, tz, previous)
+            if ts < csv_import.MIN_TS or (latest is not None and ts > latest):
+                result["bad"] += 1
+            elif record(conn, sensor_id, ts, temp,
+                        csv_import._number(cell(rows[i], rh_at).removesuffix("%"), decimal_comma)):
+                result["added"] += 1
+            else:
+                result["already"] += 1
     return result
 
 
