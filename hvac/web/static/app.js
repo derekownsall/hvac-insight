@@ -256,7 +256,8 @@
         put('now-today', ...D(j.today.runtime_min));
         const y = j.today.yesterday;
         const gaps = j.today.coverage_pct < 95 ? 'Readings cover ' + num(j.today.coverage_pct, 0) + '% of today.' : '';
-        put('now-today-sub', ...(y ? ['By this time yesterday: ', ...D(y.by_now_min), '. All of yesterday: ', ...D(y.runtime_min), '.'] : ['So far today.']), gaps ? ' ' + gaps : '');
+        const whole = min => { const s = document.createElement('span'); s.className = 'whole'; s.append(...D(min), '.'); return s; };   // never split "6 h 02 min"
+        put('now-today-sub', ...(y ? ['By this time yesterday: ', whole(y.by_now_min), ' All of yesterday: ', whole(y.runtime_min)] : ['So far today.']), gaps ? ' ' + gaps : '');
       }
       const p = j.power;   // present only with a power monitor
       document.getElementById('now-power').hidden = !p;

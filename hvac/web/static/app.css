@@ -297,6 +297,7 @@ select[multiple] { min-height: 6.5em; }
 /* ---- daily use -------------------------------------------------------------------------------- */
 .reads .more .num { font-size: inherit; font-weight: 600; color: var(--ink); line-height: inherit; }
 .reads .more .unit { font-weight: 400; margin-left: .1em; }
+.whole { white-space: nowrap; }
 .cols .linkline { background: none; padding-top: 4px; }
 .linkline .ask { display: none; }
 #now-cards .linkline .answer { font-size: var(--s2); margin: 0; }
