@@ -33,6 +33,7 @@ Each answer says how sure it is. Early estimates appear after 5 usable heating d
 | Thermostat | MRCOOL / SmartHVAC cloud, **Home Assistant** (most brands), or CSV files (including ecobee reports) |
 | Power monitor (optional) | Home Assistant power sensors, or a Shelly on your network |
 | Electric bills (optional) | upload the PDF; it is read on your computer and sent nowhere |
+| Room and outdoor thermometers (optional) | Home Assistant sensors, readings sent by your own program, or CSV files |
 
 Heat pumps certified by ENERGY STAR can be looked up by model number, which fills in their capacity and efficiency
 ratings for you.
@@ -92,7 +93,8 @@ With a power monitor, you see the energy actually used, what it cost, and how ha
 ## What has and has not been tried
 
 - **Tried on real equipment:** the MRCOOL / SmartHVAC connection, with one MST04 thermostat.
-- **Tested only against simulated data:** Home Assistant, Shelly, CSV import, the power analysis and the bill reader.
+- **Tested only against simulated data:** Home Assistant, Shelly, CSV import, the extra thermometers, the power analysis and
+  the bill reader.
   If something breaks, please [open an issue](https://github.com/derekownsall/hvac-insight/issues).
 - The **MRCOOL / SmartHVAC connection is unofficial** and may stop working at any time.
 - This project is not affiliated with or endorsed by MRCOOL or any other company named here.

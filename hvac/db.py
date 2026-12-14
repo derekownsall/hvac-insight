@@ -160,6 +160,17 @@ CREATE TABLE IF NOT EXISTS room_sample (
     rh REAL
 );
 
+CREATE INDEX IF NOT EXISTS idx_room_sample ON room_sample(sensor_id, ts);
+
+CREATE TABLE IF NOT EXISTS room_sensor (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    place TEXT NOT NULL,
+    source TEXT NOT NULL,
+    entity TEXT,
+    humidity_entity TEXT
+);
+
 CREATE TABLE IF NOT EXISTS bill (
     id INTEGER PRIMARY KEY,
     start_date TEXT NOT NULL,

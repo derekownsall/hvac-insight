@@ -163,6 +163,13 @@
     document.getElementById('key-aux').hidden = !d.bands.running.some(b => b.aux);
     document.getElementById('key-cool').hidden = !d.bands.running.some(b => b.mode === 'cool');
     const chart = dayChart.chart || (dayChart.chart = chartIn('day-chart'));
+    const extra = ['#2E9C8F', '#B36BD4', '#5C8F3A', '#C25A7A', '#8A7A2E', '#4C78C9'];
+    const sensors = d.rooms.filter(r => r.ts.length);
+    document.getElementById('key-rooms').replaceChildren(...sensors.map((r, i) => {
+      const swatch = h('i', {});
+      swatch.style.background = extra[i % extra.length];
+      return h('b', {}, swatch, r.name);
+    }));
     const line = (name, data, color, width, extra) => Object.assign({ name, type: 'line', showSymbol: false, data, lineStyle: { width, color }, itemStyle: { color } }, extra);
     chart.setOption({
       useUTC: true, animation: false,
@@ -175,6 +182,7 @@
       series: [
         { name: 'Outside', type: 'line', showSymbol: false, smooth: true, lineStyle: { width: 4 }, areaStyle: { opacity: 0.22 }, data: outside },
         line('Inside', inside, css('--ink'), 2.5),
+        ...sensors.map((r, i) => line(r.name, zip(r.ts, r.temp), extra[i % extra.length], 1.8, r.place === 'outside' ? { lineStyle: { width: 1.8, type: 'dotted', color: extra[i % extra.length] } } : {})),
         line('Set to', zip(d.series.ts, d.series.setpoint), css('--ink-2'), 1.5, { step: 'end', lineStyle: { width: 1.5, type: 'dashed', color: css('--ink-2') } }),
         { type: 'line', xAxisIndex: 1, yAxisIndex: 1, data: [], silent: true,
           markArea: { silent: true, data: d.bands.running.map(b => [{ xAxis: wall(b.start), itemStyle: { color: colour(b) } }, { xAxis: wall(b.end) }]) } },
@@ -221,6 +229,7 @@
         status.textContent = 'Nothing has been recorded from the thermostat yet. The first reading appears here within a minute of the collector connecting.';
         text('now-since', '');
       } else if (!s.fresh) {
+        status.className = 'stale';
         status.replaceChildren(h('span', { class: 'status-caution' }, 'Not known right now.'), ' The thermostat has been silent since ' + stamp(s.ts) + '.');
         text('now-since', '');
       } else if (s.running) {

@@ -24,6 +24,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0; background: var(--ground); color: var(--ink);
@@ -145,6 +146,7 @@ section:first-of-type .answer .num { font-size: var(--s6); }
 .today { padding-top: 22px; }
 .today-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px 40px; }
 #now-status { font-size: var(--s5); line-height: 1.1; font-weight: 600; margin: 0; max-width: 16ch; }
+#now-status.stale { font-size: var(--s3); max-width: 30ch; }
 #now-status.waiting { font-size: var(--s2); font-weight: 400; max-width: 34ch; border: 0; padding: 0; }
 .reads { display: flex; flex-wrap: wrap; gap: 14px 40px; }
 .reads .label { display: block; color: var(--ink-2); }
@@ -155,6 +157,9 @@ section:first-of-type .answer .num { font-size: var(--s6); }
 .day-key { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 0; font-size: var(--s1); color: var(--ink-2); }
 .day-key span::before { content: ""; display: inline-block; width: 16px; height: 4px; margin-right: 7px; vertical-align: middle; }
 .day-key [hidden] { display: none; }
+#key-rooms { display: contents; font-style: normal; }
+#key-rooms b { font-weight: 400; }
+#key-rooms i { display: inline-block; width: 16px; height: 4px; margin-right: 7px; vertical-align: middle; }
 .k-out::before { background: linear-gradient(90deg, var(--t1), var(--t2), var(--t3)); }
 .k-in::before { background: var(--ink); }
 .k-set::before { background: repeating-linear-gradient(90deg, var(--ink-2) 0 4px, transparent 4px 7px); }

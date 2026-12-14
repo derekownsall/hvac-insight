@@ -1,0 +1,109 @@
+'use strict';
+/* The Rooms page: list, add, remove and fill the optional thermometers. */
+(function () {
+  const $ = id => document.getElementById(id);
+  const el = (tag, attrs, ...kids) => { const e = document.createElement(tag); Object.assign(e, attrs); e.append(...kids); return e; };
+  const add = $('rm-add');
+  let chart = null;
+
+  async function call(path, body) {
+    const options = body === undefined ? {} : { method: 'POST', body: body instanceof FormData ? body : JSON.stringify(body) };
+    if (body !== undefined && !(body instanceof FormData)) options.headers = { 'Content-Type': 'application/json' };
+    const r = await fetch(path, options);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : 'request failed (' + r.status + ')');
+    return j;
+  }
+
+  const ago = ts => {
+    const min = Math.max(0, Math.round((Date.now() - ts) / 60000));
+    return min < 90 ? min + ' min ago' : min < 2880 ? Math.round(min / 60) + ' h ago' : Math.round(min / 1440) + ' days ago';
+  };
+  const versus = s => {
+    if (s.difference == null) return 'Nothing to compare with yet.';
+    if (Math.abs(s.difference) < 0.5) return 'About the same as ' + s.compared_with + ' this week.';
+    return Math.abs(s.difference).toFixed(1) + ' °F ' + (s.difference < 0 ? 'colder' : 'warmer') + ' than ' + s.compared_with + ' this week.';
+  };
+
+  function card(s) {
+    const value = el('span', { className: 'answer' });
+    if (s.temp == null) value.textContent = 'No readings yet.';
+    else value.append(el('span', { className: 'num', textContent: s.temp.toFixed(1) }), el('span', { className: 'unit', textContent: '°F' }));
+    const remove = el('button', { type: 'button', className: 'small', textContent: 'Remove' });
+    remove.addEventListener('click', async () => {
+      if (!window.confirm('Remove "' + s.name + '"? Its readings are kept.')) return;
+      await call('/api/sensors/remove', { id: s.id });
+      load();
+    });
+    return el('div', {},
+      el('span', { className: 'label', textContent: s.name + (s.place === 'outside' ? ' (outside)' : '') }), value,
+      el('p', { className: 'more', textContent: (s.rh == null ? '' : s.rh.toFixed(0) + '% humidity. ') + (s.ts ? 'Read ' + ago(s.ts) + '. ' : '') + versus(s) }),
+      el('p', { className: 'more', textContent: 'id: ' + s.id }), remove);
+  }
+
+  async function draw(list) {
+    const end = Date.now(), q = '?start=' + encodeURIComponent(new Date(end - 7 * 86400000).toISOString()) + '&end=' + encodeURIComponent(new Date(end).toISOString());
+    const d = await call('/api/timeline' + q);
+    const rooms = d.rooms.filter(r => r.ts.length);
+    $('rm-chart-box').hidden = !list.length || !rooms.length;
+    if ($('rm-chart-box').hidden) return;
+    chart = chart || echarts.init($('rm-chart'));
+    const zip = (t, v) => t.map((x, i) => [x, v[i]]);
+    chart.setOption({
+      animation: false, legend: { top: 0, type: 'scroll' }, tooltip: { trigger: 'axis' },
+      grid: { left: 44, right: 14, top: 40, bottom: 30 },
+      xAxis: { type: 'time' }, yAxis: { type: 'value', scale: true, axisLabel: { formatter: '{value}°' } },
+      series: [{ name: 'Thermostat', type: 'line', showSymbol: false, data: zip(d.series.ts, d.series.indoor) }]
+        .concat(rooms.map(r => ({ name: r.name, type: 'line', showSymbol: false, data: zip(r.ts, r.temp) }))),
+    }, true);
+  }
+
+  async function load() {
+    const j = await call('/api/sensors');
+    const list = j.sensors;
+    $('rm-empty').hidden = !!list.length;
+    $('rm-list').replaceChildren(...list.map(card));
+    const select = $('rm-import').elements.sensor;
+    select.replaceChildren(...list.map(s => el('option', { value: s.id, textContent: s.name })));
+    $('rm-import-box').hidden = !list.length;
+    $('rm-push-box').hidden = !list.some(s => s.source === 'push');
+    $('rm-url').textContent = location.origin + '/api/sensors/reading';
+    draw(list);
+  }
+
+  add.elements.source.addEventListener('change', async () => {
+    const ha = add.elements.source.value === 'home_assistant';
+    $('rm-ha-temp').hidden = $('rm-ha-rh').hidden = !ha;
+    $('rm-add-note').textContent = '';
+    if (!ha) return;
+    $('rm-add-note').textContent = 'Looking in Home Assistant.';
+    try {
+      const j = await call('/api/sensors/find', {});
+      const options = items => items.map(i => el('option', { value: i.entity_id, textContent: i.name }));
+      add.elements.entity.replaceChildren(...options(j.temperature));
+      add.elements.humidity_entity.replaceChildren(el('option', { value: '', textContent: 'None' }), ...options(j.humidity));
+      $('rm-add-note').textContent = j.temperature.length ? '' : 'Home Assistant has no temperature sensors.';
+    } catch (e) { $('rm-add-note').textContent = 'Could not look: ' + e.message + '.'; }
+  });
+
+  add.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    try {
+      const s = await call('/api/sensors/add', Object.fromEntries(new FormData(add)));
+      $('rm-add-note').textContent = 'Added ' + s.name + '.';
+      add.elements.name.value = '';
+      load();
+    } catch (e) { $('rm-add-note').textContent = 'Not added: ' + e.message + '.'; }
+  });
+
+  $('rm-import').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    $('rm-import-note').textContent = 'Reading the file.';
+    try {
+      $('rm-import-note').textContent = (await call('/api/sensors/import', new FormData(ev.target))).message;
+      load();
+    } catch (e) { $('rm-import-note').textContent = 'Not uploaded: ' + e.message + '.'; }
+  });
+
+  load().catch(e => { $('rm-empty').hidden = false; $('rm-empty').textContent = 'Could not load the thermometers: ' + e.message + '.'; });
+})();

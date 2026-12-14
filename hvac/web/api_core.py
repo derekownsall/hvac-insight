@@ -33,6 +33,7 @@ from hvac.analysis.frames import (
     state_on_grid,
 )
 from hvac.cloud.parse import mode_name
+from hvac.sources import rooms
 from hvac.sources.factory import CONNECTION_KEYS, clean_setting
 from hvac.weather.store import load_weather
 from hvac.web.app import (
@@ -231,6 +232,16 @@ def _bands(starts, ends, t0: pd.Timestamp, t1: pd.Timestamp, **extra) -> list[di
     return out
 
 
+def _rooms(conn: sqlite3.Connection, start: int, end: int, step_s: int) -> list[dict]:
+    """Each optional thermometer's readings in the window, at most one per chart step."""
+    out = []
+    for s in rooms.sensors(conn):
+        kept = {r["ts"] // step_s: r for r in rooms.between(conn, s["id"], start, end)}
+        out.append({"id": s["id"], "name": s["name"], "place": s["place"],
+                    "ts": [r["ts"] * 1000 for r in kept.values()], "temp": [r["temp"] for r in kept.values()]})
+    return out
+
+
 def build_timeline(
     conn: sqlite3.Connection, t0: pd.Timestamp, t1: pd.Timestamp, tz: ZoneInfo, now: pd.Timestamp, heard_s: int | None, model: bool = False
 ) -> dict:
@@ -292,6 +303,7 @@ def build_timeline(
         "series": series, "weather": weather,
         "bands": {"running": running, "night": night, "gaps": gap_bands},
         "tags": tags, "log": log,
+        "rooms": _rooms(conn, int(t0.timestamp()), int(t1.timestamp()), step_min * 60),
     }
     if model:  # the thermal model's one-step prediction of the indoor reading (Task 17)
         from hvac.web.api_performance import model_overlay  # local: api_performance imports the app module

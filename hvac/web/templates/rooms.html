@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block content %}
+<section>
+  <h1 class="ask">What do your other thermometers say?</h1>
+  <p class="details">Optional. Add a thermometer in another room, or one outside, to see how it compares. Everything else works without any.</p>
+  <p id="rm-empty" class="waiting" hidden>No thermometers added yet. Add one below.</p>
+  <div id="rm-list" class="pairs"></div>
+</section>
+
+<section id="rm-chart-box" hidden>
+  <h2 class="ask">The last 7 days</h2>
+  <div id="rm-chart" class="figure" role="img" aria-label="Temperature of each thermometer over the last 7 days"></div>
+</section>
+
+<section>
+  <h2 class="ask">Add a thermometer (optional)</h2>
+  <form id="rm-add" class="form">
+    <label>Name<input type="text" name="name" maxlength="60" required placeholder="Back bedroom"></label>
+    <label>Where it is<select name="place"><option value="inside">Inside</option><option value="outside">Outside, in full shade</option></select></label>
+    <label>How readings arrive<select name="source">
+      <option value="csv">From a file I upload</option>
+      <option value="push">A program sends them here</option>
+      <option value="home_assistant">Home Assistant</option>
+    </select></label>
+    <label id="rm-ha-temp" hidden>Temperature sensor<select name="entity"></select></label>
+    <label id="rm-ha-rh" hidden>Humidity sensor (optional)<select name="humidity_entity"></select></label>
+    <div class="form-actions full"><button type="submit" class="btn-primary">Add thermometer</button><span id="rm-add-note" class="details"></span></div>
+  </form>
+</section>
+
+<section id="rm-import-box" hidden>
+  <h2 class="ask">Upload a file of readings</h2>
+  <p class="details">A CSV file with a time column, a temperature column and, if you like, humidity. Uploading the same file again adds nothing.</p>
+  <form id="rm-import" class="controls">
+    <label>For<select name="sensor"></select></label>
+    <label>File<input type="file" name="file" accept=".csv,text/csv" required></label>
+    <label><input type="checkbox" name="celsius" value="true"> the file is in °C</label>
+    <button type="submit">Upload</button>
+  </form>
+  <p id="rm-import-note" class="details"></p>
+</section>
+
+<section id="rm-push-box" hidden>
+  <h2 class="ask">Sending readings from a program</h2>
+  <p class="details">Send a POST request with JSON to <code id="rm-url"></code>. Use the id shown under the thermometer's name. <code>unit</code>, <code>humidity</code> and <code>time</code> may be left out.</p>
+  <pre class="raw">{"sensor": "den", "temperature": 66.5, "unit": "F", "humidity": 40}</pre>
+  <p class="details">HVAC Insight answers only this computer unless you have shared it, so a thermometer elsewhere on your home network cannot reach it directly.</p>
+</section>
+<script src="/static/rooms.js" defer></script>
+{% endblock %}

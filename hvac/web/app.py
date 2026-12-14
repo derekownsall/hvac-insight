@@ -208,7 +208,7 @@ def registered_pages() -> list[tuple[str, str]]:
 _GROUPS = [
     ("Now", ["/"]),
     ("History", ["/timeline", "/days", "/log"]),
-    ("House", ["/performance", "/sun", "/humidity", "/house", "/compare", "/whatif"]),
+    ("House", ["/performance", "/rooms", "/sun", "/humidity", "/house", "/compare", "/whatif"]),
     ("Equipment", ["/equipment", "/cold", "/setbacks", "/heatpump", "/power"]),
     ("Setup", ["/setup", "/settings", "/bills", "/health"]),
 ]
@@ -347,6 +347,7 @@ def create_app(ctx=None, now: Callable[[], datetime] | None = None) -> FastAPI:
     """The dashboard for an `AppContext` (None: open the default database per request).
     ``now`` replaces the clock (tests)."""
     from hvac.web import api_house  # noqa: F401  (the Your house page)
+    from hvac.web import api_sensors  # noqa: F401  (the Rooms page)
     from hvac.web import api_core, api_humidity, api_log, api_performance  # noqa: F401  (importing registers their routers)
     from hvac.web import api_setbacks  # noqa: F401
     from hvac.web import api_sun  # noqa: F401

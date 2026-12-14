@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block head %}<link rel="stylesheet" href="/static/setup.css">{% endblock %}
 {% block content %}
+<p class="details">Optional extras: <a href="/rooms">room and outdoor thermometers</a>, a power monitor (below), <a href="/bills">electric bills</a>.</p>
 <section class="su-section">
   <h1 class="ask">How is the thermostat connected?</h1>
   <p id="su-answer" class="answer"></p>
@@ -21,7 +22,7 @@
     </fieldset>
 
     <fieldset>
-      <legend>Power monitor</legend>
+      <legend>Power monitor (optional)</legend>
       <label class="su-choice"><input type="radio" name="power_source" value="none"><span><strong>None</strong></span></label>
       <label class="su-choice"><input type="radio" name="power_source" value="home_assistant">
         <span><strong>Home Assistant power sensors</strong></span></label>

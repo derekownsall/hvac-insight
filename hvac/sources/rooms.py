@@ -1,0 +1,220 @@
+"""Optional room and outdoor thermometers.
+
+A sensor is added by name; its readings (°F) go to ``room_sample``. They arrive from Home Assistant (GET only), from a
+program that posts them to the app, or from a CSV file. With no sensor added, nothing here does anything.
+Removing a sensor keeps its readings; adding the same name again brings them back.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import re
+import sqlite3
+from bisect import bisect_right
+from zoneinfo import ZoneInfo
+
+from hvac import config
+from hvac.sources import csv_import
+from hvac.sources import home_assistant as ha
+
+log = logging.getLogger("hvac.sources.rooms")
+
+PLACES = ("inside", "outside")
+SOURCES = ("home_assistant", "push", "csv")
+MAX_SENSORS = 30
+KEEP_EVERY_S = 300     # an unchanged Home Assistant reading is stored this often
+_COMPARE_WITHIN_S = 2 * 3600
+_WEEK_S = 7 * 86400
+
+
+# ---- the list of sensors ---------------------------------------------------------------------------------------------
+def sensors(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute("SELECT id, name, place, source, entity, humidity_entity FROM room_sensor ORDER BY place, name")
+    return [dict(r) for r in rows]
+
+
+def get(conn: sqlite3.Connection, sensor_id: str) -> dict | None:
+    return next((s for s in sensors(conn) if s["id"] == sensor_id), None)
+
+
+def add(conn: sqlite3.Connection, name: str, place: str, source: str, *, entity: str = "",
+        humidity_entity: str = "") -> dict:
+    """Add a sensor (ValueError with a plain reason). Its id comes from the name."""
+    name = " ".join(str(name or "").split())
+    if not name or len(name) > 60:
+        raise ValueError("give the thermometer a name of 1 to 60 characters")
+    if place not in PLACES:
+        raise ValueError("say whether it is inside or outside")
+    if source not in SOURCES:
+        raise ValueError("choose how its readings arrive")
+    if source == "home_assistant":
+        entity = ha.clean_entity(str(entity or ""), "sensor")
+        humidity_entity = ha.clean_entity(str(humidity_entity or ""), "sensor")
+        if not entity:
+            raise ValueError("choose the temperature sensor in Home Assistant")
+    else:
+        entity = humidity_entity = ""
+    taken = {s["id"] for s in sensors(conn)}
+    if len(taken) >= MAX_SENSORS:
+        raise ValueError(f"no more than {MAX_SENSORS} thermometers")
+    base = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "sensor"
+    sensor_id, n = base, 1
+    while sensor_id in taken:
+        n += 1
+        sensor_id = f"{base}_{n}"
+    with conn:
+        conn.execute("INSERT INTO room_sensor(id, name, place, source, entity, humidity_entity) VALUES (?,?,?,?,?,?)",
+                     (sensor_id, name, place, source, entity, humidity_entity))
+    return get(conn, sensor_id)
+
+
+def remove(conn: sqlite3.Connection, sensor_id: str) -> None:
+    with conn:
+        conn.execute("DELETE FROM room_sensor WHERE id = ?", (sensor_id,))
+
+
+# ---- readings --------------------------------------------------------------------------------------------------------
+def _within(value, low: float, high: float) -> float | None:
+    if value is None or not math.isfinite(value) or not low <= value <= high:
+        return None
+    return round(float(value), 2)
+
+
+def record(conn: sqlite3.Connection, sensor_id: str, ts: int, temp_f: float | None, rh: float | None) -> bool:
+    """Store one reading. False if the temperature is impossible or this time is already there."""
+    temp = _within(temp_f, -60.0, 160.0)
+    if temp is None:
+        return False
+    if conn.execute("SELECT 1 FROM room_sample WHERE sensor_id = ? AND ts = ?", (sensor_id, int(ts))).fetchone():
+        return False
+    with conn:
+        conn.execute("INSERT INTO room_sample(ts, sensor_id, temp, rh) VALUES (?,?,?,?)",
+                     (int(ts), sensor_id, temp, _within(rh, 0.0, 100.0)))
+    return True
+
+
+def latest(conn: sqlite3.Connection, sensor_id: str) -> sqlite3.Row | None:
+    return conn.execute("SELECT ts, temp, rh FROM room_sample WHERE sensor_id = ? ORDER BY ts DESC LIMIT 1",
+                        (sensor_id,)).fetchone()
+
+
+def between(conn: sqlite3.Connection, sensor_id: str, start: int, end: int) -> list[sqlite3.Row]:
+    return conn.execute("SELECT ts, temp, rh FROM room_sample WHERE sensor_id = ? AND ts BETWEEN ? AND ? ORDER BY ts",
+                        (sensor_id, start, end)).fetchall()
+
+
+async def poll_home_assistant(conn: sqlite3.Connection, client: ha.HomeAssistantClient, now: int) -> None:
+    """One reading from each Home Assistant sensor. A sensor that cannot be read is skipped."""
+    for s in sensors(conn):
+        if s["source"] != "home_assistant":
+            continue
+        try:
+            state = await client.state(s["entity"])
+            attributes = state.get("attributes") if isinstance(state, dict) else None
+            unit = attributes.get("unit_of_measurement") if isinstance(attributes, dict) else None
+            temp = ha._number(state.get("state")) if isinstance(state, dict) else None
+            if temp is None or unit not in ("°C", "°F"):
+                continue
+            if unit == "°C":
+                temp = temp * 9 / 5 + 32
+            rh = None
+            if s["humidity_entity"]:
+                humidity = await client.state(s["humidity_entity"])
+                rh = ha._number(humidity.get("state")) if isinstance(humidity, dict) else None
+        except ha.AuthFailed:
+            raise
+        except ha.HomeAssistantError as exc:
+            log.debug("sensor %s: %s", s["id"], exc)
+            continue
+        last = latest(conn, s["id"])
+        if last is not None and now - last["ts"] < KEEP_EVERY_S and last["temp"] == _within(temp, -60.0, 160.0) \
+                and last["rh"] == _within(rh, 0.0, 100.0):
+            continue
+        record(conn, s["id"], now, temp, rh)
+
+
+def import_csv(conn: sqlite3.Connection, sensor_id: str, text: str, celsius: bool = False) -> dict:
+    """Readings from a file with a time column, a temperature column and optionally humidity."""
+    header, rows, _ = csv_import._table(text)
+    time_at = csv_import._find(header, ("timestamp", "datetime", "time", "date"))
+    temp_at = csv_import._find(header, ("temperature", "temp", "indoortemp"))
+    rh_at = csv_import._find(header, ("humidity", "rh", "relativehumidity"))
+    if time_at is None or temp_at is None:
+        raise ValueError("the file needs a time column (timestamp, time or date) and a temperature column")
+    date_at = csv_import._find(header, ("date",))
+    tz = ZoneInfo(config.get_setting(conn, "tz") or "UTC")
+    result = {"rows": len(rows), "added": 0, "already": 0, "bad": 0}
+    previous = None
+    for row in rows:
+        cell = lambda i: row[i].strip() if i is not None and i < len(row) else ""  # noqa: E731, B023
+        stamp = cell(time_at)
+        if date_at is not None and date_at != time_at:
+            stamp = f"{cell(date_at)} {stamp}"
+        when = csv_import._parse_time(stamp)
+        temp = csv_import._fahrenheit(csv_import._number(cell(temp_at)), celsius)
+        if when is None or temp is None:
+            result["bad"] += 1
+            continue
+        previous = csv_import._epoch(when, tz, previous)
+        if record(conn, sensor_id, previous, temp, csv_import._number(cell(rh_at))):
+            result["added"] += 1
+        else:
+            result["already"] += 1
+    return result
+
+
+# ---- what the pages show ---------------------------------------------------------------------------------------------
+def _difference(conn: sqlite3.Connection, sensor: dict, now: int) -> float | None:
+    """Mean of (this sensor - the reference) over the last week: the thermostat for a room, the weather service
+    outside. Each reading is compared with the latest reference value from the two hours before it."""
+    own = between(conn, sensor["id"], now - _WEEK_S, now)
+    if sensor["place"] == "inside":
+        sql = "SELECT ts, indoor_temp FROM sample WHERE ts BETWEEN ? AND ? AND indoor_temp IS NOT NULL ORDER BY ts"
+    else:
+        sql = "SELECT ts, temp FROM weather WHERE ts BETWEEN ? AND ? AND temp IS NOT NULL ORDER BY ts"
+    ref = conn.execute(sql, (now - _WEEK_S - _COMPARE_WITHIN_S, now)).fetchall()
+    times = [r[0] for r in ref]
+    diffs = []
+    for r in own:
+        i = bisect_right(times, r["ts"]) - 1
+        if i >= 0 and r["ts"] - times[i] <= _COMPARE_WITHIN_S:
+            diffs.append(r["temp"] - ref[i][1])
+    return round(sum(diffs) / len(diffs), 1) if diffs else None
+
+
+def summary(conn: sqlite3.Connection, now: int) -> list[dict]:
+    out = []
+    for s in sensors(conn):
+        last = latest(conn, s["id"])
+        out.append(s | {
+            "ts": None if last is None else last["ts"] * 1000,
+            "temp": None if last is None else last["temp"],
+            "rh": None if last is None else last["rh"],
+            "difference": _difference(conn, s, now),
+            "compared_with": "the thermostat" if s["place"] == "inside" else "the weather service",
+        })
+    return out
+
+
+async def run(conn_factory, http, stop: asyncio.Event, clock) -> None:
+    """Runner job: read the Home Assistant sensors once a minute. Sensors added later are picked up."""
+    refused = False
+    while not stop.is_set():
+        conn = conn_factory()
+        try:
+            url = config.get_setting(conn, "ha_url")
+            token = ha.load_token(url, saved_url=url) if url else None
+            if token and any(s["source"] == "home_assistant" for s in sensors(conn)):
+                await poll_home_assistant(conn, ha.HomeAssistantClient(http, url, token), int(clock()))
+                refused = False
+        except ha.AuthFailed:
+            if not refused:
+                log.warning("thermometers: Home Assistant refused the access token")
+                refused = True
+        finally:
+            conn.close()
+        try:
+            await asyncio.wait_for(stop.wait(), 60)
+        except TimeoutError:
+            pass

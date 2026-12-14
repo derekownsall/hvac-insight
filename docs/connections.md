@@ -67,6 +67,19 @@ seconds. A qualified electrician should install a monitor's clamps inside an ele
 240 V circuit reads only that leg unless the monitor is set up for split phase, so check the figure against the unit's
 rating.
 
+## Room and outdoor thermometers (optional)
+
+Add them on the **Rooms** page (under House). Nothing else depends on them. Their readings are shown beside the
+thermostat's, on the Now page and the Rooms page; they are not used in the heat-loss calculations.
+
+- **Home Assistant**: connect it on the Setup page first, then pick a temperature sensor (and humidity, if wanted).
+- **A program sends them**: `POST /api/sensors/reading` with `{"sensor": "den", "temperature": 66.5}` and, if wanted,
+  `"unit": "C"`, `"humidity"`, `"time"` (with a zone). The app answers only the computer it runs on unless you have
+  shared it, and it has no login, so think before you do.
+- **A CSV file**: a time column, a temperature column and optionally humidity.
+
+Put an outdoor thermometer in full shade. Removing a thermometer keeps its readings.
+
 ## CSV import
 
 For history from before HVAC Insight, or for a thermostat with no live connection (choose **Imported files only**).
