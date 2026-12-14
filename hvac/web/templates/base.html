@@ -27,7 +27,7 @@
 <aside id="rail" class="rail" aria-label="Outdoor temperature scale, °F"></aside>
 <main id="main" tabindex="-1">
 <div id="banner" class="banner" role="status" hidden></div>
-{% if unseen %}<p class="details">Heat-loss figures are off: there is a heat source the app cannot see ({{ unseen }}). <a href="/systems">Change this</a>.</p>{% endif %}
+{% if unseen %}<p class="details">Heating heat-loss and typical-year heating figures are off: there is a heat source the app cannot see ({{ unseen }}). Cooling figures are not affected. <a href="/systems">Change this</a>.</p>{% endif %}
 {% block content %}{% endblock %}
 <noscript><p class="waiting">This page needs JavaScript to draw its numbers.</p></noscript>
 </main>

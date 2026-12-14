@@ -38,7 +38,7 @@ def canned_fit(cov_scale: float = 0.03) -> rc_model.RCFit:
     )
     for name, wall in zip(("a_n", "a_e", "a_s", "a_w", "a_roof"), ("n", "e", "s", "w", "roof")):
         p[name] = h.aperture[wall] * synth.BTUH_PER_FT2_PER_WM2 / CA
-    cov = np.zeros((17, 17))
+    cov = np.zeros((len(rc_model.PARAM_NAMES),) * 2)
     for name in ("k_ua", "q0", "q1"):
         cov[rc_model.P[name], rc_model.P[name]] = (cov_scale * abs(p[name])) ** 2
     nan = float("nan")
@@ -282,7 +282,7 @@ def test_cold_page_and_api(db_snap):
     assert j["scatter"]["line"] is None
     assert "NaN" not in c.get("/api/cold").text
     page = c.get("/cold")
-    assert page.status_code == 200 and "cold-forecast" in page.text and "Cold weather" in page.text
+    assert page.status_code == 200 and "cold-forecast" in page.text and "Hot and cold weather" in page.text
 
 
 def test_cold_page_with_design_temperature_and_stored_empirical(db_mild, cold_hours):
@@ -322,7 +322,7 @@ def test_now_api_carries_the_cold_line(db_snap, db_no_forecast):
 
 
 def test_nav_has_the_cold_page(db_snap):
-    assert ("/cold", "Cold weather") in webapp.registered_pages()
+    assert ("/cold", "Hot and cold weather") in webapp.registered_pages()
 
 
 # ---- engine hooks ------------------------------------------------------------------------------------------

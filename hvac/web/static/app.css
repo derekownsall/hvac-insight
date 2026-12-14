@@ -179,7 +179,7 @@ section:first-of-type .answer .num { font-size: var(--s6); }
 .meter-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--t1), var(--t2), var(--t3)); }
 .meter-bar b { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--ink-2); }
 .meter-key { position: relative; display: flex; justify-content: space-between; margin-top: 5px; font-size: var(--s1); color: var(--ink-2); }
-#meter-early { position: absolute; }
+#meter-early, #cool-meter-early { position: absolute; }
 @media (max-width: 900px) { .cols { grid-template-columns: 1fr; gap: 0; } }
 @media (max-width: 760px) {
   .top nav { gap: 2px; }

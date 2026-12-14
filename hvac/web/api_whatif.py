@@ -71,14 +71,18 @@ def _setpoint(payload: dict, key: str, default: float) -> float:
 def build_info(conn: sqlite3.Connection) -> dict:
     heat, cool = _fits(conn)
     typical = load_typical_year(conn)
-    if heat is None:
-        message = "not enough data yet: the heating thermal model (rc_heat) has not been fitted yet"
+    unseen = engine.unseen_refusal(conn, "rc_heat")
+    heating_message = None if heat is not None else (
+        unseen.refusal if unseen else "the heating thermal model (rc_heat) has not been fitted yet")
+    if heat is None and cool is None:
+        message = "not enough data yet: " + heating_message
     elif len(typical) < whatif.MIN_TYPICAL_HOURS:
         message = "not enough data yet: there is no typical weather year; run `python -m hvac weather normals` to build it"
     else:
         message = None
     return {
         "ready": message is None, "message": message, "has_cooling_model": cool is not None,
+        "has_heating_model": heat is not None, "heating_message": heating_message,
         "presets": whatif.PRESETS, "sliders": list(SLIDERS), "slider_range": list(whatif.SLIDER_RANGE),
         "defaults": _default_setpoints(conn), "tz": get_tz(conn).key,
     }

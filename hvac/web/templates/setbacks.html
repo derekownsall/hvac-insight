@@ -2,18 +2,32 @@
 {% block head %}<link rel="stylesheet" href="/static/tools.css">{% endblock %}
 {% block content %}
 <div class="tools">
-<section aria-labelledby="sb-ask">
+<section aria-labelledby="sb-ask" id="sb-heat">
   <h1 class="ask" id="sb-ask">Does turning the heat down save runtime?</h1>
   <div id="sb-answer" aria-live="polite"><p class="waiting">Loading the setback results…</p></div>
   <ul id="sb-advice" class="tool-list"></ul>
-  <p class="lede">A setback is lowering the heating setpoint for a while, for example overnight. This is advice only: the app never changes a setpoint. Dates are in {{ tz }}.</p>
+  <p class="lede">A heating setback is lowering the heating setpoint for a while, for example overnight. This is advice only: the app never changes a setpoint. Dates are in {{ tz }}.</p>
 </section>
-<section aria-labelledby="sb-table-ask">
-  <h2 class="ask" id="sb-table-ask">How much at each outdoor temperature?</h2>
+<section aria-labelledby="sb-cool-ask" id="sb-cool">
+  <h2 class="ask" id="sb-cool-ask">Does raising the cooling setpoint save runtime?</h2>
+  <div id="sb-answer-cool" aria-live="polite"><p class="waiting">Loading the setback results…</p></div>
+  <ul id="sb-advice-cool" class="tool-list"></ul>
+  <p class="lede">A cooling setback is raising the cooling setpoint for a while, for example while nobody is home.</p>
+</section>
+<section aria-labelledby="sb-table-ask" id="sb-table-section">
+  <h2 class="ask" id="sb-table-ask">How much heating at each outdoor temperature?</h2>
   <div id="sb-table"></div>
   <div class="details">
     <p><b>Measured</b> compares daily runtime on setback days with what the baseline model predicts, against the same gap on days without a setback (a band needs at least 5 days of each). <b>Simulated</b> runs the fitted thermal model through each event with and without the setback, recovery included. Negative percentages mean the setback used less runtime; ranges are 90% intervals.</p>
     <div id="sb-status"></div>
+  </div>
+</section>
+<section aria-labelledby="sb-table-cool-ask" id="sb-table-cool-section">
+  <h2 class="ask" id="sb-table-cool-ask">How much cooling at each outdoor temperature?</h2>
+  <div id="sb-table-cool"></div>
+  <div class="details">
+    <p>The same two comparisons for the cooling runtime: <b>measured</b> against the cooling baseline model, and <b>simulated</b> with the cooling thermal model, pulling the temperature back down included. Negative percentages mean raising the setpoint used less runtime; ranges are 90% intervals.</p>
+    <div id="sb-status-cool"></div>
   </div>
 </section>
 <section aria-labelledby="sb-events-ask">

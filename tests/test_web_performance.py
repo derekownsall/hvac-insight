@@ -308,7 +308,7 @@ def test_normal_year_card_shows_hours_with_intervals(db10, tmp_path):
     j = client_for(path, 10).get("/api/performance").json()
     c = card(j, "normal_year")
     assert c["result"]["ok"] and c["result"]["values"]["heating_hours"] == 2100.4 and c["result"]["intervals"]["heating_hours"] == [1900.0, 2300.0]
-    assert [f["key"] for f in c["fields"]] == ["heating_hours", "cooling_hours", "full_capacity_share", "heating_hours_rc"]
+    assert [f["key"] for f in c["fields"]] == ["heating_hours", "cooling_hours", "full_capacity_share", "heating_hours_rc", "cooling_hours_rc"]
     assert j["trends"]["normal_year"][0]["value"] == 2100.4
 
 

@@ -268,11 +268,15 @@ def open_system(main: sqlite3.Connection, system_id: int) -> sqlite3.Connection:
 
 # ---- the whole home -----------------------------------------------------------------------------------------------------
 def _refusal(why: str) -> dict:
-    return {"basis": None, "equal_weights": False, "days": None, "shares": {}, "heat": None, "why": why}
+    return {"basis": None, "equal_weights": False, "days": None, "shares": {}, "heat": None, "cool": None,
+            "cooled": False, "why": why, "cool_why": why}
 
 
 def home(main: sqlite3.Connection, now: datetime) -> dict:
-    """The home's days with every heat pump added together, and the heat-loss fit on them.
+    """The home's days with every heat pump added together, and the heat-loss (``heat``) and heat-gain (``cool``)
+    fits on them; ``cooled`` says whether any of those days had cooling. ``shares`` are of heating, or of cooling when
+    there was no heating. A heat source the app cannot see turns off the heating side only: it does not cool the house,
+    so ``cool`` is still fitted.
 
     ``basis`` is ``"power"`` (summed kWh, when every heat pump has a power monitor) or ``"capacity"`` (run minutes
     weighted by size, or equally when a size is missing)."""
@@ -280,8 +284,7 @@ def home(main: sqlite3.Connection, now: datetime) -> dict:
     from hvac.analysis.frames import _local_tz, load_days
 
     unseen = config.get_setting(main, "unseen_heat")
-    if unseen:
-        return _refusal(f"There is a heat source the app cannot see ({unseen}), so a whole-home heat loss would be wrong.")
+    hidden = f"There is a heat source the app cannot see ({unseen}), so a whole-home heat loss would be wrong." if unseen else None
     listed = all_systems(main)
     tz = str(_local_tz(main))
     start = now - timedelta(days=HOME_DAYS)
@@ -291,7 +294,7 @@ def home(main: sqlite3.Connection, now: datetime) -> dict:
         try:
             days = load_days(conn, start, now, thermometers=False)
             if days.empty:
-                return _refusal(f"Waiting for a full day of readings from {s['name']}.")
+                return _refusal(hidden or f"Waiting for a full day of readings from {s['name']}.")
             frames[s["id"]] = days
             d = power.daily(conn, "heat_pump", days.index[0].date(), days.index[-1].date(), tz)
             energy[s["id"]] = d["kwh"].where(d["coverage"] >= 0.95)
@@ -301,7 +304,7 @@ def home(main: sqlite3.Connection, now: datetime) -> dict:
     for days in frames.values():
         common = common.intersection(days.index)
     if common.empty:
-        return _refusal("The heat pumps have no days in common yet.")
+        return _refusal(hidden or "The heat pumps have no days in common yet.")
     frames = {k: v.loc[common] for k, v in frames.items()}
     by_power = all(e.reindex(common).notna().mean() >= 0.9 for e in energy.values())   # else a few metered days would do
     equal = any(s["tons"] is None for s in listed)
@@ -324,9 +327,19 @@ def home(main: sqlite3.Connection, now: datetime) -> dict:
     if by_power:
         kwh = {k: energy[k].reindex(common) for k in frames}
         out["runtime_heat_min"] = sum(kwh.values())             # kWh on heating days; the fit only needs a y
+        out["runtime_cool_min"] = sum(kwh.values())             # and the same kWh on cooling days
         used = {k: v.where(heating) for k, v in kwh.items()}
     grand = sum(float(v.sum()) for v in used.values())
+    if not grand:   # no heating in the window: share out the cooling instead
+        used = {k: energy[k].reindex(common).where(~heating) if by_power else column(k, "runtime_cool_min") * w
+                for k, w in weight.items()}
+        grand = sum(float(v.sum()) for v in used.values())
     shares = {k: float(v.sum()) / grand for k, v in used.items()} if grand else {}
+    cooled = any(column(k, "runtime_cool_min").sum() > 0 for k in frames)
     out = house_temp.apply(main, out, tz, base=out, system=None)
+    if hidden:   # no cooling to show means nothing at all to show
+        return _refusal(hidden) | ({"basis": "power" if by_power else "capacity", "cooled": True, "cool_why": None,
+                                    "cool": changepoint.fit_cooling(out)} if cooled else {})
     return {"basis": "power" if by_power else "capacity", "equal_weights": equal and not by_power, "days": out,
-            "shares": shares, "heat": changepoint.fit_heating(out), "why": None}
+            "shares": shares, "heat": changepoint.fit_heating(out), "cool": changepoint.fit_cooling(out),
+            "cooled": bool(cooled), "why": None, "cool_why": None}

@@ -7,6 +7,7 @@
 * ``sunny_cloudy_pairs`` (kind ``sun_pairs``): a plain before/after look that needs no model: each clear day is
   paired with the nearest-in-date overcast day of about the same outdoor temperature, and the runtime,
   the hour-by-hour runtime and the afternoon overshoot of the two are compared.
+* the same on cooling days (kind ``sun_pairs_cool``): there the sun adds runtime.
 
 Everything refuses with a human-readable reason when there is not enough data; nothing here raises for that.
 Runtime is minutes per day, sun kWh/m2 per day (``days.sun_kwh``), temperatures degF.
@@ -30,6 +31,7 @@ log = logging.getLogger(__name__)
 
 SOLAR = "solar"
 SUN_PAIRS = "sun_pairs"
+SUN_PAIRS_COOL = "sun_pairs_cool"
 WALLS = ("n", "e", "s", "w")
 COMPASS = {"n": "north", "e": "east", "s": "south", "w": "west"}
 MAX_REL_SE = 0.5                # a wall aperture is reported only if its standard error is under half its size
@@ -114,6 +116,7 @@ def solar_summary(
     cp: AnalysisResult | None,
     front_bearing: float | None,
     cp_cool: AnalysisResult | None = None,
+    rc_cool: AnalysisResult | None = None,
 ) -> AnalysisResult:
     """The sun's effect on the house (kind ``solar``).
 
@@ -124,7 +127,8 @@ def solar_summary(
     daily sun and the resulting minutes per day (``details.seasons.heating.effect_min_per_day`` is minus the
     runtime the sun saves on an average heating day). ``rc`` (the ``rc_heat`` result) gives the walls: only a wall
     whose 90% interval excludes zero and whose relative standard error is under 50% is reported in
-    ``details.walls`` (keyed n/e/s/w, aperture in degF/h per W/m2, ft2 when the model could anchor them);
+    ``details.walls`` (keyed n/e/s/w, aperture in degF/h per W/m2, ft2 when the model could anchor them). When
+    ``rc`` pins down no wall, ``rc_cool`` (the summer fit) is used if it does;
     otherwise ``details.walls_reason`` says why. ``details.labels`` names the walls for ``front_bearing``."""
     heat = cp if cp is not None else changepoint.fit_heating(days)
     cool = cp_cool if cp_cool is not None else changepoint.fit_cooling(days)
@@ -144,6 +148,10 @@ def solar_summary(
             if seasons[s]["interval"]:
                 intervals[key] = tuple(seasons[s]["interval"])
     walls, reason = _walls_from_rc(rc)
+    if not walls:   # in summer there is no heating fit, but the cooling one sees the same windows
+        walls_cool, _ = _walls_from_rc(rc_cool)
+        if walls_cool:
+            walls, reason = walls_cool, None
     for w, d in walls.items():
         values[f"aperture_{w}"] = d["aperture"]
         intervals[f"aperture_{w}"] = (d["lo"], d["hi"])
@@ -162,7 +170,8 @@ def run_solar(inp) -> AnalysisResult:
     """Engine wrapper: the newest stored ``rc_heat`` result gives the walls (``rc_heat`` runs before this)."""
     from hvac.analysis import engine  # imported late: the engine imports this module
 
-    return solar_summary(inp.days, engine.latest(inp.conn, "rc_heat"), None, _bearing(inp.settings))
+    return solar_summary(inp.days, engine.latest(inp.conn, "rc_heat"), None, _bearing(inp.settings),
+                         rc_cool=engine.latest(inp.conn, "rc_cool"))
 
 
 def sun_saved_min(cp: AnalysisResult | None, sun_kwh: float | None) -> float | None:
@@ -179,6 +188,16 @@ def sun_saved_min(cp: AnalysisResult | None, sun_kwh: float | None) -> float | N
     return float(-coef * sun_kwh)
 
 
+def sun_added_min(cp: AnalysisResult | None, sun_kwh: float | None) -> float | None:
+    """The summer counterpart: minutes of cooling ``sun_kwh`` of sun added. None without a positive sun coefficient."""
+    if cp is None or not cp.ok or sun_kwh is None or not np.isfinite(sun_kwh):
+        return None
+    coef = cp.values.get("sun_coef")
+    if coef is None or not np.isfinite(coef) or coef <= 0:
+        return None
+    return float(coef * sun_kwh)
+
+
 def sun_so_far_kwh(conn: sqlite3.Connection, tz: ZoneInfo, now: datetime) -> float | None:
     """kWh/m2 of sun on the horizontal plane in the local day so far (hours that have ended), or None without weather."""
     now = as_utc_ts(now)
@@ -189,9 +208,12 @@ def sun_so_far_kwh(conn: sqlite3.Connection, tz: ZoneInfo, now: datetime) -> flo
 
 
 # ---------------------------------------------------------------------------------- sunny / cloudy pairs
-def _candidates(days: pd.DataFrame) -> pd.DataFrame:
-    df = changepoint._usable(days, "runtime_heat_min", "heating")
+def _candidates(days: pd.DataFrame, season: str = "heating") -> pd.DataFrame:
+    y_col = "runtime_heat_min" if season == "heating" else "runtime_cool_min"
+    df = changepoint._usable(days, y_col, season)
     df = df[changepoint._col(df, "sun_kwh").notna()]
+    if season == "cooling":   # a day with no cooling at all may simply be a day with the cooling switched off
+        df = df[changepoint._col(df, y_col) > 0]
     return df
 
 
@@ -232,7 +254,7 @@ def _pair_up(df: pd.DataFrame, clear: pd.Index, cloudy: pd.Index, max_temp_diff:
     return sorted(pairs)
 
 
-def _hourly_views(hours: pd.DataFrame | None, tz: str, clear: list, cloudy: list) -> tuple[dict, dict]:
+def _hourly_views(hours: pd.DataFrame | None, tz: str, clear: list, cloudy: list, season: str = "heating") -> tuple[dict, dict]:
     """(mean runtime by local hour, mean overshoot) for the clear and the overcast days of the pairs."""
     empty_profile = {"clear": None, "cloudy": None}
     empty_over = {"clear": None, "cloudy": None, "n_clear": 0, "n_cloudy": 0}
@@ -243,7 +265,8 @@ def _hourly_views(hours: pd.DataFrame | None, tz: str, clear: list, cloudy: list
     hour = np.asarray(local.hour)
     run = pd.to_numeric(hours["run_frac"], errors="coerce").to_numpy(dtype="float64") * 60.0
     indoor = pd.to_numeric(hours["indoor_temp"], errors="coerce").to_numpy(dtype="float64") if "indoor_temp" in hours else np.full(len(hours), np.nan)
-    sp = pd.to_numeric(hours["heat_sp"], errors="coerce").to_numpy(dtype="float64") if "heat_sp" in hours else np.full(len(hours), np.nan)
+    sp_col = "heat_sp" if season == "heating" else "cool_sp"
+    sp = pd.to_numeric(hours[sp_col], errors="coerce").to_numpy(dtype="float64") if sp_col in hours else np.full(len(hours), np.nan)
     profile, over, counts = {}, {}, {}
     for name, dates in (("clear", clear), ("cloudy", cloudy)):
         on = np.isin(date, pd.DatetimeIndex(dates).to_numpy())
@@ -252,7 +275,9 @@ def _hourly_views(hours: pd.DataFrame | None, tz: str, clear: list, cloudy: list
             m = on & (hour == h) & ~np.isnan(run)
             prof.append(float(run[m].mean()) if m.any() else None)
         profile[name] = prof
-        idle = on & np.isin(hour, list(OVERSHOOT_HOURS)) & (run == 0) & ~np.isnan(indoor) & ~np.isnan(sp)
+        idle = on & np.isin(hour, list(OVERSHOOT_HOURS)) & ~np.isnan(indoor) & ~np.isnan(sp)
+        if season == "heating":   # only warmth the heat pump did not supply; in summer the hours it runs are the point
+            idle &= run == 0
         per_day = pd.Series((indoor - sp)[idle]).groupby(date[idle]).max()
         over[name] = float(per_day.mean()) if len(per_day) else None
         counts[name] = int(len(per_day))
@@ -260,9 +285,15 @@ def _hourly_views(hours: pd.DataFrame | None, tz: str, clear: list, cloudy: list
 
 
 def sunny_cloudy_pairs(
-    days: pd.DataFrame, hours: pd.DataFrame | None, max_temp_diff: float = 3.0, tz: str = "America/New_York"
+    days: pd.DataFrame, hours: pd.DataFrame | None, max_temp_diff: float = 3.0, tz: str = "America/New_York",
+    season: str = "heating",
 ) -> AnalysisResult:
-    """Sunny against cloudy heating days (kind ``sun_pairs``).
+    """Sunny against cloudy days of one ``season``: heating (kind ``sun_pairs``) or cooling (``sun_pairs_cool``).
+
+    For cooling only days on which the heat pump cooled are used, ``values.runtime_diff_min`` is clear minus
+    overcast (positive: the sun adds runtime), and ``overshoot_f`` is the mean of the day's highest
+    ``indoor - cool setpoint`` between 12:00 and 17:00, running or not (positive: the house stayed above the
+    setting). Humidity is not matched between the days of a pair. The rest is described for heating:
 
     A clear day has ``sun_kwh`` at or above the 70th percentile of its calendar month, an overcast day at or
     below the 30th (months with fewer than 6 usable heating days are skipped). Each clear day is paired with an
@@ -273,19 +304,23 @@ def sunny_cloudy_pairs(
     local hour 0-23, None where unknown) and ``overshoot_f``: the mean over the pairs' days of the day's highest
     ``indoor - heat setpoint`` among idle hours between 12:00 and 17:00 (negative: never reached the setpoint).
     Refuses with fewer than 5 pairs."""
-    df = _candidates(days)
+    kind = SUN_PAIRS if season == "heating" else SUN_PAIRS_COOL
+    y_col = "runtime_heat_min" if season == "heating" else "runtime_cool_min"
+    df = _candidates(days, season)
     clear, cloudy = _classify(df) if len(df) else (pd.Index([]), pd.Index([]))
     pairs = _pair_up(df, clear, cloudy, max_temp_diff) if len(clear) and len(cloudy) else []
     if len(pairs) < MIN_PAIRS:
         return AnalysisResult.refuse(
-            SUN_PAIRS,
-            f"only {len(pairs)} sunny/cloudy day pairs so far ({len(df)} usable heating days); the comparison needs at least "
+            kind,
+            f"only {len(pairs)} sunny/cloudy day pairs so far ({len(df)} usable {season} days); the comparison needs at least "
             f"{MIN_PAIRS} pairs of a clear and an overcast day within {max_temp_diff:g} F of each other",
             n=len(pairs),
         )
-    sun, rt, out = (changepoint._col(df, c) for c in ("sun_kwh", "runtime_heat_min", "out_mean"))
+    sun, rt, out = (changepoint._col(df, c) for c in ("sun_kwh", y_col, "out_mean"))
     c_days, o_days = [p[0] for p in pairs], [p[1] for p in pairs]
     diff = rt[o_days].to_numpy() - rt[c_days].to_numpy()
+    if season == "cooling":
+        diff = -diff
     sun_diff = sun[c_days].to_numpy() - sun[o_days].to_numpy()
     mean_diff = float(diff.mean())
     values: dict[str, float | None] = {
@@ -300,8 +335,8 @@ def sunny_cloudy_pairs(
     try:
         intervals["runtime_diff_min"] = interval(block_bootstrap(frame, lambda d: float(d["diff"].mean()), block="7D", n=BOOT_N), 0.90)
     except ValueError:
-        log.info("sun_pairs: no finite bootstrap samples")
-    profile, over = _hourly_views(hours, tz, c_days, o_days)
+        log.info("%s: no finite bootstrap samples", kind)
+    profile, over = _hourly_views(hours, tz, c_days, o_days, season)
     n = len(pairs)
     details = {
         "pairs": [
@@ -314,9 +349,13 @@ def sunny_cloudy_pairs(
         "max_temp_diff": max_temp_diff, "tz": tz, "mean_date_gap_days": float(np.mean([abs((c - o).days) for c, o in pairs])),
         "usable_days": int(len(df)), "clear_days": int(len(clear)), "cloudy_days": int(len(cloudy)),
     }
-    return AnalysisResult(kind=SUN_PAIRS, ok=True, n=n, grade="A" if n >= 15 else "B" if n >= 8 else "C",
+    return AnalysisResult(kind=kind, ok=True, n=n, grade="A" if n >= 15 else "B" if n >= 8 else "C",
                           values=values, intervals=intervals, details=details)
 
 
 def run_sun_pairs(inp) -> AnalysisResult:
     return sunny_cloudy_pairs(inp.days, inp.hours, tz=inp.settings.get("tz") or "America/New_York")
+
+
+def run_sun_pairs_cool(inp) -> AnalysisResult:
+    return sunny_cloudy_pairs(inp.days, inp.hours, tz=inp.settings.get("tz") or "America/New_York", season="cooling")

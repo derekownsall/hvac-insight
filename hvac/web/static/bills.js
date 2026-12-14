@@ -111,8 +111,13 @@
         ' to run the heat pump for heating in a typical weather year' + (c.interval ? ' (range ' + money(c.interval[0], 0) + ' to ' + money(c.interval[1], 0) + ')' : '') +
         (c.rough ? '. This is a rough estimate.' : '.')),
         h('p', { class: 'more' }, num(c.hours, 0) + ' heating hours × ' + num(j.power.kw, 2) + ' kW = ' + num(c.kwh, 0) +
-          ' kWh, at ' + money(j.price.price, 3) + ' each. Backup heat strips and cooling are not included.' + (c.interval ? ' The range covers only the uncertainty in the hours.' : '')));
+          ' kWh, at ' + money(j.price.price, 3) + ' each. Backup heat strips are not included.' + (c.interval ? ' The range covers only the uncertainty in the hours.' : '')));
     }
+    const cool = j.cooling_cost;
+    box.append(cool.ok
+      ? h('p', { class: 'more' }, 'Cooling would add about ' + money(cool.dollars, 0) + (cool.interval ? ' (range ' + money(cool.interval[0], 0) + ' to ' + money(cool.interval[1], 0) + ')' : '') +
+        ': ' + num(cool.hours, 0) + ' cooling hours × ' + num(cool.kw, 2) + ' kW' + (cool.rough ? '. This is a rough estimate.' : '.') + ' Power while cooling: ' + cool.source + '.')
+      : h('p', { class: 'waiting' }, 'No cooling estimate yet: ' + cool.reason + '.'));
     if (j.power) box.append(h('p', { class: 'more' }, 'Power while heating: ' + num(j.power.kw, 2) + ' kW, ' + j.power.source + '.'));
   }
 
@@ -142,13 +147,16 @@
   function showUsage(j) {
     const box = $('bl-usage');
     box.replaceChildren();
-    if (!j.usage.length) { box.append(h('p', { class: 'waiting' }, 'Save a bill to compare it with the heating hours of its period.')); return; }
+    if (!j.usage.length) { box.append(h('p', { class: 'waiting' }, 'Save a bill to compare it with the heating and cooling hours of its period.')); return; }
+    const cooled = j.usage.some(u => u.cooling_hours !== undefined);   // present only once there has been cooling
+    const head = ['Period', 'kWh', 'kWh a day', 'Heating hours', 'Days with data', 'Heating hours a day'].concat(cooled ? ['Cooling hours', 'Cooling hours a day'] : []);
     box.append(h('div', { class: 'scroll' }, h('table', { class: 'table' },
-      h('caption', {}, 'Heating hours come from the thermostat and count only days with complete data, so compare the per-day columns. The bill covers the whole house, not just heating.'),
-      h('thead', {}, h('tr', {}, ['Period', 'kWh', 'kWh a day', 'Heating hours', 'Days with data', 'Heating hours a day'].map(t => h('th', { scope: 'col' }, t)))),
+      h('caption', {}, (cooled ? 'Heating and cooling hours come' : 'Heating hours come') + ' from the thermostat and count only days with complete data, so compare the per-day columns. The bill covers the whole house, not just ' + (cooled ? 'heating and cooling.' : 'heating.')),
+      h('thead', {}, h('tr', {}, head.map(t => h('th', { scope: 'col' }, t)))),
       h('tbody', {}, j.usage.map(u => h('tr', {}, h('th', { scope: 'row', class: 'l' }, period(u)), h('td', {}, num(u.kwh, 0)),
         h('td', {}, num(u.kwh_per_day, 1)), h('td', {}, num(u.heating_hours, 0)), h('td', {}, u.data_days + ' of ' + u.days),
-        h('td', {}, num(u.heating_hours_per_day, 1))))))));
+        h('td', {}, num(u.heating_hours_per_day, 1)),
+        cooled ? [h('td', {}, num(u.cooling_hours, 0)), h('td', {}, num(u.cooling_hours_per_day, 1))] : null))))));
   }
 
   async function refresh() {

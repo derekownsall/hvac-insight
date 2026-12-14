@@ -159,7 +159,7 @@ def test_api_post_runs_the_planner(tmp_path, monkeypatch, year):
 def test_draws_follow_the_stored_correlations(year):
     f = canned_fit()
     i, j = rc_model.P["k_ua"], rc_model.P["q0"]
-    cov = np.zeros((17, 17))
+    cov = np.zeros((len(rc_model.PARAM_NAMES),) * 2)
     sd_k, sd_q = 0.05 * f.params["k_ua"], 0.05 * f.params["q0"]
     cov[i, i], cov[j, j] = sd_k**2, sd_q**2
     cov[i, j] = cov[j, i] = 0.9 * sd_k * sd_q

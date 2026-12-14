@@ -55,9 +55,9 @@
   const waiting = msg => h('p', { class: 'waiting' }, sentence(msg || 'not enough data yet'));
   const range = (iv, d, unit) => iv && fin(iv[0]) && fin(iv[1]) ? num(iv[0], d) + ' to ' + num(iv[1], d) + (unit ? ' ' + unit : '') : null;
   const gradeOf = r => h('span', { class: 'grade grade-' + r.grade, title: 'model grade, fitted on ' + r.n }, 'grade ' + r.grade);
-  // The heating and cooling baselines (cp_heat, cp_cool, cp_heat_night) give an early estimate from 5 usable days
+  // The heating and cooling baselines (cp_heat, cp_cool and their night-only forms) give an early estimate from 5 usable days
   // (render_result's `early`: days_have of days_needed) and a full result from 21.
-  const EARLY_KINDS = ['cp_heat', 'cp_cool', 'cp_heat_night'];
+  const EARLY_KINDS = ['cp_heat', 'cp_cool', 'cp_heat_night', 'cp_cool_night'];
   const isEarly = r => !!(r && r.ok && r.early);
   function earlyNote(r, iv) {
     const e = r.early || {}, have = e.days_have, need = e.days_needed;
@@ -191,23 +191,41 @@
   }
 
   // while the heating model waits for enough cold days, show how far along it is instead of the refusal
-  function heatProgress(p) {
-    const meter = document.getElementById('meter'), loss = document.getElementById('now-heatloss');
+  // fills one progress meter (ids starting with prefix) and shows it instead of the answer it waits for
+  function dayMeter(prefix, answerId, days, p) {
+    const meter = document.getElementById(prefix), answer = document.getElementById(answerId);
     meter.hidden = !p;
-    loss.hidden = !!p;
-    if (!p) return;
+    answer.hidden = !!p;
+    if (!p) return false;
     const pct = v => Math.min(100, v / p.full * 100) + '%';
     const early = p.have < p.early;
-    text('meter-say', p.have + ' of ' + (early ? p.early + ' cold days until the first estimate' : p.full + ' cold days until the full picture'));
-    const bar = document.getElementById('meter-bar');
+    text(prefix + '-say', p.have + ' of ' + (early ? p.early + ' ' + days + ' until the first estimate' : p.full + ' ' + days + ' until the full picture'));
+    const bar = document.getElementById(prefix + '-bar');
     bar.setAttribute('aria-valuemax', p.full);
     bar.setAttribute('aria-valuenow', p.have);
-    document.getElementById('meter-fill').style.width = pct(p.have);
-    document.getElementById('meter-mark').style.left = pct(p.early);
-    document.getElementById('meter-early').style.left = pct(p.early);
-    text('meter-early', p.early + ' days: first estimate');
-    text('meter-full', p.full + ': full picture');
-    text('now-normalyear', 'This appears once the estimate above does.');
+    document.getElementById(prefix + '-fill').style.width = pct(p.have);
+    document.getElementById(prefix + '-mark').style.left = pct(p.early);
+    document.getElementById(prefix + '-early').style.left = pct(p.early);
+    text(prefix + '-early', p.early + ' days: first estimate');
+    text(prefix + '-full', p.full + ': full picture');
+    return true;
+  }
+  function heatProgress(p) {
+    if (dayMeter('meter', 'now-heatloss', 'cold days', p)) text('now-normalyear', 'This appears once the estimate above does.');
+  }
+
+  // ---- hot weather, for the Now page and the weather page ------------------------------------------
+  const hotVerdict = (high, limit) => limit == null ? null : high >= limit ? ['status-problem', 'Yes, it may be.'] : high >= limit - 5 ? ['status-caution', 'Possibly.'] : ['status-ok', 'No.'];
+  const holdSentence = d => d.hold_h != null ? 'with the cooling off the house would take ' + num(d.hold_h, 1) + ' h to warm 10 °F' : null;
+
+  function nowHot(hot, box) {
+    const d = hot.day, lim = hot.limit;
+    if (d.ok) {
+      const verdict = hotVerdict(d.high_f, lim && lim.limit_f), hold = holdSentence(d);
+      fill(box, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null,
+        d.day === 'today' ? 'The hottest still to come today is ' : 'Tomorrow\'s high is ', ...N(d.high_f, 0, '°F'), hold ? '; ' + hold + '.' : '.');
+    } else box.replaceChildren(h('span', { class: 'waiting' }, sentence(d.message)));
+    text('now-cold-sub', lim ? 'The heat pump keeps up until it is about ' + num(lim.limit_f, 0) + ' °F outside' + (lim.interval ? ' (' + range(lim.interval, 0) + ')' : '') + ', from the ' + (lim.kind === 'hot_limit_phys' ? 'thermal model' : 'measured hours') + '.' : 'The hot limit is not known yet: it needs hot days of cooling.');
   }
 
   // ---- Now ------------------------------------------------------------------------------
@@ -266,23 +284,38 @@
         else put('now-power-today', ...N(p.today_kwh, 1, 'kWh'), p.today_cost == null ? '' : ', about $' + num(p.today_cost, 2), ' so far (' + p.label.toLowerCase() + ').');
         text('now-power-sub', p.watts != null ? 'Drawing ' + num(p.watts, 0) + ' W now.' : p.last_reading ? 'Last power reading ' + stamp(p.last_reading) + '.' : '');
       }
-      document.getElementById('now-sun-card').hidden = j.sun.sun_saved_min == null;   // kWh/m² alone tells nobody anything
+      const cooling = !!s && s.mode_name === 'cool';
+      const effect = cooling ? j.sun.sun_added_min : j.sun.sun_saved_min;
+      document.getElementById('now-sun-card').hidden = effect == null;   // kWh/m² alone tells nobody anything
+      text('now-sun-ask', cooling ? 'How much did the sun cost today?' : 'How much did the sun help today?');
       text('now-sun', j.sun.sun_kwh == null ? 'No sun figure yet today.' : 'Sun so far today: ' + num(j.sun.sun_kwh, 2) + ' kWh/m².');
-      text('now-sun-sub', j.sun.sun_saved_min == null ? '' : 'It saved about ' + num(j.sun.sun_saved_min, 0) + ' min of heating (same-day effect only).');
+      text('now-sun-sub', effect == null ? '' : (cooling ? 'It added about ' + num(effect, 0) + ' min of cooling' : 'It saved about ' + num(effect, 0) + ' min of heating') + ' (same-day effect only).');
+      const gain = j.heat_gain;
+      document.getElementById('now-cooling').hidden = !(gain && (gain.ok || j.cooling_weather));
+      if (gain && (gain.ok || j.cooling_weather)) {
+        dayMeter('cool-meter', 'now-heatgain', 'cooling days', j.cool_progress);
+        hvacResult(document.getElementById('now-heatgain'), gain, { keys: ['heat_gain_index'], before: 'About ', unit: 'min', after: ' of cooling for each °F-day.', digits: 1, early: true });
+        const year = j.normal_year && j.normal_year.ok ? j.normal_year.values.cooling_hours : null;
+        text('now-coolyear', year == null ? '' : 'About ' + num(year, 0) + ' h of cooling in a typical weather year.');
+      }
 
       hvacResult(document.getElementById('now-heatloss'), j.heat_loss, { keys: ['heat_loss_index'], before: 'About ', unit: 'min', after: ' of heating for each °F-day.', digits: 1, early: true });
       hvacResult(document.getElementById('now-normalyear'), j.normal_year, { keys: ['heating_hours'], before: 'About ', unit: 'h', after: ' of heating in a typical weather year.', digits: 0 });
+      if (j.normal_year && j.normal_year.ok && !fin(j.normal_year.values.heating_hours))
+        document.getElementById('now-normalyear').replaceChildren(h('p', { class: 'waiting' }, 'No heating figure. ' + sentence(j.normal_year.heating_note || 'none is available yet')));
       heatProgress(j.heat_progress);
       document.getElementById('now-year').hidden = !!j.heat_progress;
 
       const cd = j.cold, ct = cd && cd.tonight, lim = cd && cd.limit;
       const cold = document.getElementById('now-cold');
-      if (ct && ct.ok) {
+      text('now-cold-ask', j.hot ? 'Will ' + j.hot.day.day + ' be a problem?' : 'Will tonight be a problem?');
+      if (j.hot) nowHot(j.hot, cold);
+      else if (ct && ct.ok) {
         const verdict = !lim ? null : ct.low_f <= lim.limit_f ? ['status-problem', 'Yes, it may be.'] : ct.low_f <= lim.limit_f + 5 ? ['status-caution', 'Possibly.'] : ['status-ok', 'No.'];
         fill(cold, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null, 'Tonight\'s low is ', ...N(ct.low_f, 0, '°F'),
           ct.hold_h != null ? '; with the heat off the house would take ' + num(ct.hold_h, 1) + ' h to fall 10 °F.' : '.');
       } else cold.replaceChildren(h('span', { class: 'waiting' }, sentence(ct ? ct.message : 'no forecast yet')));
-      text('now-cold-sub', lim ? 'The heat pump keeps up down to about ' + num(lim.limit_f, 0) + ' °F' + (lim.interval ? ' (' + range(lim.interval, 0) + ')' : '') + ', from the ' + (lim.kind === 'cold_limit_phys' ? 'thermal model' : 'measured hours') + '.' : 'The cold limit is not known yet: it needs cold heating hours.');
+      if (!j.hot) text('now-cold-sub', lim ? 'The heat pump keeps up down to about ' + num(lim.limit_f, 0) + ' °F' + (lim.interval ? ' (' + range(lim.interval, 0) + ')' : '') + ', from the ' + (lim.kind === 'cold_limit_phys' ? 'thermal model' : 'measured hours') + '.' : 'The cold limit is not known yet: it needs cold heating hours.');
 
       const c = j.collector;
       const link = document.getElementById('now-link');
@@ -363,14 +396,15 @@
         answer.replaceChildren(waiting('No thermostat readings in this period yet. Readings appear here as soon as the collector records them; try a longer period.'));
         rail([]);
       } else {
-        let heatMin = 0;
-        for (const b of d.bands.running) if (b.mode !== 'cool') heatMin += (b.end - b.start) / 60000;
+        let heatMin = 0, coolMin = 0;
+        for (const b of d.bands.running) if (b.mode !== 'cool') heatMin += (b.end - b.start) / 60000; else coolMin += (b.end - b.start) / 60000;
+        const ran = !coolMin ? ['the heat ran ', ...D(heatMin)] : !heatMin ? ['cooling ran ', ...D(coolMin)] : ['the heat ran ', ...D(heatMin), ' and cooling ', ...D(coolMin)];
         // name the period from the readings themselves, so the sentence stays true whatever the server returned
         const ts = d.series.ts, t0 = ts[0], t1 = ts[ts.length - 1], days = Number(which);
         const localDay = new Intl.DateTimeFormat('en-US', { timeZone: TZ, month: 'short', day: 'numeric' });
         const period = label && fin(days) && t1 - t0 <= (days + 1) * 86400000 ? label
           : fin(t0) && fin(t1) ? 'the readings from ' + localDay.format(t0) + ' to ' + localDay.format(t1) : (label || 'this period');
-        answer.replaceChildren(h('p', {}, 'Over ' + period + ' the heat ran ', ...D(heatMin), '. ',
+        answer.replaceChildren(h('p', {}, 'Over ' + period + ' ', ...ran, '. ',
           'Indoors stayed between ' + num(Math.min(...ins), 1) + ' and ' + num(Math.max(...ins), 1) + ' °F'
           + (outs.length ? ' while outside went from ' + num(Math.min(...outs), 0) + ' to ' + num(Math.max(...outs), 0) + ' °F.' : '.')));
         rail(outs.length ? [{ temp: Math.min(...outs), label: 'coldest shown', kind: 'custom' }] : []);
@@ -435,17 +469,23 @@
       } else if (!used.length) {
         answer.replaceChildren(waiting(days.length + ' days recorded, but none is complete enough to count yet (each needs 95% of its readings and no tag).'));
       } else {
-        const mean = used.reduce((a, d) => a + d.runtime_heat_min, 0) / used.length;
-        const top = used.reduce((a, d) => d.runtime_heat_min > a.runtime_heat_min ? d : a);
-        answer.replaceChildren(h('p', {}, 'On an average day the heat ran ', ...D(mean), '.'),
-          h('p', { class: 'more' }, 'The longest was ' + day(top.date) + ': ' + duration(top.runtime_heat_min) + (fin(top.out_mean) ? ' at ' + num(top.out_mean, 0) + ' °F outside' : '') + '. Counted over ' + used.length + ' complete days of ' + days.length + '.'));
+        const total = key => used.reduce((a, d) => a + (d[key] || 0), 0);
+        const heated = total('runtime_heat_min') / used.length, cooled = total('runtime_cool_min') / used.length;
+        const key = cooled > heated ? 'runtime_cool_min' : 'runtime_heat_min';   // the longest day of whichever ran more
+        const top = used.reduce((a, d) => (d[key] || 0) > (a[key] || 0) ? d : a);
+        const ran = !cooled ? ['the heat ran ', ...D(heated)] : !heated ? ['cooling ran ', ...D(cooled)] : ['the heat ran ', ...D(heated), ' and cooling ', ...D(cooled)];
+        answer.replaceChildren(h('p', {}, 'On an average day ', ...ran, '.'),
+          h('p', { class: 'more' }, 'The longest' + (cooled ? (key === 'runtime_cool_min' ? ' for cooling' : ' for heating') : '') + ' was ' + day(top.date) + ': ' + duration(top[key]) + (fin(top.out_mean) ? ' at ' + num(top.out_mean, 0) + ' °F outside' : '') + '. Counted over ' + used.length + ' complete days of ' + days.length + '.'));
         const outs = used.map(d => d.out_mean).filter(fin);
         rail(outs.length ? [{ temp: Math.min(...outs), label: 'coldest day', kind: 'custom' }] : []);
       }
       text('days-note', days.length ? 'Dates in ' + j.tz + '. Each bar is coloured by that day\'s mean outdoor temperature, on the rail\'s scale.' : '');
       const ex = j.expected || { ok: false, message: 'not enough data yet: the expected-runtime model has not run yet' };
-      text('days-expected', ex.ok ? 'Solid line: the heating runtime expected for the weather; dashed lines: its usual range (95%), fitted on ' + ex.n
-        + ' days, grade ' + ex.grade + '. A day outside the range is flagged in the table.' : sentence(ex.message));
+      const fits = Object.entries(ex.modes || {}).filter(([, m]) => m.ok);
+      const both = fits.length > 1;   // each day is then judged by the model of the mode it ran in
+      text('days-expected', ex.ok ? 'Solid line: the ' + (both ? 'heating or cooling' : ex.mode === 'cool' ? 'cooling' : 'heating') + ' runtime expected for the weather; dashed lines: its usual range (95%), fitted on '
+        + (both ? fits.map(([k, m]) => m.n + (k === 'cool' ? ' cooling' : ' heating') + ' days (grade ' + m.grade + ')').join(' and ') : ex.n + ' days, grade ' + ex.grade)
+        + '. A day outside the range is flagged in the table.' : sentence(ex.message));
       chart.setOption({
         animation: false, tooltip: { trigger: 'axis' }, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, grid: { left: 48, right: 48, top: 54, bottom: 60 },
         dataZoom: [{ type: 'inside' }, { type: 'slider', height: 20, bottom: 8 }],
@@ -605,7 +645,7 @@
     models.replaceChildren(h('thead', {}, h('tr', {}, ['Analysis', 'Grade', 'Days', 'Window ends', 'Status'].map((t, i) => h('th', { class: i === 4 ? 'l' : null }, t)))));
     const mb = h('tbody');
     for (const m of j.models) {
-      mb.append(h('tr', {}, h('td', { class: 'l' }, m.kind.replace(/_/g, ' ')), h('td', {}, h('span', { class: 'grade grade-' + m.grade }, m.ok ? m.grade : '–')), h('td', {}, String(m.n)),
+      mb.append(h('tr', {}, h('td', { class: 'l' }, m.title || m.kind.replace(/_/g, ' ')), h('td', {}, h('span', { class: 'grade grade-' + m.grade }, m.ok ? m.grade : '–')), h('td', {}, String(m.n)),
         h('td', {}, m.window_end == null ? '–' : stamp(m.window_end)), h('td', { class: 'l wrap' }, m.ok ? 'fitted' : sentence(m.message))));
     }
     if (!j.models.length) mb.append(h('tr', {}, h('td', { class: 'l', colspan: 5 }, 'No analyses registered.')));
@@ -771,13 +811,15 @@
       });
     }
 
+    summers(j.cooling || []);
+
     // trends: the thermal model's UA trend (sun handled physically) first; see trend_info notes for the others
     const holder = document.getElementById('perf-trends');
     const info = j.trend_info || {};
     const ordered = [...j.cards].filter(c => (j.trends[c.kind] || []).length).sort((a, b) => ((info[b.kind] || {}).headline ? 1 : 0) - ((info[a.kind] || {}).headline ? 1 : 0));
     const lead = ordered[0];
     const ta = document.getElementById('perf-trend-answer');
-    if (!lead) ta.replaceChildren(waiting('Not enough data yet: no month has a fitted result. The first monthly point appears after a month of heating data.'));
+    if (!lead) ta.replaceChildren(waiting('Not enough data yet: no month has a fitted result. The first monthly point appears after a month of heating or cooling data.'));
     else {
       const t = j.trends[lead.kind], f = info[lead.kind] || lead.fields[0] || {};
       if (t.length < 2) ta.replaceChildren(waiting('Needs at least two months with a fit to show a change; there is ' + t.length + ' so far (' + t[0].date.slice(0, 7) + ').'));
@@ -791,7 +833,7 @@
           ? h('p', {}, what + ' stayed about the same (' + sig(a.value) + ' and ' + sig(b.value) + ')' + span + '.')
           : h('p', {}, what + ' went from ' + sig(a.value) + ' to ' + sig(b.value) + span + (pct != null ? ', ' : '.'),
             ...(pct != null ? [...NT((pct > 0 ? '+' : '−') + num(Math.abs(pct), 0), '%')] : []), pct != null ? '.' : ''),
-          h('p', { class: 'more' }, overlap ? 'The 90% ranges overlap, so this is not yet a clear change.' : h('span', { class: pct < 0 ? 'status-ok' : 'status-caution' }, 'The 90% ranges do not overlap: a real change' + (pct < 0 ? ', less heat lost.' : ', more heat lost.'))));
+          h('p', { class: 'more' }, overlap ? 'The 90% ranges overlap, so this is not yet a clear change.' : h('span', { class: pct < 0 ? 'status-ok' : 'status-caution' }, 'The 90% ranges do not overlap: a real change' + (/cool/.test(lead.kind) ? (pct < 0 ? ', less heat getting in.' : ', more heat getting in.') : pct < 0 ? ', less heat lost.' : ', more heat lost.'))));
       }
     }
     for (const c of ordered) {
@@ -832,7 +874,82 @@
     }
   }
 
+  // month by month, how well the house cools
+  function summers(months) {
+    const answer = document.getElementById('cool-answer'), list = document.getElementById('cool-months');
+    if (!months.length) {
+      answer.replaceChildren(h('p', { class: 'waiting' }, 'No cooling recorded yet. The first month appears once the heat pump has cooled.'));
+      return;
+    }
+    const name = m => new Date(+m.slice(0, 4), +m.slice(5, 7) - 1, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+    const rated = months.filter(m => m.min_per_degree_day != null);
+    const now = rated[rated.length - 1], last = months[months.length - 1];
+    if (!now) answer.replaceChildren(h('p', {}, 'In ' + name(last.month) + ' it cooled for ', ...N(last.hours, 0, 'h'), '. It has been too mild to say how well the house holds up.'));
+    else {
+      const yearAgo = rated.find(m => m.month === (now.month.slice(0, 4) - 1) + now.month.slice(4));
+      // both years with the mugginess evened out when both have it, else both as measured
+      const key = yearAgo && now.adjusted_min_per_degree_day != null && yearAgo.adjusted_min_per_degree_day != null ? 'adjusted_min_per_degree_day' : 'min_per_degree_day';
+      const change = yearAgo && yearAgo[key] ? (now[key] / yearAgo[key] - 1) * 100 : null;
+      const evened = key === 'adjusted_min_per_degree_day' ? ' (allowing for how muggy each was)' : '';
+      answer.replaceChildren(h('p', {}, 'In ' + name(now.month) + ' it took ', ...N(now.min_per_degree_day, 0, 'min'), ' of cooling per degree-day.'),
+        h('p', { class: 'more' }, change == null ? 'There is no ' + name((now.month.slice(0, 4) - 1) + now.month.slice(4)) + ' to compare with yet.'
+          : Math.abs(change) < 5 ? 'About the same as a year earlier' + evened + '.'
+          : h('span', { class: change < 0 ? 'status-ok' : 'status-caution' }, num(Math.abs(change), 0) + '% ' + (change < 0 ? 'less than a year earlier' : 'more than a year earlier') + evened + (change < 0 ? ': it cools more easily.' : ': it is working harder.'))));
+    }
+    const above = v => v == null ? '–' : v > 0.5 ? num(v, 1) + ' °F over' : 'held';
+    const cell = (v, d, unit) => v == null ? '–' : num(v, d) + (unit || '');
+    const muggy = v => v == null ? '–' : (v >= 65 ? 'muggy' : v >= 55 ? 'sticky' : 'dry') + ', dew point ' + num(v, 0) + ' °F';
+    const adjusted = months.some(m => m.adjusted_min_per_degree_day != null);
+    list.replaceChildren(h('div', { class: 'scroll' }, h('table', { class: 'table' },
+      h('thead', {}, h('tr', {}, ['Month', 'Min per degree-day', ...(adjusted ? ['Allowing for mugginess'] : []), 'Cooling hours', 'Setting', 'Outdoor air', 'Indoor humidity', 'Hottest day', 'Days counted'].map(t => h('th', {}, t)))),
+      h('tbody', {}, [...months].reverse().map(m => h('tr', {}, h('td', {}, name(m.month)), h('td', {}, cell(m.min_per_degree_day, 1)), adjusted ? h('td', {}, cell(m.adjusted_min_per_degree_day, 1)) : null, h('td', {}, cell(m.hours, 0)),
+        h('td', {}, above(m.above_setting_f)), h('td', {}, muggy(m.muggy_dew_point_f)), h('td', {}, cell(m.humidity, 0, '%')),
+        h('td', {}, m.hottest_f == null ? '–' : num(m.hottest_f, 0) + ' °F, ran ' + num(m.hottest_day_hours, 1) + ' h'), h('td', {}, String(m.days))))))));
+    const chart = document.getElementById('cool-chart');
+    chart.hidden = rated.length < 2;
+    if (rated.length >= 2) chartIn('cool-chart').setOption({
+      animation: false, tooltip: { trigger: 'axis' }, grid: { left: 44, right: 16, top: 30, bottom: 30 },
+      xAxis: { type: 'category', data: rated.map(m => m.month) }, yAxis: { type: 'value', name: 'min per degree-day', nameTextStyle: { align: 'left' } },
+      series: [{ name: 'min per degree-day', type: 'bar', color: C.action, data: rated.map(m => m.min_per_degree_day) }],
+    });
+  }
+
   // ---- Sun -----------------------------------------------------------------------------------------
+  // cooling days: the same sunny-against-overcast look, shown only once the heat pump has cooled
+  function summerSun(j) {
+    const box = document.getElementById('sun-summer');
+    box.hidden = !j.cooling_seen;
+    if (!j.cooling_seen) return;
+    const p = j.pairs_cool, sum = document.getElementById('sun-cool-summary');
+    if (!p.ok) sum.append(waiting(p.message));
+    else {
+      const d = p.values.runtime_diff_min;
+      sum.append(h('p', {}, 'On clear days the heat pump cooled ', ...N(Math.abs(d), 0, 'min'), (d >= 0 ? ' longer' : ' less') + ' than on matching overcast days.'),
+        h('p', { class: 'more' }, (p.intervals.runtime_diff_min ? '90% range ' + range(p.intervals.runtime_diff_min, 0) + ' min, ' : '') + 'across ' + p.n + ' pairs with about ' + num(p.values.sun_diff_kwh, 1) + ' kWh/m² more sun.'));
+      const rows = j.cool_pair_rows.map(r => h('tr', {}, h('td', {}, r.clear), h('td', {}, num(r.clear_sun_kwh, 1)), h('td', {}, duration(r.clear_runtime_min)),
+        h('td', {}, r.cloudy), h('td', {}, num(r.cloudy_sun_kwh, 1)), h('td', {}, duration(r.cloudy_runtime_min)),
+        h('td', {}, Math.round(r.clear_runtime_min - r.cloudy_runtime_min) + ' min')));
+      document.getElementById('sun-cool-pairs').append(h('table', { class: 'table' },
+        h('thead', {}, h('tr', {}, ...['Clear day', 'Sun kWh/m²', 'Runtime', 'Overcast day', 'Sun kWh/m²', 'Runtime', 'Difference'].map(c => h('th', {}, c)))),
+        h('tbody', {}, rows)));
+    }
+    if (j.added_today_min != null) sum.append(h('p', { class: 'more' }, "Today's sun so far added about " + num(j.added_today_min, 0) + ' min of cooling (same-day effect only).'));
+    const o = j.cool_overshoot_f, side = v => num(Math.abs(v), 1) + ' °F ' + (v >= 0 ? 'above' : 'below');
+    if (o && o.clear != null && o.cloudy != null) document.getElementById('sun-cool-overshoot').append(h('p', {},
+      'Between noon and 5 pm the warmest reading was on average ' + side(o.clear) + ' the cooling setting on clear days (' + o.n_clear + ' days), and ' + side(o.cloudy) + ' on overcast days (' + o.n_cloudy + ' days).'));
+    const pr = j.cool_profile;
+    if (!(pr.clear && pr.cloudy)) { emptyChart('sun-cool-profile'); return; }
+    text('sun-cool-profile-note', 'Mean cooling run time in each hour of the day (local time) on the clear and the overcast days of the pairs.');
+    chartIn('sun-cool-profile').setOption({
+      animation: false, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 54, bottom: 30 },
+      xAxis: { type: 'category', data: Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0') + ':00') }, yAxis: { type: 'value', name: 'min per hour', max: 60 },
+      series: [
+        { name: 'Clear days', type: 'line', color: C.sun, lineStyle: { width: 2.5 }, data: pr.clear },
+        { name: 'Overcast days', type: 'line', color: C.ink2, data: pr.cloudy },
+      ],
+    });
+  }
+
   async function pageSun() {
     const j = await api('/api/sun');
     const s = j.solar, heat = j.seasons.heating, cool = j.seasons.cooling;
@@ -851,7 +968,18 @@
       ? h('p', {}, isEarly(night) ? 'Early estimate, ' + (night.early.days_have != null ? night.early.days_have + ' of ' + night.early.days_needed + ' days: a' : 'a') + 'fter dark the heat-loss index is ' : 'After dark the heat-loss index is ' + num(night.values.heat_loss_index, 1) + ' min per °F-day' + (range(night.intervals.heat_loss_index, 1) ? ' (' + range(night.intervals.heat_loss_index, 1) + ')' : '')
         + (allDay.ok && allDay.values.heat_loss_index != null ? ', against ' + num(allDay.values.heat_loss_index, 1) + ' over whole days: the night-only figure leaves the sun out' : '') + '. From ' + night.n + ' nights, two hours after sunset to sunrise.')
       : waitingFor({ message: 'Night-only heat loss: ' + night.message }, true));
+    const nc = j.night_cool, dc = j.all_day_cool;
+    if (nc.ok) {
+      const e = nc.early || {};
+      const iv = range(nc.intervals.heat_gain_index, 1);
+      cards.append(h('p', {}, (isEarly(nc) ? 'Early estimate' + (e.days_have != null ? ', ' + e.days_have + ' of ' + e.days_needed + ' days' : '') + ': a' : 'A') + 'fter dark the heat-gain index is '
+        + num(nc.values.heat_gain_index, 1) + ' min per °F-day' + (iv ? ' (' + iv + ')' : '')
+        + (dc.ok && dc.values.heat_gain_index != null ? ', against ' + num(dc.values.heat_gain_index, 1) + ' over whole days: the night-only figure leaves the sun out' : '')
+        + '. From ' + nc.n + ' nights, two hours after sunset to sunrise.'));
+    } else if (dc.ok) cards.append(waitingFor({ message: 'Night-only heat gain: ' + nc.message }, true));
     cards.append(h('p', {}, t.sun_kwh == null ? 'No sun figure yet today.' : 'Sun so far today: ' + num(t.sun_kwh, 2) + ' kWh/m²' + (t.sun_saved_min == null ? '.' : ', which saved about ' + num(t.sun_saved_min, 0) + ' min of heating (same-day effect only: the warmth the sun stores in the house shows up later and is not counted).')));
+
+    summerSun(j);
 
     const p = j.pairs;
     const sum = document.getElementById('sun-pairs-summary');
@@ -967,7 +1095,97 @@
     document.getElementById('hum-comfort').append(h('table', { class: 'table' }, h('thead', {}, h('tr', {}, h('th', {}, ''), h('th', {}, 'Humid (above 60%)'), h('th', {}, 'Dry (below 25%)'), h('th', {}, 'Mean indoor dew point'))), h('tbody', {}, rows)));
   }
 
-  // ---- Cold weather ----------------------------------------------------------------------------------
+  // ---- Hot and cold weather --------------------------------------------------------------------------
+  function hotMarks(j) {
+    const hot = j.hot, marks = [], phys = hot.physical, emp = hot.empirical, d = hot.day;
+    if (phys.ok) marks.push({ temp: phys.values.limit_f, label: 'falls behind in heat', kind: 'hotlimit' });
+    if (emp.ok) marks.push({ temp: emp.values.limit_f, label: phys.ok ? 'behind in heat, measured' : 'falls behind in heat', kind: phys.ok ? 'custom' : 'hotlimit' });
+    // the rail replaces every default of a kind the page sets, so the design high goes with the design low
+    if (hot.design_temp_f != null) marks.push({ temp: hot.design_temp_f, label: 'design high', kind: 'design' });
+    if (d.ok && j.season === 'cooling') marks.push({ temp: d.high_f, label: d.day + '\'s high', kind: 'high' });
+    return marks;
+  }
+
+  function hotPart(hot) {
+    const emp = hot.empirical, phys = hot.physical;
+    const best = phys.ok ? ['thermal model', phys] : emp.ok ? ['measured hours', emp] : null;
+    const answer = document.getElementById('hot-answer');
+    if (best) {
+      const r = best[1], iv = range(r.intervals.limit_f, 0);
+      answer.replaceChildren(h('p', {}, 'Up to about ', ...N(r.values.limit_f, 0, '°F'), '. Hotter than that, the heat pump runs flat out and the house starts to warm.'),
+        h('p', { class: 'more' }, 'From the ' + best[0] + (iv ? ', 90% range ' + iv + ' °F' : '') + ', ', gradeOf(r), '.'
+          + (phys.ok && emp.ok ? ' The measured hours put it at ' + num(emp.values.limit_f, 0) + ' °F.' : '')));
+    } else answer.replaceChildren(waiting((phys.message || emp.message).replace(/\.?$/, '.') + ' The limit is worked out every night from hot days of cooling, so it appears after the first hot spell.'));
+
+    const rows = [];
+    const lim = (label, r, key) => { if (r.ok && r.values[key] != null) { const iv = r.intervals[key]; rows.push(fieldRow(label, r.values[key], '°F', 0, iv && iv[0], iv && iv[1])); } };
+    lim('Limit from the hours lived through (daytime cooling hours, resampled by day)', emp, 'limit_f');
+    lim('Limit from the thermal model (sunny afternoon, daytime gains, usual setting)', phys, 'limit_f');
+    lim('The same with no sun', phys, 'limit_nosun_f');
+    if (hot.design_temp_f != null) rows.push(fieldRow('Design high: hotter than this for only 1% of hours in a typical year', hot.design_temp_f, '°F', 0));
+    const cc = document.getElementById('hot-cards');
+    if (rows.length) cc.append(fieldTable(rows).firstChild.parentNode);
+    if (best && !emp.ok) cc.append(waiting('Measured limit: ' + emp.message));
+    if (best && !phys.ok) cc.append(waiting('Thermal-model limit: ' + phys.message));
+    if (hot.design_temp_f == null) cc.append(waiting('Design high: ' + (hot.design_note || 'no typical year yet')));
+
+    const d = hot.day, box = document.getElementById('hot-day');
+    text('hot-day-ask', 'Will the heat be a problem ' + d.day + '?');
+    if (!d.ok) box.append(waiting(d.message));
+    else {
+      const verdict = hotVerdict(d.high_f, best ? best[1].values.limit_f : null);
+      box.append(h('p', {}, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null, d.day === 'today' ? 'The hottest still to come is ' : 'The forecast high is ', ...N(d.high_f, 0, '°F'), ' around ' + clock(Date.parse(d.at)) + '.'));
+      box.append(d.hold_h != null ? h('p', { class: 'more' }, 'With the cooling off from the ' + num(d.setpoint_f, 0) + ' °F setting, the house would take about ' + num(d.hold_h, 1) + ' h to warm 10 °F at that temperature.')
+        : d.message ? waiting('Hold time: ' + d.message) : h('p', { class: 'more' }, 'With the cooling off the house would not warm 10 °F within 72 hours at that temperature.'));
+    }
+
+    const sc = hot.scatter;
+    text('hot-scatter-note', sc.points.length ? 'Each dot is one daytime hour of cooling (' + sc.points.length + ' shown): the share of the hour the heat pump ran, coloured by the outdoor temperature. The line runs through the busiest 10% of hours' + (sc.line ? ' and reaches 100% at ' + num(sc.line.limit_f, 0) + ' °F.' : '.') : '');
+    if (sc.points.length) {
+      const xs = sc.points.map(p => p[0]), lo = Math.min(...xs), hi = Math.max(...xs);
+      const series = [{ name: 'Hours', type: 'scatter', symbolSize: 5, color: C.action, itemStyle: { opacity: 0.7 }, data: sc.points }];
+      if (sc.line) series.push({ name: 'Busiest 10% of hours', type: 'line', showSymbol: false, color: C.ink, lineStyle: { width: 2 },
+        data: [[lo, sc.line.intercept + sc.line.slope * lo], [hi, sc.line.intercept + sc.line.slope * hi]] });
+      chartIn('hot-scatter').setOption({
+        animation: false, grid: { left: 52, right: 16, top: 36, bottom: 44 }, tooltip: { trigger: 'item' },
+        visualMap: [thermalMap(0, 0)],
+        xAxis: { type: 'value', name: 'outdoor °F', scale: true, nameLocation: 'middle', nameGap: 26 },
+        yAxis: { type: 'value', name: 'share of the hour running', nameTextStyle: { align: 'left' }, min: 0, max: 1.1 }, series,
+      });
+    } else {
+      emptyChart('hot-scatter');
+      document.getElementById('hot-scatter-note').replaceWith(waiting('Not enough data yet: no daytime cooling hours above the balance point in the last 90 days.'));
+    }
+
+    const f = hot.forecast;
+    const fa = document.getElementById('hot-forecast-answer');
+    if (!f.ok) { fa.append(waiting(f.message)); emptyChart('hot-forecast'); return; }
+    const worst = f.days.reduce((a, x) => (x.max_over_f || 0) > (a ? a.max_over_f || 0 : -1) ? x : a, null);
+    const hottest = f.days.reduce((a, x) => !a || x.high_f > a.high_f ? x : a, null);
+    if (worst && worst.max_over_f > 0.5) fa.append(h('p', {}, h('span', { class: 'status-caution' }, 'A shortfall is possible.'), ' On ' + day(worst.date) + ' the house may rise ', ...N(worst.max_over_f, 1, '°F'), ' above the setting.'));
+    else fa.append(h('p', {}, h('span', { class: 'status-ok' }, 'No shortfall expected.'), hottest ? [' The hottest is ' + day(hottest.date) + ', up to ', ...N(hottest.high_f, 0, '°F'), '.'] : null));
+    text('hot-forecast-note', 'Simulated with the thermal model under last week\'s setpoints for the same hours. A shortfall right after the setting is lowered is normal catching up and is not counted.');
+    const pts = key => f.rows.map(r => [wall(r.ts), r[key]]);
+    chartIn('hot-forecast').setOption({
+      animation: false, useUTC: true, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 52, top: 54, bottom: 30 },
+      visualMap: [thermalMap(0, 1)],
+      xAxis: { type: 'time' },
+      yAxis: [{ type: 'value', name: '°F', scale: true }, { type: 'value', name: 'min per hour', min: 0, max: 60, splitLine: { show: false } }],
+      series: [
+        { name: 'Outside', type: 'line', showSymbol: false, color: C.warm, lineStyle: { width: 2 }, data: pts('temp') },
+        { name: 'Indoor (simulated)', type: 'line', showSymbol: false, color: C.ink, data: pts('sim_indoor_f') },
+        { name: 'Setpoint', type: 'line', showSymbol: false, step: 'end', color: C.ink2, lineStyle: { type: 'dashed', width: 1.5 }, data: pts('setpoint_f') },
+        { name: 'Expected runtime', type: 'bar', yAxisIndex: 1, color: rgba(C.action, 0.35), data: pts('expected_min') },
+      ],
+    });
+    const rows2 = f.days.map(x => h('tr', {}, h('td', {}, day(x.date)), h('td', {}, num(x.low_f, 0) + ' to ' + num(x.high_f, 0) + ' °F'),
+      h('td', {}, x.expected_min == null ? '–' : duration(x.expected_min)), h('td', {}, duration(x.sim_min)),
+      h('td', {}, x.max_over_f > 0.5 ? num(x.max_over_f, 1) + ' °F' : 'none')));
+    document.getElementById('hot-days').append(h('table', { class: 'table' },
+      h('thead', {}, h('tr', {}, ...['Day', 'Outside', 'Expected runtime', 'Model runtime', 'Worst above the setting'].map(c => h('th', {}, c)))),
+      h('tbody', {}, rows2)));
+  }
+
   async function pageCold() {
     const j = await api('/api/cold');
     const emp = j.empirical, phys = j.physical;
@@ -985,7 +1203,10 @@
     if (emp.ok) marks.push(phys.ok ? { temp: emp.values.limit_f, label: 'falls behind, measured', kind: 'custom' } : { temp: emp.values.limit_f, label: 'heat pump falls behind', kind: 'coldlimit' });
     if (j.design_temp_f != null) marks.push({ temp: j.design_temp_f, label: 'design low', kind: 'design' });
     if (t.ok) marks.push({ temp: t.low_f, label: 'tonight\'s low', kind: 'low' });
-    rail(marks);
+    rail(marks.concat(j.hot ? hotMarks(j) : []));   // an app not restarted since an update sends no hot half
+    if (j.season === 'cooling') document.getElementById('cold-part').before(document.getElementById('hot-part'));
+    if (j.hot) hotPart(j.hot);
+    else document.getElementById('hot-part').hidden = true;
 
     const rows = [];
     const lim = (label, r, key) => { if (r.ok && r.values[key] != null) { const iv = r.intervals[key]; rows.push(fieldRow(label, r.values[key], '°F', 0, iv && iv[0], iv && iv[1])); } };

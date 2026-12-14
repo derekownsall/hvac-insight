@@ -18,6 +18,8 @@
   const sentence = t => t.charAt(0).toUpperCase() + t.slice(1);
   const loss = (f, basis) => f.heat_loss == null ? sentence(f.why || 'Not known yet.')
     : f.heat_loss.toFixed(1) + ' ' + unit(basis) + ' for each degree-day; heating starts below ' + f.balance_point.toFixed(0) + ' °F outdoors.';
+  const gain = (f, basis) => f.heat_gain == null ? sentence(f.why || 'Not known yet.')
+    : f.heat_gain.toFixed(1) + ' ' + unit(basis) + ' for each degree-day; cooling starts above ' + f.balance_point.toFixed(0) + ' °F outdoors.';
   const field = (label, input) => el('label', {}, label, input);
   const choice = (value, options) => {
     const s = el('select', {}, ...options.map(([v, t]) => el('option', { value: v, textContent: t })));
@@ -47,6 +49,7 @@
       el('span', { className: 'label', textContent: s.name }),
       el('p', { className: 'more', textContent: s.run_hours_week == null ? 'No full day of readings yet.' : s.run_hours_week + ' h running in the last 7 days.' + (s.share == null ? '' : ' About ' + Math.round(s.share * 100) + '% of the total; this share can swing a lot when two units warm the same air.') }),
       el('p', { className: 'more', textContent: 'On its own: ' + loss(s.fit) }),
+      ...(s.cool_fit ? [el('p', { className: 'more', textContent: 'On its own in summer: ' + gain(s.cool_fit) })] : []),
       el('details', {}, el('summary', { textContent: 'Settings' }), ...fields, save, note,
         ...(s.id === 1 ? [el('p', { className: 'more' }, 'Its thermostat is chosen on the ', el('a', { href: '/setup', textContent: 'Setup' }), ' page.')] : [])),
     ];
@@ -65,7 +68,7 @@
         document.cookie = 'system=1; path=/; max-age=31536000; SameSite=Lax';
         location.reload();
       });
-      parts[3].append(field('Upload past readings (CSV)', file), remove);
+      parts[parts.length - 1].append(field('Upload past readings (CSV)', file), remove);   // the Settings box
     }
     return el('div', {}, ...parts);
   }
@@ -78,6 +81,8 @@
       : j.home.basis === 'power' ? 'Added up from each heat pump\'s power monitor, so it is an electricity figure.'
       : j.home.equal_weights ? 'Run times added with every unit counted as the same size. Enter each size in tons to improve this.'
       : 'Run times added, weighted by size. Treat it as rough for variable-speed units.';
+    $('sy-summer').hidden = !j.home_cooling;
+    if (j.home_cooling) $('sy-home-cool').textContent = gain(j.home_cooling, j.home_cooling.basis);
     $('sy-list').replaceChildren(...j.systems.map(card));
     const taken = j.systems.map(s => s.device_mac);
     const free = j.thermostats.filter(t => !taken.includes(t.mac));

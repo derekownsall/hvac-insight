@@ -37,6 +37,17 @@
       <div class="meter-key"><span>0</span><span id="meter-early"></span><span id="meter-full"></span></div>
     </div>
     <p class="details">Minutes of heating it takes for each degree-day colder than the point where heating starts. Lower is a tighter house. More on the <a href="/performance">Performance</a> page.</p>
+    <div id="now-cooling" hidden>
+      <h2 class="ask second">How much heat gets in during summer?</h2>
+      <div id="now-heatgain" class="answer"></div>
+      <div id="cool-meter" class="meter" hidden>
+        <p id="cool-meter-say" class="meter-say"></p>
+        <div id="cool-meter-bar" class="meter-bar" role="progressbar" aria-label="Cooling days recorded" aria-valuemin="0"><i id="cool-meter-fill"></i><b id="cool-meter-mark"></b></div>
+        <div class="meter-key"><span>0</span><span id="cool-meter-early"></span><span id="cool-meter-full"></span></div>
+      </div>
+      <p class="details">Minutes of cooling it takes for each degree-day warmer than the point where cooling starts. Lower is better.</p>
+      <p id="now-coolyear" class="details"></p>
+    </div>
     <div id="now-year">
       <h2 class="ask second">How much heating does a typical year need?</h2>
       <div id="now-normalyear" class="answer"></div>
@@ -45,12 +56,12 @@
 
   <div class="side">
     <section>
-      <h2 class="ask">Will tonight be a problem?</h2>
+      <h2 id="now-cold-ask" class="ask">Will tonight be a problem?</h2>
       <div class="answer"><p id="now-cold"></p><p id="now-cold-sub" class="more"></p></div>
-      <p class="details">Details on the <a href="/cold">Cold weather</a> page.</p>
+      <p class="details">Details on the <a href="/cold">Hot and cold weather</a> page.</p>
     </section>
     <section id="now-sun-card" hidden>
-      <h2 class="ask">How much did the sun help today?</h2>
+      <h2 id="now-sun-ask" class="ask">How much did the sun help today?</h2>
       <div class="details"><p id="now-sun"></p><p id="now-sun-sub"></p></div>
     </section>
     <section class="linkline">

@@ -2,7 +2,8 @@
 
 ``GET /api/rail`` returns ``{"markers": [{"temp", "label", "kind"}, ...]}``: the outdoor temperature now, the
 heating balance point (latest ``cp_heat``), the cold limit (latest ``cold_limit_phys``, else ``cold_limit_emp``),
-the typical-year 99% design temperature and tonight's forecast low. A balance point from an early estimate (few days,
+the typical-year 99% design temperature and tonight's forecast low. For heat: the hot limit (``hot_limit_phys``,
+else ``hot_limit_emp``), the design high and, in cooling weather, today's (or tomorrow's) high. A balance point from an early estimate (few days,
 ``details.early``) carries ``"approx": true``. Anything not known yet is left out, and a
 part that fails is left out too (the rail is on every page, so it never turns a page into an error).
 Read-only: nothing here touches the thermostat or the network.
@@ -18,7 +19,7 @@ import pandas as pd
 from fastapi import APIRouter, Request
 
 from hvac import config
-from hvac.analysis import coldlimit, engine
+from hvac.analysis import coldlimit, engine, hotlimit
 from hvac.web.app import db_session, get_tz, now_utc, register_router
 
 log = logging.getLogger(__name__)
@@ -64,6 +65,23 @@ def build_rail(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
                 return v
         return None
 
+    def hot_limit():
+        best = hotlimit.best_limit(conn)
+        return _num(best["limit_f"]) if best else None
+
+    def today_high():
+        if not hotlimit.cooling_weather(conn, now):
+            return None
+        hot = hotlimit.hot_day(conn, now, get_tz(conn).key, None)
+        return (_num(hot.get("high_f")), False, hot["day"] + "'s high") if hot.get("ok") else None
+
+    def design_high():
+        try:
+            normals = json.loads(config.get_setting(conn, "normals_json") or "null")
+        except ValueError:
+            return None
+        return _num(normals.get("design_temp_1")) if isinstance(normals, dict) else None
+
     def balance():
         r = engine.latest(conn, "cp_heat")
         if r is None or not r.ok:
@@ -77,6 +95,9 @@ def build_rail(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
         ("coldlimit", "heat pump falls behind", limit),
         ("design", "design low", lambda: _design(conn)),
         ("low", "tonight's low", tonight),
+        ("hotlimit", "falls behind in heat", hot_limit),
+        ("design", "design high", design_high),
+        ("high", "today's high", today_high),
     ]
     markers = []
     for kind, label, get in parts:
@@ -86,7 +107,9 @@ def build_rail(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
             log.exception("rail marker %s failed", kind)
             continue
         approx = False
-        if isinstance(temp, tuple):
+        if isinstance(temp, tuple) and len(temp) == 3:   # the part names its own label
+            temp, approx, label = temp
+        elif isinstance(temp, tuple):
             temp, approx = temp
         if temp is not None:
             marker = {"temp": round(temp, 1), "label": label, "kind": kind}

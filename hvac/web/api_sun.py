@@ -3,7 +3,9 @@
 ``GET /api/sun`` returns the latest stored ``solar``, ``sun_pairs`` and ``cp_heat_night`` results (values with
 intervals and a grade, or the reason they refused) with the pieces the charts need: the walls (compass key,
 current front/back/left/right label, aperture with interval), the day pairs, the hourly runtime profiles of
-clear and overcast days and the afternoon overshoot, and today's sun so far with the runtime it saved.
+clear and overcast days and the afternoon overshoot, and today's sun so far with the runtime it saved. The same pair
+figures for cooling days come from ``sun_pairs_cool`` (``pairs_cool``, ``cool_*``), with ``cooling_seen`` (has the heat
+pump ever cooled) and ``added_today_min`` (cooling today's sun added).
 Labels follow the ``house_front_bearing`` setting as it is now, not as it was when the result was stored.
 Read-only: nothing here touches the thermostat or the network.
 """
@@ -51,6 +53,9 @@ def build_sun(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
     kwh = solar.sun_so_far_kwh(conn, tz, now)
     ok = sol is not None and sol.ok
     pd_ = pairs.details if pairs is not None and pairs.ok else {}
+    cool_pairs = engine.latest(conn, solar.SUN_PAIRS_COOL)
+    cd = cool_pairs.details if cool_pairs is not None and cool_pairs.ok else {}
+    cooled = conn.execute("SELECT 1 FROM day WHERE json_extract(data_json, '$.runtime_cool_min') > 0 LIMIT 1").fetchone()
     return {
         "tz": tz.key,
         "front_bearing": bearing,
@@ -63,7 +68,15 @@ def build_sun(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
         "pair_rows": pd_.get("pairs", []),
         "profile": {"clear": pd_.get("hourly_profile_clear"), "cloudy": pd_.get("hourly_profile_cloudy")},
         "overshoot_f": pd_.get("overshoot_f"),
+        "cooling_seen": cooled is not None,
+        "pairs_cool": render_result(cool_pairs),
+        "cool_pair_rows": cd.get("pairs", []),
+        "cool_profile": {"clear": cd.get("hourly_profile_clear"), "cloudy": cd.get("hourly_profile_cloudy")},
+        "cool_overshoot_f": cd.get("overshoot_f"),
+        "added_today_min": solar.sun_added_min(engine.latest(conn, "cp_cool"), kwh),
         "night": render_result(night),
+        "night_cool": render_result(engine.latest(conn, "cp_cool_night")),
+        "all_day_cool": render_result(engine.latest(conn, "cp_cool")),
         "all_day": render_result(heat),
         "today": {"sun_kwh": kwh, "sun_saved_min": solar.sun_saved_min(heat, kwh)},
     }

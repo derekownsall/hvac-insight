@@ -47,7 +47,7 @@ def canned_fit(structure="1R1C", cov_scale=0.02):
         params[g] = 0.0
     for a in rc_model.SUN_PARAMS:
         params[a] = 0.0
-    cov = np.zeros((17, 17))
+    cov = np.zeros((len(rc_model.PARAM_NAMES),) * 2)
     cov[rc_model.P["k_ua"], rc_model.P["k_ua"]] = (cov_scale * params["k_ua"]) ** 2
     cov[rc_model.P["q0"], rc_model.P["q0"]] = (cov_scale * params["q0"]) ** 2
     nan = float("nan")
@@ -428,3 +428,241 @@ def test_measured_refuses_an_early_baseline():
     res = setbacks.measured(days, ev, early, tz=TZ)
     assert not res.ok and res.grade == "insufficient"
     assert "early estimate" in res.refusal and "12" in res.refusal and "21" in res.refusal
+
+
+# ================================================================================== cooling: a setback raises the setpoint
+def cool_rows(points):
+    """points: (ts, indoor, cool_sp, preset, mode) -> samples frame (the heating setpoint stays at 62)."""
+    stamps, rows = [], []
+    for ts, indoor, sp, preset, mode in points:
+        stamps.append(int(pd.Timestamp(ts, tz="UTC").timestamp()))
+        rows.append((indoor, 50.0, mode, 62.0, sp, 0, 0, False, False, preset, False, "test", None))
+    return samples_frame(stamps, rows)
+
+
+def cool_events(points, gaps=None):
+    return setbacks.detect_events(cool_rows(points), gaps, mode="cool")
+
+
+def test_detect_cooling_events_and_recovery():
+    day = "2027-07-05"
+    points = [(f"{day}T12:00", 74, 74.0, 1, 2), (f"{day}T13:00", 74, 78.0, 4, 2), (f"{day}T14:00", 75, 80.0, 4, 2),
+              (f"{day}T21:00", 80, 74.0, 1, 2), (f"{day}T22:00", 77, 74.0, 1, 2), (f"{day}T23:30", 74, 74.0, 1, 2)]
+    ev = cool_events(points)
+    assert len(ev) == 1  # a stepwise rise is one event, to the highest level
+    row = ev.iloc[0]
+    assert (row["from_sp"], row["to_sp"], row["restored_sp"], row["preset_id"]) == (74.0, 80.0, 74.0, 4)
+    assert row["start"] == pd.Timestamp(f"{day}T13:00", tz="UTC") and row["end"] == pd.Timestamp(f"{day}T21:00", tz="UTC")
+    assert row["recovery_end"] == pd.Timestamp(f"{day}T23:30", tz="UTC")
+    assert row["recovery_rate_f_per_h"] == pytest.approx((80 - 74) / 2.5)  # degrees pulled down per hour
+    # the same samples hold no heating setback, and the default mode is still heating
+    assert len(setbacks.detect_events(cool_rows(points))) == 0
+    gap = pd.DataFrame({"start": pd.to_datetime([f"{day}T16:00"], utc=True), "end": pd.to_datetime([f"{day}T17:00"], utc=True), "cause": ["cloud"]})
+    assert len(cool_events(points, gap)) == 0
+
+
+@pytest.mark.parametrize("points", [
+    [("2027-07-05T12:00", 74, 74.0, 1, 2), ("2027-07-05T13:00", 74, 75.0, 4, 2), ("2027-07-05T21:00", 75, 74.0, 1, 2)],   # 1 F
+    [("2027-07-05T12:00", 74, 74.0, 1, 2), ("2027-07-05T13:00", 74, 79.0, 4, 2), ("2027-07-05T13:30", 75, 74.0, 1, 2)],   # 30 min
+    [("2027-07-05T12:00", 74, 80.0, 1, 2), ("2027-07-05T13:00", 74, 74.0, 4, 2), ("2027-07-05T21:00", 74, 80.0, 1, 2)],   # a lowering
+    [("2027-07-05T12:00", 74, 74.0, 1, 2), ("2027-07-05T13:00", 74, 80.0, 4, 2), ("2027-07-05T15:00", 78, 80.0, 4, 0),
+     ("2027-07-05T21:00", 80, 74.0, 1, 2)],                                                                                # mode off
+])
+def test_detect_cooling_non_events(points):
+    assert len(cool_events(points)) == 0
+
+
+def canned_cool_fit():
+    f = canned_fit()
+    f.params["q0"] = -5.0
+    f.cov[rc_model.P["q0"], rc_model.P["q0"]] = 0.1**2
+    f.mode = "cool"
+    return f
+
+
+def daytime(idx):
+    """80 F from 13:00 to 21:00 UTC every day, else 74."""
+    hour = idx.hour.to_numpy()
+    return np.where((hour >= 13) & (hour < 21), 80.0, 74.0)
+
+
+def cool_inputs(n_days=4, temp=84.0):
+    x = canned_inputs(n_days, temp=temp, start="2027-07-05T00:00", sp_schedule=daytime)
+    x.mode = "cool"
+    return x
+
+
+def three_cool_events():
+    return event_frame([(f"2027-07-0{d}T13:00", f"2027-07-0{d}T21:00", 74.0, 80.0, 4) for d in (6, 7, 8)])
+
+
+def test_simulated_cooling_setback_saves():
+    res = setbacks.simulated(canned_cool_fit(), cool_inputs(), three_cool_events(), tz=TZ, n_draws=20, mode="cool")
+    assert res.ok and res.kind == "setback_simulated_cool" and res.n == 3, res.refusal
+    pct = res.values["pct:all:all"]
+    lo, hi = res.intervals["pct:all:all"]
+    assert -80 < pct < 0 and lo <= hi < 0 and lo - 1 <= pct <= hi + 1   # the 5-minute switching makes the draws lumpy
+    assert res.details["bands"] == ["<70", "70–75", "75–80", "≥80"]
+    assert res.values["pct:4:≥80"] == pytest.approx(pct)
+
+
+def test_simulated_cooling_uses_the_recorded_moisture():
+    """A muggy day removes less heat per minute, so the same events come out differently."""
+    fit = canned_cool_fit()
+    fit.params["q_w"], fit.w_ref = 0.3, 10.0
+    dry, muggy = cool_inputs(), cool_inputs()
+    dry.out_w, muggy.out_w = np.full(len(dry), 10.0), np.full(len(muggy), 18.0)
+    runs = [setbacks.simulated(fit, x, three_cool_events(), tz=TZ, n_draws=0, mode="cool").values["pct:all:all"] for x in (dry, muggy)]
+    assert runs[0] != pytest.approx(runs[1]) and all(v < 0 for v in runs)
+
+
+def test_simulated_cooling_refusals():
+    none = setbacks.simulated(canned_cool_fit(), cool_inputs(), three_cool_events().iloc[0:0], tz=TZ, mode="cool")
+    assert not none.ok and none.kind == "setback_simulated_cool" and "cooling setpoint rise" in none.refusal
+    wrong = setbacks.simulated(canned_fit(), cool_inputs(), three_cool_events(), tz=TZ, mode="cool")
+    assert not wrong.ok and "cooling-mode" in wrong.refusal and wrong.refusal.startswith(setbacks.NOT_ABOUT_DATA)
+
+
+def cool_cp_model():
+    return AnalysisResult(kind="cp_cool", ok=True, n=60, grade="B",
+                          values={"b0": 0.0, "heat_gain_index": 20.0, "balance_point": 65.0}, details={"terms": []})
+
+
+def cool_day_frame(n=60, effect_pct=-12.0, setback_every=2, seed=0):
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2027-07-05", periods=n, freq="D", name="date")
+    out = rng.uniform(75.5, 79.5, n)
+    sb = (np.arange(n) % setback_every) == 0
+    actual = 20.0 * (out - 65.0) * (1 + 0.03 * rng.standard_normal(n)) * np.where(sb, 1 + effect_pct / 100, 1.0)
+    days = pd.DataFrame({"season": "cooling", "excluded_reason": pd.Series([None] * n, dtype="object", index=dates),
+                         "out_mean": out, "runtime_cool_min": actual, "runtime_heat_min": 0.0}, index=dates)
+    ev = event_frame([
+        (pd.Timestamp(d, tz=TZ).tz_convert("UTC") + pd.Timedelta(hours=9), pd.Timestamp(d, tz=TZ).tz_convert("UTC") + pd.Timedelta(hours=17), 74.0, 80.0, 4)
+        for d in dates[sb]
+    ])
+    return days, ev
+
+
+def test_measured_cooling_finds_the_effect():
+    days, ev = cool_day_frame()
+    res = setbacks.measured(days, ev, cool_cp_model(), tz=TZ, n_boot=200, mode="cool")
+    assert res.ok and res.kind == "setback_measured_cool" and res.n == 60, res.refusal
+    pct = res.values["pct:all:75–80"]
+    assert pct == pytest.approx(-12.0, abs=2.5) and res.intervals["pct:all:75–80"][1] < 0
+    rows = {(r["preset"], r["band"]): r for r in res.details["rows"]}
+    assert rows[("all", "<70")]["ok"] is False and "at least 5" in rows[("all", "<70")]["refusal"]
+    # the heating analysis of the same days finds nothing: they are cooling days
+    assert not setbacks.measured(days, ev, cp_model(), tz=TZ).ok
+
+
+def test_measured_cooling_refusals():
+    days, ev = cool_day_frame(20, setback_every=1)
+    res = setbacks.measured(days, ev, cool_cp_model(), tz=TZ, mode="cool")
+    assert not res.ok and "every cooling day" in res.refusal and res.refusal.startswith(setbacks.NOT_ABOUT_DATA)
+    none = setbacks.measured(days, ev.iloc[0:0], cool_cp_model(), tz=TZ, mode="cool")
+    assert not none.ok and "cooling setpoint rise" in none.refusal
+    early = cool_cp_model()
+    early.n, early.details = 12, {"terms": [], "early": True}
+    assert "early estimate" in setbacks.measured(days, ev, early, tz=TZ, mode="cool").refusal
+    winter = setbacks.measured(days.assign(season="heating"), ev, cool_cp_model(), tz=TZ, mode="cool")
+    assert not winter.ok and winter.refusal == "no usable cooling days in the window yet"
+
+
+# ---- cooling through the engine, API and page ---------------------------------------------------------------
+COOL_START = "2027-07-05"
+COOL_T0 = datetime(2027, 7, 5, tzinfo=timezone.utc)
+
+
+class _Sim:
+    def __init__(self, samples):
+        self.samples = samples
+
+
+def cooling_house(wx, days):
+    """A one-node house with an air conditioner: the cooling setpoint goes from 74 to 80 F, 13:00-21:00 UTC, every 4th day."""
+    minutes = pd.date_range(pd.Timestamp(COOL_START, tz="UTC"), periods=days * 1440, freq="1min")
+    to = wx["temp"].reindex(wx.index.union(minutes)).interpolate(method="time").bfill().reindex(minutes).to_numpy()
+    day = (minutes - minutes[0]) // pd.Timedelta(days=1)
+    sp = np.where((np.asarray(day) % 4 == 1) & (minutes.hour >= 13) & (minutes.hour < 21), 80.0, 74.0)
+    ti, on, last, toggled, stamps, rows = 74.0, False, None, 0, [], []
+    for i, ts in enumerate(minutes):
+        was = on
+        if on and ti <= sp[i] - 0.5:
+            on = False
+        elif not on and ti >= sp[i] + 0.5:
+            on = True
+        secs = int(ts.timestamp())
+        if i == 0 or on != was:
+            toggled = secs
+        key = (float(np.floor(ti + 0.5)), on, float(sp[i]))
+        if key != last or i == len(minutes) - 1:
+            last = key
+            stamps.append(secs)
+            rows.append((key[0], 50.0, 2, 62.0, key[2], int(on), int(on), on, False, 1, False, "synth", toggled))
+        ti += (0.1 * (to[i] - ti) + 0.4 - (5.0 if on else 0.0)) / 60
+    return _Sim(samples_frame(stamps, rows))
+
+
+def canned_rc_cool(inp):
+    f = canned_cool_fit()
+    values = {n: v for n, v in f.params.items() if n != "log_qproc"}
+    values["tau_h"] = 10.0
+    return AnalysisResult(kind="rc_cool", ok=True, n=30, values=values, details={"structure": "1R1C"},
+                          intervals={"k_ua": (0.095, 0.105), "q0": (-5.2, -4.8)})
+
+
+@pytest.fixture(scope="module")
+def db_cooling(tmp_path_factory):
+    path = tmp_path_factory.mktemp("sbc") / "hvac.sqlite3"
+    days = 60
+    conn = db.connect(path)
+    patch = pytest.MonkeyPatch()
+    try:
+        wx = synth.make_weather(days, COOL_START, seed=2, mean_f=80, swing_f=12, noise_f=6.0)
+        synth.write_to_db(conn, cooling_house(wx, days), wx)
+        patch.setitem(engine.ANALYSES, "rc_cool", canned_rc_cool)
+        engine.run_nightly(conn, COOL_T0 + timedelta(days=days))
+    finally:
+        patch.undo()
+        conn.close()
+    return path
+
+
+def test_engine_and_api_cooling(db_cooling):
+    for kind in ("setback_measured_cool", "setback_simulated_cool"):
+        assert kind in engine.ANALYSES and engine._SPECS[kind].window_days == 120
+    conn = db.connect(db_cooling)
+    try:
+        sim = engine.latest(conn, "setback_simulated_cool")
+        meas = engine.latest(conn, "setback_measured_cool")
+        heat = engine.latest(conn, "setback_simulated")
+    finally:
+        conn.close()
+    assert sim is not None and sim.ok, sim.refusal
+    assert sim.values["pct:all:all"] < 0 and sim.details["events_used"] >= 10
+    assert meas is not None and meas.ok, meas.refusal
+    assert meas.values["pct:all:all"] < 0
+    assert not heat.ok
+    c = make_client(db_cooling, FakeCollector(), now=COOL_T0 + timedelta(days=60))
+    r = c.get("/api/setbacks")
+    assert r.status_code == 200 and "NaN" not in r.text
+    j = r.json()
+    assert j["seen"] == {"heat": False, "cool": True} and j["table"] == []
+    assert j["cooling"]["simulated"]["ok"] is True and j["cooling"]["measured"]["ok"] is True
+    e = j["events"][0]
+    assert e["mode"] == "cool" and e["from_sp"] == 74.0 and e["to_sp"] == 80.0 and e["recovery_min"] > 0 and e["recovery_rate_f_per_h"] > 0
+    assert {t["band"] for t in j["cooling"]["table"]} == {"all", "<70", "70–75", "75–80", "≥80"}
+    page = c.get("/setbacks")
+    assert page.status_code == 200 and "raising the cooling setpoint" in page.text
+
+
+def test_api_without_cooling_data(db_setbacks, tmp_path):
+    j = make_client(db_setbacks, FakeCollector(), now=T0 + timedelta(days=60)).get("/api/setbacks").json()
+    assert j["seen"] == {"heat": True, "cool": False} and j["cooling"]["table"] == []
+    assert all(e["mode"] == "heat" for e in j["events"])
+    for key in ("measured", "simulated"):
+        assert j["cooling"][key]["ok"] is False and j["cooling"][key]["message"].startswith("not enough data")
+    path = tmp_path / "e.sqlite3"
+    db.connect(path).close()
+    j = make_client(path, FakeCollector()).get("/api/setbacks").json()
+    assert j["seen"] == {"heat": False, "cool": False} and j["cooling"]["table"] == []

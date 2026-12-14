@@ -117,7 +117,7 @@
 
   function reason(r, key) {
     const d = r.details || {};
-    return d[key + '_reason'] || ((key.startsWith('cooling') || key.startsWith('summer')) ? d.cooling_reason : null) || 'not available';
+    return d[key + '_reason'] || ((key.startsWith('cooling') || key.startsWith('summer')) ? d.cooling_reason : d.heating_reason) || 'not available';
   }
 
   // one plain sentence per result; the key number is set large
@@ -133,9 +133,10 @@
       out.push(h('p', { class: 'waiting' }, 'No heating estimate: ' + reason(r, 'heating_hours_base') + '.'));
     }
     const cb = v.cooling_hours_base, cn = v.cooling_hours_new, cp = v.cooling_change_pct;
-    out.push(ok(cb) && ok(cn)
-      ? h('p', {}, 'Cooling would run about ', ...pctPhrase(r, 'cooling_change_pct'), ': ' + num(cn, 0) + ' hours a year instead of ' + num(cb, 0) + '.')
-      : h('p', { class: 'waiting' }, 'No cooling estimate: ' + reason(r, 'cooling_hours_base') + '.'));
+    if (ok(cb) && ok(cn)) {
+      out.push(h('p', {}, 'Cooling would run about ', ...pctPhrase(r, 'cooling_change_pct'), ': ' + num(cn, 0) + ' hours a year instead of ' + num(cb, 0) + '.'));
+      if (window.Costs) out.push(window.Costs.line(cn - cb, 'cool'));
+    } else out.push(h('p', { class: 'waiting' }, 'No cooling estimate: ' + reason(r, 'cooling_hours_base') + '.'));
     const lb = v.cold_limit_base, ln = v.cold_limit_new;
     if (ok(lb) && ok(ln)) {
       const same = Math.abs(ln - lb) < 0.5;
@@ -264,6 +265,8 @@
     const status = document.getElementById('wi-status');
     if (!info.ready) {
       status.append(h('p', { class: 'waiting' }, cap(info.message || 'not enough data yet') + '. The changes below can be set now and run once it is ready.'));
+    } else if (!info.has_heating_model) {
+      status.append(h('p', { class: 'waiting' }, cap(info.heating_message || 'there is no heating thermal model yet') + '. Only cooling results will be shown.'));
     } else if (!info.has_cooling_model) {
       status.append(h('p', { class: 'waiting' }, 'There is no cooling thermal model yet, so cooling results will not be shown until a summer of data has been fitted.'));
     }

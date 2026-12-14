@@ -27,14 +27,16 @@ from hvac.analysis import rc_model as rc
 from hvac.analysis.frames import load_days, secs
 from hvac.analysis.stats import AnalysisResult, _clean
 from hvac.weather.store import load_weather
+from hvac.analysis import cooling
 from hvac.web.app import db_session, epoch_ms, get_tz, now_utc, register_router, render_page, render_result
 
 router = APIRouter()
 
 SCATTER_DAYS = 90
+COOLING_DAYS = 3 * 366   # three summers to compare
 MAX_FIELDS = 4
 FIT_LINE_POINTS = 40
-_ORDER = ("cp_heat", "cp_cool", "cp_5p", "rc_heat", "rc_cool", "cp_heat_night", "normal_year")
+_ORDER = ("cp_heat", "cp_cool", "cp_5p", "rc_heat", "rc_cool", "cp_heat_night", "cp_cool_night", "normal_year")
 
 # kind -> (card title, [(value key, label, unit, digits)]); the first field is also the trend value.
 _SPEC: dict[str, tuple[str, list[tuple[str, str, str, int]]]] = {
@@ -49,6 +51,7 @@ _SPEC: dict[str, tuple[str, list[tuple[str, str, str, int]]]] = {
         ("balance_point", "Balance point", "°F", 1),
         ("wind_coef", "Wind effect", "min per mph·°F-day/24", 2),
         ("sun_coef", "Sun effect", "min per kWh/m²", 1),
+        ("humidity_coef", "Humidity effect", "min per g/kg of moisture in the outside air", 1),
     ]),
     "cp_5p": ("Whole-year baseline", [
         ("heat_slope", "Heating slope", "min per °F-day", 1),
@@ -61,9 +64,35 @@ _SPEC: dict[str, tuple[str, list[tuple[str, str, str, int]]]] = {
         ("cooling_hours", "Cooling run time in a typical year", "hours", 0),
         ("full_capacity_share", "Share of the year at full capacity", "of 8760 h", 3),
         ("heating_hours_rc", "Heating run time, thermal model", "hours", 0),
+        ("cooling_hours_rc", "Cooling run time, thermal model", "hours", 0),
     ]),
 }
-_TITLES = {"rc_heat": "Thermal model (heating)", "rc_cool": "Thermal model (cooling)", "cp_heat_night": "Night-time heating baseline", "normal_year": "Normal year"}
+_TITLES = {
+    "rc_heat": "Thermal model (heating)", "rc_cool": "Thermal model (cooling)",
+    "cp_heat_night": "Night-time heating baseline", "cp_cool_night": "Night-time cooling baseline",
+    "air_exchange": "Air leakage from humidity", "moisture_summer": "Summer moisture", "solar": "Sun through the windows",
+    "sun_pairs": "Sunny and overcast days compared (heating)", "sun_pairs_cool": "Sunny and overcast days compared (cooling)",
+    "setback_measured": "Turning the heat down, measured", "setback_simulated": "Turning the heat down, thermal model",
+    "setback_measured_cool": "Turning the cooling up, measured", "setback_simulated_cool": "Turning the cooling up, thermal model",
+    "expected": "Expected daily run time", "equipment": "Heat pump condition",
+    "cold_limit_emp": "Cold limit, measured", "cold_limit_phys": "Cold limit, thermal model",
+    "hot_limit_emp": "Hot limit, measured", "hot_limit_phys": "Hot limit, thermal model",
+    "power": "Power monitor",
+}
+# plain names for the values of the analyses that have no card of their own above
+_LABELS = {
+    "heat_loss_index": "Heat-loss index", "heat_gain_index": "Heat-gain index", "balance_point": "Balance point",
+    "b0_per_hour": "Run time that does not depend on the weather", "limit_f": "Outdoor limit", "intercept": "Line at 0 °F",
+    "slope_per_f": "Change in running share per °F", "n_hours": "Hours used", "cool_short_cycles_per_day": "Short cooling runs a day",
+    "short_cycles_per_day": "Short heating runs a day", "cool_long_mild_runs": "Long cooling runs in mild weather",
+    "long_mild_runs": "Long heating runs in mild weather", "defrost_cycles": "Defrosts", "defrost_share_pct": "Share of run time defrosting",
+    "alarms_recent": "Recent warnings", "train_days": "Days learned from", "band_lo_min": "Usual range, low",
+    "band_hi_min": "Usual range, high", "flagged_days": "Unusual days", "indoor_w": "Indoor moisture",
+    "outdoor_w": "Outdoor moisture", "w_difference": "Indoor minus outdoor moisture", "indoor_rh_mean": "Indoor humidity",
+    "sun_coef": "Sun effect", "sun_coef_heat": "Sun effect on heating", "sun_coef_cool": "Sun effect on cooling",
+    "runtime_diff_min": "Difference in run time a day", "clear_runtime_min": "Run time on sunny days",
+    "cloudy_runtime_min": "Run time on overcast days", "sun_diff_kwh": "Difference in sunshine",
+}
 _TERM_COL = {"wind": "wind_mean", "sun": "sun_kwh", "snow": "snow_depth_mean", "setpoint": "setpoint_mean"}
 _SNOW_DEPTH_M = 0.01  # same threshold the model uses for "snow on the ground"
 
@@ -82,11 +111,12 @@ def _fields(kind: str, result: AnalysisResult | None) -> list[dict]:
         specs = _SPEC[kind][1]
     else:
         keys = [k for k, v in (result.values if result is not None and result.ok else {}).items() if v is not None]
-        specs = [(k, k.replace("_", " "), "", 2) for k in keys[:MAX_FIELDS]]
+        specs = [(k, _LABELS.get(k, k.replace("_", " ")), "", 2) for k in keys[:MAX_FIELDS]]
     return [{"key": k, "label": label, "unit": unit, "digits": digits} for k, label, unit, digits in specs]
 
 
-def _title(kind: str) -> str:
+def title(kind: str) -> str:
+    """An analysis's name in plain words (used here and on the Health page)."""
     return _SPEC[kind][0] if kind in _SPEC else _TITLES.get(kind, kind.replace("_", " "))
 
 
@@ -286,8 +316,10 @@ def _fit_line(kind: str, result: AnalysisResult | None, days: pd.DataFrame) -> d
         ys = ys + v["snow_coef"] * (float((snow > _SNOW_DEPTH_M).mean()) if len(snow) else 0.0)
     if "setpoint" in terms and v.get("setpoint_coef") is not None:
         ys = ys + v["setpoint_coef"] * (mean("setpoint_mean") - float(result.details.get("setpoint_ref", 0.0)))
+    if "humidity" in terms and v.get("humidity_coef") is not None and math.isfinite(mean("out_w")):
+        ys = ys + v["humidity_coef"] * (mean("out_w") - float(result.details.get("humidity_ref", 0.0)))
     points = [[round(float(x), 1), round(float(y), 1)] for x, y in zip(xs, ys) if math.isfinite(y)]
-    return {"kind": kind, "season": season, "label": _title(kind), "points": points}
+    return {"kind": kind, "season": season, "label": title(kind), "points": points}
 
 
 # ---- trends ----------------------------------------------------------------------------------------
@@ -339,7 +371,7 @@ def build_performance(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
     for kind in _kinds():
         result = engine.latest(conn, kind)
         fields = _fields(kind, result)
-        card = {"kind": kind, "title": _title(kind), "fields": fields, "result": render_result(result)}
+        card = {"kind": kind, "title": title(kind), "fields": fields, "result": render_result(result)}
         if kind in _RC_KINDS:
             card["rc"] = _rc_block(result)
         cards.append(card)
@@ -349,7 +381,9 @@ def build_performance(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
         line = _fit_line(kind, result, days)
         if line is not None:
             fit_lines.append(line)
-    return {"tz": tz.key, "cards": cards, "scatter": {"days": _scatter_days(days), "fit_lines": fit_lines}, "trends": trends,
+    per_gkg = cooling.humidity_cost([r for _start, _end, r in engine.history(conn, "cp_cool")])
+    summers = cooling.monthly(load_days(conn, now - pd.Timedelta(days=COOLING_DAYS), now), per_gkg)
+    return {"tz": tz.key, "cards": cards, "cooling": summers, "scatter": {"days": _scatter_days(days), "fit_lines": fit_lines}, "trends": trends,
             "trend_info": trend_info}
 
 

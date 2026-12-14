@@ -56,13 +56,14 @@
   // the answer: one sentence from whichever signs exist
   function status(j) {
     const r = j.result;
-    if (!r.ok) return [h('p', { class: 'waiting' }, cap(r.message || 'not enough data yet') + '. The checks fill in as heating days, setbacks and thermal-model fits accumulate.')];
+    if (!r.ok) return [h('p', { class: 'waiting' }, cap(r.message || 'not enough data yet') + '. The checks fill in as heating or cooling days, setbacks and thermal-model fits accumulate.')];
     const v = r.values;
     const change = (p, what) => !ok(p) ? null : Math.abs(p) < 3 ? what + ' is about the same as at the start'
       : what + ' is ' + num(Math.abs(p), 0) + '% ' + (p < 0 ? 'lower' : 'higher') + ' than at the start';
-    const parts = [change(v.recovery_change_pct, 'recovery after setbacks'), change(v.q17_change_pct, 'delivery at 17 °F')].filter(Boolean);
+    const parts = [change(v.recovery_change_pct, 'recovery after setbacks'), change(v.q17_change_pct, 'delivery at 17 °F'),
+      change(v.cool_recovery_change_pct, 'cooling back down after a raised setting'), change(v.cool_q95_change_pct, 'cooling at 95 °F')].filter(Boolean);
     const out = [];
-    const drop = [v.recovery_change_pct, v.q17_change_pct].some(p => ok(p) && p <= -10);
+    const drop = [v.recovery_change_pct, v.q17_change_pct, v.cool_recovery_change_pct, v.cool_q95_change_pct].some(p => ok(p) && p <= -10);
     if (parts.length) {
       out.push(h('p', { class: 'answer' }, (drop ? 'Possibly not: ' : 'Yes, as far as the data shows: ') + parts.join(', and ') + ' (grade ' + r.grade + ', ' + r.n + ' points).'));
     } else {
@@ -75,6 +76,12 @@
       facts.push(h('li', {}, 'Delivery at 17 °F: ' + num(v.q17_latest, 2) + ' (relative)' + (iv ? ', range ' + num(iv[0], 2) + ' to ' + num(iv[1], 2) : '') + '.'));
     }
     if (ok(v.short_cycles_per_day)) facts.push(h('li', {}, 'About ' + num(v.short_cycles_per_day, 1) + ' short cycles a day.'));
+    if (ok(v.cool_recovery_latest)) facts.push(h('li', {}, 'Latest cooling week: the house cooled back down ', span('num', num(v.cool_recovery_latest, 2)), span('unit', ' °F an hour'), ' at 85 °F outdoors.'));
+    if (ok(v.cool_q95_latest)) {
+      const iv = r.intervals.cool_q95_latest;
+      facts.push(h('li', {}, 'Cooling at 95 °F: ' + num(v.cool_q95_latest, 2) + ' (relative)' + (iv ? ', range ' + num(iv[0], 2) + ' to ' + num(iv[1], 2) : '') + '.'));
+    }
+    if (ok(v.cool_short_cycles_per_day)) facts.push(h('li', {}, 'About ' + num(v.cool_short_cycles_per_day, 1) + ' short cooling cycles a day.'));
     if (facts.length) out.push(h('ul', { class: 'tool-list' }, facts));
     return out;
   }
@@ -85,59 +92,74 @@
     if (!j.alarms.length) { box.append(h('p', { class: 'status-ok' }, 'No change alarms.')); return; }
     box.append(...j.alarms.map(a => h('p', { class: a.direction === 'down' ? 'status-caution' : '' },
       cap(j.series_labels[a.series] || a.series) + ': a ' + (a.direction === 'down' ? 'drop' : 'rise') + ' around ' + day(a.date) + ' (' + a.method.toUpperCase() + '), noticed ' + day(a.detected) + '.' +
-      (a.direction === 'down' ? ' Check the filter and the outdoor coil.' : ' A rise is shown for information only; it is never sent as an alert.'))));
+      (a.direction !== 'down' ? ' A rise is shown for information only; it is never sent as an alert.'
+        : a.series.startsWith('cool_') ? ' Check the filter and both coils.' : ' Check the filter and the outdoor coil.'))));
   }
 
-  function recovery(j) {
-    const box = document.getElementById('eq-recovery');
-    if (!j.recovery.length) { waiting(box, j.refusals.recovery || 'no weekly recovery index yet'); return; }
-    const rows = j.recovery, at = d => (rows.find(r => r.week === d) || {}).index;
+  // one season's data and wording; the three checks below draw either
+  const seasons = j => ({
+    heat: {
+      id: 'eq-', series: '', data: j, refOut: '30 °F', none: 'heating', short: 'heating',
+      temps: [['q_at_17', 'At 17 °F', 'cold'], ['q_at_47', 'At 47 °F', 'warm']], mild: 'above 45 °F',
+    },
+    cool: {
+      id: 'eq-cool-', series: 'cool_', data: j.cooling, refOut: '85 °F', none: 'cooling', short: 'cooling',
+      temps: [['q_at_82', 'At 82 °F', 'action'], ['q_at_95', 'At 95 °F', 'warm']], mild: 'below 80 °F',
+    },
+  });
+  const hasData = d => d.recovery.length > 0 || d.capacity.length > 0 || !!(d.cycle_health && d.cycle_health.cycles);
+
+  function recovery(j, s) {
+    const box = document.getElementById(s.id + 'recovery'), data = s.data.recovery, key = s.series + 'recovery';
+    if (!data.length) { waiting(box, j.refusals[key] || 'no weekly recovery index yet'); return; }
+    const rows = data, at = d => (rows.find(r => r.week === d) || {}).index;
     chart(box, {
       animation: false, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 16, bottom: 28 },
       xAxis: { type: 'time' }, yAxis: { type: 'value', scale: true, name: '°F/h' },
       series: [
         { name: 'low', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, data: rows.map(r => [r.week, r.lo]) },
         { name: 'interval', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, areaStyle: { opacity: 0.15, color: C.action }, data: rows.map(r => [r.week, r.lo != null && r.hi != null ? r.hi - r.lo : null]) },
-        { name: 'Recovery at 30 °F', type: 'line', data: rows.map(r => [r.week, r.index]), itemStyle: { color: C.action }, lineStyle: { color: C.action },
-          markLine: markLines(j.markers), markPoint: { symbol: 'pin', itemStyle: { color: C.problem }, data: alarmPoints(j.alarms, 'recovery', at) } },
+        { name: 'Recovery at ' + s.refOut, type: 'line', data: rows.map(r => [r.week, r.index]), itemStyle: { color: C.action }, lineStyle: { color: C.action },
+          markLine: markLines(j.markers), markPoint: { symbol: 'pin', itemStyle: { color: C.problem }, data: alarmPoints(j.alarms, key, at) } },
       ],
-    }, 'Weekly recovery speed after setbacks, °F per hour at 30 °F');
-    if (j.refusals.recovery_trend) box.append(h('p', { class: 'details' }, 'Change detection: ' + j.refusals.recovery_trend + '.'));
+    }, 'Weekly ' + s.short + ' recovery speed after setbacks, °F per hour at ' + s.refOut);
+    if (j.refusals[key + '_trend']) box.append(h('p', { class: 'details' }, 'Change detection: ' + j.refusals[key + '_trend'] + '.'));
   }
 
-  function capacity(j) {
-    const box = document.getElementById('eq-capacity');
-    if (!j.capacity.length) { waiting(box, j.refusals.capacity || 'the thermal model has no fitted window yet'); return; }
-    const rows = j.capacity, band = (k, color) => [
+  function capacity(j, s) {
+    const box = document.getElementById(s.id + 'capacity'), key = s.series + 'capacity';
+    if (!s.data.capacity.length) { waiting(box, j.refusals[key] || 'the thermal model has no fitted window yet'); return; }
+    const [[a, aName, aColor], [b, bName, bColor]] = s.temps;
+    const rows = s.data.capacity, band = (k, color) => [
       { name: k + ' low', type: 'line', stack: k, symbol: 'none', lineStyle: { opacity: 0 }, data: rows.map(r => [r.t, r[k + '_lo']]) },
       { name: k + ' range', type: 'line', stack: k, symbol: 'none', lineStyle: { opacity: 0 }, areaStyle: { opacity: 0.12, color }, data: rows.map(r => [r.t, r[k + '_lo'] != null && r[k + '_hi'] != null ? r[k + '_hi'] - r[k + '_lo'] : null]) },
     ];
     chart(box, {
-      animation: false, tooltip: { trigger: 'axis' }, legend: { data: ['At 17 °F', 'At 47 °F'], top: 0 }, grid: { left: 52, right: 16, top: 30, bottom: 28 },
+      animation: false, tooltip: { trigger: 'axis' }, legend: { data: [aName, bName], top: 0 }, grid: { left: 52, right: 16, top: 30, bottom: 28 },
       xAxis: { type: 'time' }, yAxis: { type: 'value', scale: true, name: '°F/h' },
-      series: [...band('q_at_17', C.cold), ...band('q_at_47', C.warm),
-        { name: 'At 17 °F', type: 'line', data: rows.map(r => [r.t, r.q_at_17]), itemStyle: { color: C.cold }, lineStyle: { color: C.cold } },
-        { name: 'At 47 °F', type: 'line', data: rows.map(r => [r.t, r.q_at_47]), itemStyle: { color: C.warm }, lineStyle: { color: C.warm }, markLine: markLines(j.markers) }],
-    }, 'Heat-pump delivery at 17 and 47 °F per thermal-model window');
+      series: [...band(a, C[aColor]), ...band(b, C[bColor]),
+        { name: aName, type: 'line', data: rows.map(r => [r.t, r[a]]), itemStyle: { color: C[aColor] }, lineStyle: { color: C[aColor] } },
+        { name: bName, type: 'line', data: rows.map(r => [r.t, r[b]]), itemStyle: { color: C[bColor] }, lineStyle: { color: C[bColor] }, markLine: markLines(j.markers) }],
+    }, 'Heat-pump ' + s.short + ' output ' + aName.toLowerCase() + ' and ' + bName.toLowerCase() + ' per thermal-model window');
     if (rows.some(r => r.anchored)) {
       const last = rows[rows.length - 1];
       box.append(h('p', { class: 'details' }, 'Tied to the rated capacities, the newest window gives about ' + num(last.btuh_at_17, 0) + ' BTU/h at 17 °F and ' + num(last.btuh_at_47, 0) + ' BTU/h at 47 °F. That scaling assumes the heat pump meets its rating in long cold runs, so it cannot show a loss by itself.'));
     }
-    if (j.refusals.capacity_trend) box.append(h('p', { class: 'details' }, 'Change detection: ' + j.refusals.capacity_trend + '.'));
+    if (j.refusals[key + '_trend']) box.append(h('p', { class: 'details' }, 'Change detection: ' + j.refusals[key + '_trend'] + '.'));
   }
 
-  function cycles(j) {
-    const box = document.getElementById('eq-cycles'), c = j.cycle_health;
-    if (!c || !c.cycles) { waiting(box, j.refusals.cycles || 'no complete heating cycles yet'); return; }
+  function cycles(j, s) {
+    const box = document.getElementById(s.id + 'cycles'), c = s.data.cycle_health;
+    if (!c || !c.cycles) { waiting(box, j.refusals[s.series + 'cycles'] || 'no complete ' + s.none + ' cycles yet'); return; }
     box.append(h('p', { class: 'answer' }, span('num', num(c.short_per_day, 1)), ' short cycles a day (under ' + num(c.short_threshold_min, 0) + ' minutes): '
-      + c.short_cycles + ' of ' + c.cycles + ' heating cycles on ' + c.days + ' days. ' + c.long_mild_runs + ' ran over 2 hours with the outdoor temperature above 45 °F.'));
+      + c.short_cycles + ' of ' + c.cycles + ' ' + s.short + ' cycles on ' + c.days + ' days. ' + c.long_mild_runs + ' ran over 2 hours with the outdoor temperature ' + s.mild + '.'));
     const days = Object.entries(c.short_by_day);
     if (days.length > 1 && days.some(([, n]) => n > 0)) {
       chart(box, {
         animation: false, tooltip: { trigger: 'axis' }, grid: { left: 40, right: 16, top: 16, bottom: 28 },
         xAxis: { type: 'time' }, yAxis: { type: 'value', name: 'short cycles', minInterval: 1 },
         series: [{ name: 'Short cycles a day', type: 'bar', data: days, itemStyle: { color: C.ink2 }, markLine: markLines(j.markers) }],
-      }, 'Short heating cycles per day');
+      }, 'Short ' + s.short + ' cycles per day');
     }
     box.append(h('div', { class: 'table-scroll details' }, h('table', { class: 'table' },
       h('caption', {}, 'Cycle length by outdoor temperature, minutes'),
@@ -157,7 +179,15 @@
     if (!r.ok) throw new Error('the equipment checks could not be read (HTTP ' + r.status + ')');
     const j = await r.json();
     document.getElementById('eq-status').replaceChildren(...status(j));
-    alarms(j); recovery(j); capacity(j); cycles(j); defrost(j);
+    alarms(j);
+    const { heat, cool } = seasons(j);
+    const cooling = hasData(cool.data), heating = hasData(j) || !cooling;
+    // sections are un-hidden before drawing: a chart needs a visible box to take its size from
+    document.getElementById('eq-heating').hidden = !heating;
+    document.getElementById('eq-cooling').hidden = !cooling;
+    document.getElementById('eq-no-cooling').hidden = cooling;
+    if (heating) { recovery(j, heat); capacity(j, heat); cycles(j, heat); defrost(j); }
+    if (cooling) { recovery(j, cool); capacity(j, cool); cycles(j, cool); }
   }
   window.addEventListener('load', () => main().catch(err => {
     document.getElementById('eq-status').replaceChildren(h('p', { class: 'status-problem' }, 'This page could not load: ' + err.message + '. Reload the page to try again.'));

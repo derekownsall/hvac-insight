@@ -125,6 +125,7 @@ class _Year:
         if not self.ok:
             return
         self.to, self.wind, self.sun = x["to"], x["wind"], x["sun"]
+        self.out_w = x["out_w"]
         self.index = pd.date_range(typical.index[0], periods=len(typical) * _STEPS_PER_HOUR, freq="5min")
         self.period = rc._period_of(self.index, tz)
         self.days = np.asarray(self.index.tz_convert(tz).tz_localize(None).normalize())
@@ -133,7 +134,8 @@ class _Year:
         """(run hours over the year, the busiest local day's run hours)."""
         sp = np.full(len(self.to), float(setpoint))
         start = float(setpoint) - fit.params["c_off"]
-        sim = rc.simulate(fit, self.to, self.wind, self.sun, self.period, sp, (start, start), mode, index=self.index, substeps=1)
+        sim = rc.simulate(fit, self.to, self.wind, self.sun, self.period, sp, (start, start), mode, index=self.index, substeps=1,
+                          out_w=self.out_w)
         hours = sim.run * rc.DT_H
         daily = pd.Series(hours).groupby(self.days).sum()
         return float(hours.sum()), float(daily.max())
@@ -157,7 +159,7 @@ def whatif(
 ) -> AnalysisResult:
     """Simulate the typical year with and without ``changes`` (fractions, see ``PRESETS``) at ``setpoints``
     (``heat_sp``, ``cool_sp``, ``tz``, optionally ``design_temp_f``). Kind ``whatif``, computed on demand."""
-    if fit_heat is None:
+    if fit_heat is None and fit_cool is None:
         return AnalysisResult.refuse(KIND, "the what-if planner needs the fitted heating thermal model (rc_heat), which has not been fitted yet")
     if typical_year is None or len(typical_year) < MIN_TYPICAL_HOURS or "temp" not in typical_year.columns:
         return AnalysisResult.refuse(KIND, "there is no typical weather year yet; run `python -m hvac weather normals` to build it")
@@ -176,7 +178,7 @@ def whatif(
         design = float(np.nanpercentile(typical_year["temp"].to_numpy(dtype="float64"), 1))
     n_draws = max(int(n_draws), 0)
 
-    models = [("heating", fit_heat, "heat", heat_sp)]
+    models = [("heating", fit_heat, "heat", heat_sp)] if fit_heat is not None else []
     if fit_cool is not None:
         models.append(("cooling", fit_cool, "cool", cool_sp))
     draws = {label: _draws(f, n_draws, seed + i) for i, (label, f, _m, _s) in enumerate(models)}
@@ -209,6 +211,13 @@ def whatif(
         for key in ("cooling_hours_base", "cooling_hours_new", "cooling_change_pct", "summer_peak_runtime_base", "summer_peak_runtime_new"):
             values[key] = None
 
+    if fit_heat is None:   # cooling only: everything below, and the heating hours, come from the heating model
+        details["heating_reason"] = "there is no usable heating thermal model (rc_heat), so heating, the cold limit and the hold time are not simulated"
+        for key in ("heating_hours_base", "heating_hours_new", "heating_change_pct", "cold_limit_base", "cold_limit_new", "hold_time_base",
+                    "hold_time_new"):
+            values[key] = None
+        return _finish(fit_cool, "cooling", changes, values, intervals, details, n_draws)
+
     # physical cold limit and hold time (heating fit)
     base_fit, new_fit = _apply(fit_heat, fit_heat.theta(), {}), _apply(fit_heat, fit_heat.theta(), changes)
     for tag, f in (("base", base_fit), ("new", new_fit)):
@@ -232,10 +241,15 @@ def whatif(
         if iv is not None:
             intervals[key] = iv
 
-    no_effect = [n for n, f in changes.items() if f != 0 and fit_heat.params.get(n, 0.0) == 0.0]
+    return _finish(fit_heat, "heating", changes, values, intervals, details, n_draws)
+
+
+def _finish(fit: rc.RCFit, label: str, changes: dict, values: dict, intervals: dict, details: dict, n_draws: int) -> AnalysisResult:
+    """The result, with the notes and grade taken from ``fit`` (the heating model, else the cooling one)."""
+    no_effect = [n for n, f in changes.items() if f != 0 and fit.params.get(n, 0.0) == 0.0]
     if no_effect:
-        details["no_effect"] = [f"{n}: the fitted heating model has none of it (0), so changing it by a fraction does nothing" for n in no_effect]
-    details["note"] = _NOTE.format(n=n_draws, how=_NOTE_FULL if _has_correlations(fit_heat) else _NOTE_DIAG)
-    width = intervals.get("heating_change_pct")
+        details["no_effect"] = [f"{n}: the fitted {label} model has none of it (0), so changing it by a fraction does nothing" for n in no_effect]
+    details["note"] = _NOTE.format(n=n_draws, how=_NOTE_FULL if _has_correlations(fit) else _NOTE_DIAG)
+    width = intervals.get(f"{label}_change_pct")
     grade = "insufficient" if width is None else ("B" if width[1] - width[0] <= 5.0 else "C")
-    return AnalysisResult(kind=KIND, ok=True, n=int(fit_heat.n_obs), grade=grade, values=values, intervals=intervals, details=details)
+    return AnalysisResult(kind=KIND, ok=True, n=int(fit.n_obs), grade=grade, values=values, intervals=intervals, details=details)

@@ -3,7 +3,7 @@
 The fitted change-point models (``cp_heat`` / ``cp_cool``) are evaluated on the stored typical
 meteorological year (``load_typical_year``, 8760 UTC rows stamped 2001). The year is cut into *local*
 days (`tz` setting) with the same daily columns ``build_days`` makes (``out_mean``, ``wind_mean``,
-``sun_kwh``, ``snow_depth_mean``); the first partial local day (the hours of 1 January UTC that still
+``sun_kwh``, ``snow_depth_mean``, ``out_w``); the first partial local day (the hours of 1 January UTC that still
 belong to 31 December local) is joined to the last one, so the year has exactly 365 days of 24 hours
 (23/25-hour DST days keep their real length). The setpoint is held at the median of the window the
 model was fitted on (``details["setpoint_ref"]``).
@@ -26,16 +26,21 @@ kept carry no share.
 
 Intervals come from the bootstrap draws the change-point fits keep (``details["bootstrap_params"]``:
 every draw's coefficients including the balance point, season rule applied per draw).
-``heating_hours_rc`` is the independent physical estimate: the stored thermal model (``rc_heat``)
-simulated through the typical year under a thermostat at the window's median heating setpoint for
-each hour of the day; it has no interval.
+``heating_hours_rc`` and ``cooling_hours_rc`` are the independent physical estimates: the stored thermal model (``rc_heat``
+/ ``rc_cool``) simulated through the typical year under a thermostat at the window's median setpoint of that mode for
+each hour of the day (cooling with the typical year's outdoor moisture); they have no interval.
 
 Early change-point estimates (5-20 days, ``details["early"]``) are not rated: a whole year extrapolated from a few days of
 a provisional fit would be a number nobody should act on. An early heating baseline is a refusal that says so; an early
 cooling baseline leaves the cooling hours out with ``details["cooling_note"]``.
 
+Each half stands on its own: when the heating hours cannot be given (no usable heating baseline, as in a home with
+only summer data so far) but the cooling hours can, the rating is ``ok`` with the heating values ``None`` and the
+reason in ``details["heating_note"]``; ``n`` and the grade are then the cooling baseline's.
+
 Refusals are human-readable and never raise: no typical year (run ``python -m hvac weather normals``),
-no usable heating model, or a typical year without the weather inputs the model needs.
+neither baseline usable, or a typical year without the weather inputs the models need. When nothing can be rated the
+reason given is the heating one.
 """
 from __future__ import annotations
 
@@ -48,6 +53,7 @@ import numpy as np
 import pandas as pd
 
 from hvac.analysis import changepoint, rc_model as rc
+from hvac.analysis.humidity import moisture_gkg
 from hvac.analysis.stats import AnalysisResult, interval
 from hvac.weather.typical_year import load_typical_year
 
@@ -69,6 +75,14 @@ _HOURLY_STEPS = 12        # 5-minute steps per hour
 
 
 # ---------------------------------------------------------------------------------- the typical year as days
+def _outdoor_moisture(typical: pd.DataFrame) -> np.ndarray:
+    """g/kg for each row of the typical year; NaN without temperature or humidity."""
+    def col(name: str) -> np.ndarray:
+        return typical[name].to_numpy(dtype="float64") if name in typical.columns else np.full(len(typical), np.nan)
+
+    return moisture_gkg(col("temp"), col("rh"), col("pressure"))
+
+
 def typical_days(typical: pd.DataFrame, tz: str) -> pd.DataFrame:
     """Daily frame of the typical year with the weather columns of ``build_days`` (naive local dates in 2001,
     365 rows). Hours that fall on the previous local year's last day are counted with 31 December."""
@@ -87,6 +101,7 @@ def typical_days(typical: pd.DataFrame, tz: str) -> pd.DataFrame:
         "out_mean": agg("temp", "mean"), "wind_mean": agg("wind", "mean"),
         "sun_kwh": agg("ghi", "sum", 1 / 1000), "snow_depth_mean": agg("snow_depth", "mean"),
     })
+    out["out_w"] = pd.Series(_outdoor_moisture(typical), index=typical.index).groupby(dates).mean()
     out.index.name = "date"
     return out
 
@@ -173,21 +188,21 @@ def _model_hours(days: pd.DataFrame, result: AnalysisResult, kind: str) -> tuple
 
 
 # ---------------------------------------------------------------------------------- physical (RC) estimate
-def _stored_rc_heat(inp: EngineInput) -> AnalysisResult | None:
-    """The newest stored ``rc_heat`` result whose window ended no later than this window."""
+def _stored_rc(inp: EngineInput, mode: str) -> AnalysisResult | None:
+    """The newest stored ``rc_heat`` / ``rc_cool`` result whose window ended no later than this window."""
     from hvac.analysis import engine  # local: engine imports this module's registration lazily
 
-    for _start, end, result in reversed(engine.history(inp.conn, "rc_heat")):
+    for _start, end, result in reversed(engine.history(inp.conn, f"rc_{mode}")):
         if not pd.isna(end) and end <= pd.Timestamp(inp.end).tz_convert("UTC") and result.ok:
             return result
     return None
 
 
-def _hourly_setpoints(hours: pd.DataFrame, tz: str) -> np.ndarray | None:
-    """Median heating setpoint of each local hour of the day over the window (gaps filled with the overall median)."""
-    if hours is None or len(hours) == 0 or "heat_sp" not in hours.columns:
+def _hourly_setpoints(hours: pd.DataFrame, tz: str, column: str = "heat_sp") -> np.ndarray | None:
+    """Median setpoint (``column``) of each local hour of the day over the window (gaps filled with the overall median)."""
+    if hours is None or len(hours) == 0 or column not in hours.columns:
         return None
-    sp = pd.to_numeric(hours["heat_sp"], errors="coerce")
+    sp = pd.to_numeric(hours[column], errors="coerce")
     sp = sp[sp.notna()]
     if sp.empty:
         return None
@@ -214,90 +229,116 @@ def _five_minute(typical: pd.DataFrame) -> dict[str, np.ndarray] | None:
     sun = np.column_stack([
         np.nan_to_num(typical[c].to_numpy(dtype="float64") if c in typical.columns else np.zeros(n))[ahead] for c in cols
     ])
-    return {"to": to, "wind": wind, "sun": sun}
+    moisture = _outdoor_moisture(typical)
+    wet = np.isfinite(moisture)
+    out_w = np.interp(steps, hour[wet], moisture[wet]) if wet.sum() >= n * 0.9 else None
+    return {"to": to, "wind": wind, "sun": sun, "out_w": out_w}
 
 
-def _rc_hours(inp: EngineInput, typical: pd.DataFrame, tz: str) -> tuple[float | None, str | None]:
-    """(hours, None) from the thermal model, or (None, why not)."""
-    stored = _stored_rc_heat(inp)
+def _rc_hours(inp: EngineInput, typical: pd.DataFrame, tz: str, mode: str = "heat") -> tuple[float | None, str | None]:
+    """(hours, None) from the thermal model of ``mode`` ("heat" or "cool"), or (None, why not)."""
+    word = "heating" if mode == "heat" else "cooling"
+    stored = _stored_rc(inp, mode)
     if stored is None:
-        return None, "the heating thermal model (rc_heat) has not been fitted yet"
-    fit = rc.fit_from_result(stored, "heat")
+        return None, f"the {word} thermal model (rc_{mode}) has not been fitted yet"
+    fit = rc.fit_from_result(stored, mode)
     if fit is None:
         return None, "the stored thermal model has no usable parameters"
-    by_hour = _hourly_setpoints(inp.hours, tz)
+    by_hour = _hourly_setpoints(inp.hours, tz, f"{mode}_sp")
     if by_hour is None:
-        return None, "no heating setpoint is known in this window"
+        return None, f"no {word} setpoint is known in this window"
     x = _five_minute(typical)
     if x is None:
         return None, "the typical year has no usable temperatures"
     index = pd.date_range(typical.index[0], periods=len(typical) * _HOURLY_STEPS, freq="5min")
     setpoint = by_hour[index.tz_convert(tz).hour.to_numpy()]
     period = rc._period_of(index, tz)
-    sim = rc.simulate(fit, x["to"], x["wind"], x["sun"], period, setpoint, (float(setpoint[0]), float(setpoint[0])), "heat", index=index)
+    sim = rc.simulate(fit, x["to"], x["wind"], x["sun"], period, setpoint, (float(setpoint[0]), float(setpoint[0])), mode, index=index,
+                      out_w=x["out_w"])
     return float(sim.runtime_min_per_hour.sum() / 60.0), None
 
 
 # ---------------------------------------------------------------------------------- the rating
 def rate(
-    heat: AnalysisResult,
+    heat: AnalysisResult | None,
     cool: AnalysisResult | None,
     typical: pd.DataFrame,
     tz: str,
     heating_hours_rc: float | None = None,
     rc_note: str | None = None,
+    cooling_hours_rc: float | None = None,
+    cooling_rc_note: str | None = None,
 ) -> AnalysisResult:
-    """Normal-year rating from fitted ``cp_heat`` (and optionally ``cp_cool``) results; see the module note."""
+    """Normal-year rating from fitted ``cp_heat`` and/or ``cp_cool`` results; see the module note."""
+    heat_why: str | None = None   # why there are no heating hours; the whole refusal when there are no cooling ones
     if _is_early(heat):
-        return AnalysisResult.refuse(KIND, f"the normal-year rating needs a full heating baseline: {_early_note(heat, 'heating')}", n=heat.n)
-    if not _usable_model(heat):
+        heat_why = f"the normal-year rating needs a full heating baseline: {_early_note(heat, 'heating')}"
+    elif not _usable_model(heat):
         why = (heat.refusal if heat is not None and not heat.ok else None) or "the heating baseline has not been fitted"
-        return AnalysisResult.refuse(KIND, f"the normal-year rating needs a fitted heating baseline first: {why}", n=getattr(heat, "n", 0))
+        heat_why = f"the normal-year rating needs a fitted heating baseline first: {why}"
+
+    def refuse(reason: str) -> AnalysisResult:
+        return AnalysisResult.refuse(KIND, reason, n=getattr(heat, "n", 0))
+
+    if heat_why and not _usable_model(cool):
+        return refuse(heat_why)
     if len(typical) == 0:
-        return AnalysisResult.refuse(KIND, "there is no typical weather year yet; run `python -m hvac weather normals` to build it")
+        return refuse("there is no typical weather year yet; run `python -m hvac weather normals` to build it")
     days = typical_days(typical, tz)
     if days["out_mean"].notna().sum() < 0.9 * len(days):
-        return AnalysisResult.refuse(KIND, "the stored typical year has too few temperatures; run `python -m hvac weather normals` again")
+        return refuse("the stored typical year has too few temperatures; run `python -m hvac weather normals` again")
 
-    hours, band, info = _model_hours(days, heat, "cp_heat")
-    if info["season_days"] and info["filled_days"] > MAX_FILLED_SHARE * info["season_days"]:
-        return AnalysisResult.refuse(
-            KIND, f"the typical year lacks wind, sun or snow values on {info['filled_days']} of its {info['season_days']} heating days, which the heating model needs",
-            n=heat.n)
-    share = info["extrapolated_share"]
-    if share is not None and share > REFUSE_SHARE:
-        return AnalysisResult.refuse(
-            KIND, f"{100 * share:.0f}% of a typical year's heating degree-days fall on days more than {EXTRAPOLATION_MARGIN_F:.0f} F colder than "
-                  f"the coldest day the heating baseline was fitted on ({float(heat.details['out_min']):.0f} F daily mean); the rating would be "
-                  "mostly an extrapolation. It will be given once the baseline window includes colder weather", n=heat.n)
-    grade = heat.grade
-    if share is not None and share > GRADE_DOWN_SHARE and grade in _GRADE_STEPS:
-        grade = _GRADE_STEPS[min(_GRADE_STEPS.index(grade) + 1, len(_GRADE_STEPS) - 1)]
+    hours = band = share = None
+    info: dict = {}
+    if not heat_why:
+        hours, band, info = _model_hours(days, heat, "cp_heat")
+        share = info["extrapolated_share"]
+        if info["season_days"] and info["filled_days"] > MAX_FILLED_SHARE * info["season_days"]:
+            heat_why = (f"the typical year lacks wind, sun or snow values on {info['filled_days']} of its {info['season_days']} "
+                        "heating days, which the heating model needs")
+        elif share is not None and share > REFUSE_SHARE:
+            heat_why = (f"{100 * share:.0f}% of a typical year's heating degree-days fall on days more than "
+                        f"{EXTRAPOLATION_MARGIN_F:.0f} F colder than the coldest day the heating baseline was fitted on "
+                        f"({float(heat.details['out_min']):.0f} F daily mean); the rating would be mostly an extrapolation. It will "
+                        "be given once the baseline window includes colder weather")
+        if heat_why:
+            hours = band = share = None
+
     values: dict[str, float | None] = {
-        "heating_hours": hours, "cooling_hours": None, "full_capacity_share": hours / HOURS_PER_YEAR, "heating_hours_rc": heating_hours_rc,
-        "heating_extrapolated_share": share,
+        "heating_hours": hours, "cooling_hours": None, "full_capacity_share": None if hours is None else hours / HOURS_PER_YEAR,
+        "heating_hours_rc": heating_hours_rc, "cooling_hours_rc": cooling_hours_rc, "heating_extrapolated_share": share,
     }
     intervals: dict[str, tuple[float, float]] = {}
     if band is not None:
         intervals["heating_hours"] = band
         intervals["full_capacity_share"] = (band[0] / HOURS_PER_YEAR, band[1] / HOURS_PER_YEAR)
     details: dict = {
-        "typical_days": int(len(days)), "heating": info, "heating_balance_point": heat.values["balance_point"],
-        "setpoint_basis": "median setpoint of the window the baseline was fitted on",
+        "typical_days": int(len(days)),
         "season_rule": "heating model on days below its balance point, cooling model on days above its own; each day's prediction clipped at 0",
-        "heating_first_day": heat.details.get("first_day"), "heating_last_day": heat.details.get("last_day"),
-        "days_over_24h": int((_season_minutes(days, heat.values, heat.details, "cp_heat")[0] > MINUTES_PER_DAY).sum()),
     }
+    if not heat_why:
+        details.update({
+            "heating": info, "heating_balance_point": heat.values["balance_point"],
+            "setpoint_basis": "median setpoint of the window the baseline was fitted on",
+            "heating_first_day": heat.details.get("first_day"), "heating_last_day": heat.details.get("last_day"),
+            "days_over_24h": int((_season_minutes(days, heat.values, heat.details, "cp_heat")[0] > MINUTES_PER_DAY).sum()),
+        })
     if rc_note:
         details["rc_note"] = rc_note
+    if cooling_rc_note:
+        details["cooling_rc_note"] = cooling_rc_note
     if share is not None and share > GRADE_DOWN_SHARE:
         details["extrapolation_note"] = (f"{100 * share:.0f}% of the typical year's heating degree-days are on days colder than the baseline window saw; "
                                          "the straight-line baseline likely underestimates those days, so the grade is one step lower")
+    c_share = None
     if _usable_model(cool):
         c_hours, c_band, c_info = _model_hours(days, cool, "cp_cool")
         details["cooling"] = c_info
         c_share = c_info["extrapolated_share"]
-        if c_share is not None and c_share > REFUSE_SHARE:
+        if c_info["season_days"] and c_info["filled_days"] > MAX_FILLED_SHARE * c_info["season_days"]:
+            details["cooling_note"] = (f"the typical year lacks wind, sun or humidity values on {c_info['filled_days']} of its "
+                                       f"{c_info['season_days']} cooling days, which the cooling model needs")
+        elif c_share is not None and c_share > REFUSE_SHARE:
             details["cooling_note"] = (f"{100 * c_share:.0f}% of the typical year's cooling degree-days fall on days hotter than the cooling "
                                        "baseline was fitted on, so no cooling hours are given")
         else:
@@ -307,8 +348,18 @@ def rate(
     else:
         details["cooling_note"] = (_early_note(cool, "cooling") if _is_early(cool) else None) or \
             (cool.refusal if cool is not None and not cool.ok else None) or "the cooling baseline has not been fitted"
+    if heat_why:
+        if values["cooling_hours"] is None:
+            return refuse(heat_why)
+        details["heating_note"] = heat_why
+        source, stepped, n = cool, c_share, cool.n
+    else:
+        source, stepped, n = heat, share, heat.n
+    grade = source.grade
+    if stepped is not None and stepped > GRADE_DOWN_SHARE and grade in _GRADE_STEPS:
+        grade = _GRADE_STEPS[min(_GRADE_STEPS.index(grade) + 1, len(_GRADE_STEPS) - 1)]
     return AnalysisResult(
-        kind=KIND, ok=True, n=heat.n, grade=grade, values=values, intervals=intervals,
+        kind=KIND, ok=True, n=n, grade=grade, values=values, intervals=intervals,
         metrics={}, details=json.loads(json.dumps(details)),
     )
 
@@ -321,12 +372,14 @@ def normal_year(inp: EngineInput) -> AnalysisResult:
     if len(typical) == 0:
         return AnalysisResult.refuse(KIND, "there is no typical weather year yet; run `python -m hvac weather normals` to build it")
     heat = changepoint.fit_heating(inp.days)
-    if not heat.ok:
-        return AnalysisResult.refuse(KIND, f"the normal-year rating needs a fitted heating baseline first: {heat.refusal}", n=heat.n)
     cool = changepoint.fit_cooling(inp.days)
-    try:
-        rc_hours, note = _rc_hours(inp, typical, tz)
-    except Exception:  # the physical estimate is a bonus: never lose the rating over it
-        log.exception("normal-year thermal-model simulation failed")
-        rc_hours, note = None, "the thermal-model simulation failed unexpectedly; see the log"
-    return rate(heat, cool, typical, tz, rc_hours, note)
+    if not heat.ok and not _usable_model(cool):
+        return rate(heat, cool, typical, tz)   # refused: nothing to simulate
+    simulated: dict[str, tuple[float | None, str | None]] = {}
+    for mode in ("heat", "cool"):
+        try:
+            simulated[mode] = _rc_hours(inp, typical, tz, mode)
+        except Exception:  # the physical estimate is a bonus: never lose the rating over it
+            log.exception("normal-year thermal-model simulation failed (%s)", mode)
+            simulated[mode] = None, "the thermal-model simulation failed unexpectedly; see the log"
+    return rate(heat, cool, typical, tz, *simulated["heat"], *simulated["cool"])

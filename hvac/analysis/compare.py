@@ -1,6 +1,6 @@
 """Before/after comparison: did a home improvement (insulation, air sealing, ...) help? (spec 6.x, Task 24)
 
-``compare(conn, before, after)`` is computed on demand (it is not an engine analysis) from two local-date
+``compare(conn, before, after, season="heating"|"cooling")`` is computed on demand (it is not an engine analysis) from two local-date
 ranges ``(first_day, last_day)``, both inclusive. ``compare_log_entry(conn, log_id)`` picks them around a house-log
 entry: up to ``days_each_side`` days ending the day before the entry, and as many starting the day after it.
 
@@ -52,6 +52,15 @@ Days with ``excluded_reason`` (coverage, an accepted tag, a configuration change
 change (presets, equipment settings) anywhere inside either period is a refusal: the house and the controls changed
 together and the effect cannot be told apart. Refusals never raise; each carries a human-readable reason.
 
+**Cooling** (``season="cooling"``) is the same four views on the cooling side: cooling days and ``runtime_cool_min``,
+``changepoint.fit_cooling``, ``rc_cool`` simulated under its own thermostat at the recorded cool setpoints, and the
+cooling hours of the typical year (``values.normal_year_cooling_hours_change``). Three differences, all in the direction
+of saying less: the thermal-model windows are the ``RC_MAX_DAYS`` ending at the last usable cooling day before and
+starting at the first one after (a period given by dates may begin or end months from any cooling); the typical-year
+change from the change-point models is left out, with a note, when the typical year is mostly hotter than a fit saw or
+lacks a value the fit needs; and a caveat says so when the outdoor air was clearly muggier or drier in one period, which
+the figure shown does not account for. ``seasons_to_compare`` says which season(s) two periods can be compared for.
+
 Nothing here talks to the thermostat or the weather service.
 """
 from __future__ import annotations
@@ -60,7 +69,7 @@ import inspect
 import logging
 import math
 import sqlite3
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
 import numpy as np
@@ -89,6 +98,8 @@ REFUSE_FEW_DAYS = "needs at least 14 usable days before and after"
 REFUSE_GRADE = "the before model's grade is C or worse"
 REFUSE_EARLY = ("the {period} period has only {n} usable heating days: enough for an early estimate of its heating model, "
                 f"not for a comparison, which needs the full model ({changepoint.MIN_DAYS} days)")
+REFUSE_EARLY_COOL = ("the {period} period has only {n} usable cooling days: enough for an early estimate of its cooling model, "
+                     f"not for a comparison, which needs the full model ({changepoint.MIN_DAYS} days)")
 REFUSE_CONFIG = "a thermostat configuration change happened inside the comparison window"
 REFUSE_ORDER = "the before period must end before the after period starts"
 
@@ -101,6 +112,40 @@ _LABEL = {
 }
 MATERIAL_PCT = 5.0            # a change smaller than this is not worth a sentence even when its interval excludes 0
 _CORE = ("k_inf", "k_ua")     # always mentioned in the headline, even when unchanged
+DEW_SHIFT_F = 3.0             # cooling: mean outdoor dew points this far apart are worth a caveat
+MIN_RUN_DAYS = 5              # a season is compared when the heat pump ran for it on at least this many before days
+
+
+@dataclass(frozen=True)
+class Season:
+    name: str      # "heating" / "cooling", the day table's season
+    mode: str      # "heat" / "cool", the thermostat mode and the thermal model's
+
+    @property
+    def runtime(self) -> str:
+        return f"runtime_{self.mode}_min"
+
+    @property
+    def cp_kind(self) -> str:
+        return f"cp_{self.mode}"
+
+    @property
+    def rc_kind(self) -> str:
+        return f"rc_{self.mode}"
+
+    @property
+    def slope(self) -> str:
+        return "heat_loss_index" if self.mode == "heat" else "heat_gain_index"
+
+    def fit(self, days: pd.DataFrame) -> AnalysisResult:
+        return changepoint.fit_heating(days) if self.mode == "heat" else changepoint.fit_cooling(days)
+
+    def refuse_early(self, period: str, n: int) -> str:
+        return (REFUSE_EARLY if self.mode == "heat" else REFUSE_EARLY_COOL).format(period=period, n=n)
+
+
+SEASONS = {"heating": Season("heating", "heat"), "cooling": Season("cooling", "cool")}
+HEATING, COOLING = SEASONS["heating"], SEASONS["cooling"]
 
 
 # ---------------------------------------------------------------------------------- dates
@@ -145,10 +190,10 @@ def _refusal(reason: str, n: int = 0, **details) -> AnalysisResult:
 
 
 # ---------------------------------------------------------------------------------- physical (thermal model)
-def _rc_fit(conn: sqlite3.Connection, tz: str, first: date, last: date, settings: dict[str, str]) -> AnalysisResult:
+def _rc_fit(conn: sqlite3.Connection, tz: str, first: date, last: date, settings: dict[str, str], season: Season) -> AnalysisResult:
     a, b = _day_range(conn, tz, first, last)
     inp = engine._make_input(conn, a, b, a, settings)   # no configuration change inside, so the baseline is the start
-    fn = engine.ANALYSES.get("rc_heat", rc_model.run_rc_heat)
+    fn = engine.ANALYSES.get(season.rc_kind, rc_model.run_rc_heat if season.mode == "heat" else rc_model.run_rc_cool)
     return fn(inp)
 
 
@@ -173,13 +218,28 @@ def param_change(before: float, after: float, iv_before, iv_after) -> dict | Non
     return {"before": float(before), "after": float(after), "change_pct": float(change), "interval": iv}
 
 
+def _same_moisture(before: AnalysisResult, after: AnalysisResult) -> float:
+    """What to add to the after fit's ``q0`` so that it means the output at the before window's outdoor moisture (a
+    cooling fit states ``q0`` at its own window's typical moisture). 0 without a moisture term."""
+    wb, wa = ((r.details or {}).get("w_ref_gkg") for r in (before, after))
+    q_w = after.values.get("q_w")
+    return 0.0 if wb is None or wa is None or q_w is None else float(q_w) * (wb - wa)
+
+
 def param_changes(before: AnalysisResult, after: AnalysisResult) -> dict[str, dict]:
     out = {}
     for p in PHYSICAL:
         b, a = before.values.get(p), after.values.get(p)
         if b is None or a is None:
             continue
-        c = param_change(b, a, before.intervals.get(p), after.intervals.get(p))
+        iv_b, iv_a = before.intervals.get(p), after.intervals.get(p)
+        if p == "q0":
+            shift = _same_moisture(before, after)
+            a, iv_a = a + shift, None if iv_a is None else (iv_a[0] + shift, iv_a[1] + shift)
+        if p == "q0" and b < 0:     # cooling: q0 is heat removed, stored negative; compare the output itself
+            b, a = -b, -a
+            iv_b, iv_a = (None if iv is None else (-iv[1], -iv[0]) for iv in (iv_b, iv_a))
+        c = param_change(b, a, iv_b, iv_a)
         if c is not None:
             out[p] = c
     return out
@@ -209,7 +269,7 @@ def headline(changes: dict[str, dict]) -> str:
     return ", ".join(parts)
 
 
-def _physical(conn, tz, before_days, after_days, settings) -> tuple[dict, str | None, str | None, dict, AnalysisResult | None, AnalysisResult | None]:
+def _physical(conn, tz, before_days, after_days, settings, season: Season) -> tuple[dict, str | None, str | None, dict, AnalysisResult | None, AnalysisResult | None]:
     """(param_changes, headline, note, windows, before fit, after fit). Never raises: a failed fit is a note (and the
     fit that did work is still returned, so the counterfactual can use the before fit alone)."""
     b0, b1 = before_days
@@ -219,8 +279,8 @@ def _physical(conn, tz, before_days, after_days, settings) -> tuple[dict, str | 
     windows = {"before": [wb[0].isoformat(), wb[1].isoformat()], "after": [wa[0].isoformat(), wa[1].isoformat()]}
     rb = ra = None
     try:
-        rb = _rc_fit(conn, tz, *wb, settings)
-        ra = _rc_fit(conn, tz, *wa, settings)
+        rb = _rc_fit(conn, tz, *wb, settings, season)
+        ra = _rc_fit(conn, tz, *wa, settings, season)
     except Exception:
         log.exception("thermal-model fit for the comparison failed")
         return {}, None, "the thermal model failed unexpectedly; see the log", windows, rb, None
@@ -243,7 +303,7 @@ def _filled(a: np.ndarray) -> np.ndarray:
     return np.nan_to_num(out, nan=0.0)
 
 
-def _sim_inputs(conn, tz: str, a0: date, a1: date):
+def _sim_inputs(conn, tz: str, a0: date, a1: date, mode: str):
     """(model inputs from ``WARMUP`` before the after period to its end, the after period's first grid instant),
     or (None, why not)."""
     start = local_day_bounds(a0 - WARMUP, tz)[0]
@@ -255,7 +315,7 @@ def _sim_inputs(conn, tz: str, a0: date, a1: date):
     wx = load_weather(conn, start - pd.Timedelta(hours=2), end + pd.Timedelta(hours=2), "5min")
     if len(wx) == 0:
         return None, "there is no weather for the after period"
-    x = rc_model.build_inputs(samples, wx, start, end, tz, "heat", gaps=load_gaps(conn, start, end),
+    x = rc_model.build_inputs(samples, wx, start, end, tz, mode, gaps=load_gaps(conn, start, end),
                               known_until=samples.attrs.get("known_until"))
     if len(x) == 0:
         return None, "there are no model inputs for the after period"
@@ -264,25 +324,26 @@ def _sim_inputs(conn, tz: str, a0: date, a1: date):
 
 def _run_minutes(fit_: rc_model.RCFit, x: rc_model.RCInputs, sim: dict) -> np.ndarray:
     """Runtime (minutes) of every grid step when ``fit_`` runs under the recorded setpoints and weather."""
-    r = rc_model.simulate(fit_, sim["to"], sim["wind"], sim["sun"], x.period, sim["sp"], sim["x0"](fit_), "heat")
+    r = rc_model.simulate(fit_, sim["to"], sim["wind"], sim["sun"], x.period, sim["sp"], sim["x0"](fit_), fit_.mode, out_w=x.out_w)
     return r.run * 5.0
 
 
-def _counterfactual(conn, tz: str, rb: AnalysisResult | None, a0: date, a1: date, usable: pd.DatetimeIndex) -> tuple[dict | None, str | None]:
+def _counterfactual(conn, tz: str, rb: AnalysisResult | None, a0: date, a1: date, usable: pd.DatetimeIndex,
+                    season: Season) -> tuple[dict | None, str | None]:
     """The before period's thermal model run through the after period's recorded weather and setpoints, against the
-    runtime that actually happened, on the usable heating days (see the module note). (result, None) or (None, why)."""
+    runtime that actually happened, on the usable days of the season (see the module note). (result, None) or (None, why)."""
     if rb is None or not rb.ok:
         return None, "the before period's thermal model is not available"
-    fit_ = rc_model.fit_from_result(rb, "heat")
+    fit_ = rc_model.fit_from_result(rb, season.mode)
     if fit_ is None:
         return None, "the before period's thermal model cannot be rebuilt for a simulation"
-    got, why = _sim_inputs(conn, tz, a0, a1)
+    got, why = _sim_inputs(conn, tz, a0, a1, season.mode)
     if got is None:
         return None, why
     x, first = got
     sp = pd.Series(x.setpoint).ffill().bfill().to_numpy(dtype="float64")
     if not np.isfinite(sp).all():
-        return None, "no heating setpoint is known for the after period"
+        return None, f"no {season.name} setpoint is known for the after period"
     y0 = x.y[np.isfinite(x.y)]
     start_reading = float(y0[0]) if len(y0) else float(sp[0])
     sim = {
@@ -300,7 +361,7 @@ def _counterfactual(conn, tz: str, rb: AnalysisResult | None, a0: date, a1: date
     minutes = _run_minutes(fit_, x, sim)
     total_sim = float(minutes[count].sum())
     if total_sim <= 0:
-        return None, "the before period's thermal model needs no heating in the after period, so there is nothing to compare"
+        return None, f"the before period's thermal model needs no {season.name} in the after period, so there is nothing to compare"
     point = (total_sim - total_actual) / total_sim * 100.0
 
     draws = setbacks.param_draws(fit_, N_MODEL_DRAWS, SEED)
@@ -342,34 +403,52 @@ def _counterfactual(conn, tz: str, rb: AnalysisResult | None, a0: date, a1: date
 
 
 def _setpoint_by_hour(x: rc_model.RCInputs, sp: np.ndarray, tz: str) -> list[float]:
-    """Median heating setpoint of each local hour of the day in the after period (for the normal-year rating)."""
+    """Median setpoint (of the season's mode) of each local hour of the day in the after period (for the normal-year rating)."""
     s = pd.Series(sp, index=pd.DatetimeIndex(x.index).tz_convert(tz).hour)
     by = s.groupby(level=0).median().reindex(range(24))
     return by.fillna(float(np.nanmedian(sp))).astype(float).tolist()
 
 
 # ---------------------------------------------------------------------------------- normal year
-def _hours_draws(typical_days: pd.DataFrame, result: AnalysisResult) -> tuple[float, list[float]]:
-    hours = normal_year._total_hours(typical_days, result.values, result.details, "cp_heat")[0]
-    draws = [normal_year._total_hours(typical_days, d, result.details, "cp_heat")[0] for d in normal_year._draws(result)]
+def _hours_draws(typical_days: pd.DataFrame, result: AnalysisResult, kind: str) -> tuple[float, list[float]]:
+    hours = normal_year._total_hours(typical_days, result.values, result.details, kind)[0]
+    draws = [normal_year._total_hours(typical_days, d, result.details, kind)[0] for d in normal_year._draws(result)]
     return hours, draws
 
 
-def _normal_year(conn, tz, before_fit: AnalysisResult, after_days: pd.DataFrame) -> tuple[float | None, tuple[float, float] | None, dict]:
-    """(change in heating hours per typical year, interval, details)."""
+def _unrateable(days: pd.DataFrame, result: AnalysisResult, season: Season, period: str) -> str | None:
+    """Why a cooling baseline cannot be run over the typical year (the same limits ``normal_year`` uses), or None."""
+    _, season_days, filled = normal_year._total_hours(days, result.values, result.details, season.cp_kind)
+    if season_days and filled > normal_year.MAX_FILLED_SHARE * season_days:
+        return (f"the typical year lacks values the {period} period's {season.name} model needs on {filled} of its "
+                f"{season_days} {season.name} days")
+    share = normal_year._extrapolated_share(days, result, season.cp_kind)
+    if share is not None and share > normal_year.REFUSE_SHARE:
+        return (f"{100 * share:.0f}% of a typical year's cooling degree-days are on days hotter than any the {period} "
+                "period saw, so the figure would be mostly guesswork")
+    return None
+
+
+def _normal_year(conn, tz, before_fit: AnalysisResult, after_days: pd.DataFrame,
+                 season: Season) -> tuple[float | None, tuple[float, float] | None, dict]:
+    """(change in the season's running hours per typical year, interval, details)."""
     typical = load_typical_year(conn)
     if len(typical) == 0:
         return None, None, {"normal_year_note": "there is no typical weather year yet; run `python -m hvac weather normals` to build it"}
     days = normal_year.typical_days(typical, tz)
     if days["out_mean"].notna().sum() < 0.9 * len(days):
         return None, None, {"normal_year_note": "the stored typical year has too few temperatures; run `python -m hvac weather normals` again"}
-    after_fit = changepoint.fit_heating(after_days)
+    after_fit = season.fit(after_days)
     if not after_fit.ok:
         return None, None, {"normal_year_note": f"the after period cannot be rated alone: {after_fit.refusal}"}
     if after_fit.details.get("early"):
-        return None, None, {"normal_year_note": REFUSE_EARLY.format(period="after", n=after_fit.n)}
-    hb, db_ = _hours_draws(days, before_fit)
-    ha, da = _hours_draws(days, after_fit)
+        return None, None, {"normal_year_note": season.refuse_early("after", after_fit.n)}
+    if season.mode == "cool":
+        why = _unrateable(days, before_fit, season, "before") or _unrateable(days, after_fit, season, "after")
+        if why:
+            return None, None, {"normal_year_note": why}
+    hb, db_ = _hours_draws(days, before_fit, season.cp_kind)
+    ha, da = _hours_draws(days, after_fit, season.cp_kind)
     iv = None
     k = min(len(db_), len(da))
     if k >= 20:   # the draws are independent, so pairing them by position is as good as any pairing
@@ -377,22 +456,22 @@ def _normal_year(conn, tz, before_fit: AnalysisResult, after_days: pd.DataFrame)
             iv = interval(np.asarray(da[:k]) - np.asarray(db_[:k]), changepoint.CI_LEVEL)
         except ValueError:
             iv = None
-    return ha - hb, iv, {"normal_year": {"heating_hours_before": hb, "heating_hours_after": ha, "typical_days": int(len(days))}}
+    return ha - hb, iv, {"normal_year": {f"{season.name}_hours_before": hb, f"{season.name}_hours_after": ha, "typical_days": int(len(days))}}
 
 
 def _year_hours(fit_: rc_model.RCFit, x: dict, period: np.ndarray, setpoint: np.ndarray) -> float:
     x0 = (float(setpoint[0]) - fit_.params["c_off"],) * 2
-    r = rc_model.simulate(fit_, x["to"], x["wind"], x["sun"], period, setpoint, x0, "heat", substeps=1)
+    r = rc_model.simulate(fit_, x["to"], x["wind"], x["sun"], period, setpoint, x0, fit_.mode, substeps=1, out_w=x.get("out_w"))
     return float(r.run.sum() * 5.0 / 60.0)
 
 
 def _rc_normal_year(conn, tz: str, rb: AnalysisResult | None, ra: AnalysisResult | None,
-                    sp_by_hour: list[float] | None) -> tuple[float | None, tuple[float, float] | None, dict | None]:
+                    sp_by_hour: list[float] | None, season: Season) -> tuple[float | None, tuple[float, float] | None, dict | None]:
     """Both thermal models run through the typical weather year under the after period's hour-of-day setpoints:
     (change in heating hours, interval, details), or (None, None, None) when they cannot be (the change-point
     rating is used then). Sun is handled physically here, so a season-to-season change of sun does not leak in."""
-    fb = rc_model.fit_from_result(rb, "heat") if rb is not None else None
-    fa = rc_model.fit_from_result(ra, "heat") if ra is not None else None
+    fb = rc_model.fit_from_result(rb, season.mode) if rb is not None else None
+    fa = rc_model.fit_from_result(ra, season.mode) if ra is not None else None
     if fb is None or fa is None or sp_by_hour is None:
         return None, None, None
     typical = load_typical_year(conn)
@@ -423,7 +502,7 @@ def _rc_normal_year(conn, tz: str, rb: AnalysisResult | None, ra: AnalysisResult
         s2 = sum(v * v for v in struct)
         lo_gap, hi_gap = gaps or (0.0, 0.0)
         iv = (change - math.sqrt(lo_gap**2 + s2), change + math.sqrt(hi_gap**2 + s2))
-    details = {"heating_hours_before": hb, "heating_hours_after": ha, "typical_days": int(len(typical) // 24),
+    details = {f"{season.name}_hours_before": hb, f"{season.name}_hours_after": ha, "typical_days": int(len(typical) // 24),
                "method": "thermal model", "draws": k}
     return change, iv, details
 
@@ -447,7 +526,7 @@ def _sun_shift(weather: dict) -> float | None:
     return None
 
 
-def _season_caveats(weather: dict, method: str) -> list[str]:
+def _season_caveats(weather: dict, method: str, season: Season) -> list[str]:
     shift = _sun_shift(weather)
     if shift is None:
         return []
@@ -455,13 +534,41 @@ def _season_caveats(weather: dict, method: str) -> list[str]:
     what = f"the after period was {abs(shift) * 100:.0f}% {'sunnier' if shift > 0 else 'less sunny'} per day than the before period ({sa:.1f} vs {sb:.1f} kWh/m\u00b2)"
     if method == "thermal model":
         return [what + "; the saving shown comes from the thermal model, which accounts for the sun on each wall, "
-                "while the statistical cross-check corrects for sun only partly and can show part of the season as a saving"]
+                "while the statistical cross-check corrects for sun only partly and can show part of the season as a "
+                + ("saving" if season.mode == "heat" else "change")]
     return [what + "; the statistical baseline corrects for sun only partly, so part of the difference may be the season, "
             "not the house; its interval is wide because the season changed. Comparing the same dates a year apart avoids this"]
 
 
+def _outdoor_dew(conn, tz: str, days: pd.DataFrame, first: date, last: date) -> float:
+    """Mean outdoor dew point over the usable ``days`` of a period (NaN when the weather does not have it)."""
+    a, b = _day_range(conn, tz, first, last)
+    wx = load_weather(conn, a, b, "1h")
+    if len(wx) == 0 or "dew_point" not in wx.columns:
+        return float("nan")
+    local = pd.DatetimeIndex(wx.index).tz_convert(tz).tz_localize(None).normalize()
+    return float(pd.to_numeric(wx["dew_point"][local.isin(days.index)], errors="coerce").mean())
+
+
+def _humidity_caveats(weather: dict, method: str, terms, model_has_moisture: bool) -> list[str]:
+    """Cooling also removes moisture, so muggier weather costs runtime that temperature, wind and sun do not show."""
+    dew = weather.get("dew_point")
+    if not dew or not all(math.isfinite(v) for v in dew.values()) or abs(dew["after"] - dew["before"]) < DEW_SHIFT_F:
+        return []
+    if method == "thermal model":
+        covered = model_has_moisture
+    else:
+        covered = any(changepoint._TERM_COL.get(t) == "out_w" for t in terms)   # the baseline has a moisture term
+    if covered:
+        return []
+    what = (f"the outdoor air was {'muggier' if dew['after'] > dew['before'] else 'drier'} after (dew point {dew['after']:.0f} °F "
+            f"against {dew['before']:.0f} °F before)")
+    who = "the thermal model behind the saving shown" if method == "thermal model" else "the statistical baseline"
+    return [f"{what}, and {who} does not account for humidity, so part of the difference may be the weather, not the house"]
+
+
 def _statistical_interval(fit: AnalysisResult, ub: pd.DataFrame, ua: pd.DataFrame, savings: float, total_actual: float,
-                          pred_mean: float) -> tuple[tuple[float, float] | None, float | None, int, float | None]:
+                          pred_mean: float, runtime: str = "runtime_heat_min") -> tuple[tuple[float, float] | None, float | None, int, float | None]:
     """(interval, Guideline-14 half-width in points, number of bootstrap draws, sun-shift points) of the statistical
     saving.
 
@@ -475,7 +582,7 @@ def _statistical_interval(fit: AnalysisResult, ub: pd.DataFrame, ua: pd.DataFram
     see different shares of it), so that part of the prediction is counted as unknown, not as corrected."""
     u1 = fractional_savings_uncertainty(fit.metrics.get("cv_rmse", float("nan")), int(fit.n), len(ua),
                                         fit.metrics.get("rho", float("nan")), 1.0, changepoint.CI_LEVEL)
-    before_mean = float(pd.to_numeric(ub["runtime_heat_min"], errors="coerce").mean())
+    before_mean = float(pd.to_numeric(ub[runtime], errors="coerce").mean())
     g14 = None
     if math.isfinite(u1) and pred_mean > 0 and math.isfinite(before_mean) and before_mean > 0:
         g14 = 100.0 * u1 * before_mean / pred_mean
@@ -510,13 +617,43 @@ def _sun_term_points(fit: AnalysisResult, ub: pd.DataFrame, ua: pd.DataFrame, pr
     return abs(coef * (sa - sb)) / pred_mean * 100.0
 
 
-def _usable(days: pd.DataFrame) -> pd.DataFrame:
-    return changepoint._usable(days, "runtime_heat_min", "heating")
+def _usable(days: pd.DataFrame, season: Season = HEATING) -> pd.DataFrame:
+    return changepoint._usable(days, season.runtime, season.name)
 
 
-def compare(conn: sqlite3.Connection, before: tuple, after: tuple) -> AnalysisResult:
-    """Before/after comparison of heating runtime; see the module note. ``before`` and ``after`` are
+def seasons_to_compare(conn: sqlite3.Connection, before: tuple, after: tuple) -> list[str]:
+    """The season(s) these two periods can be compared for, the one with more days first: those with ``MIN_DAYS``
+    usable days on both sides and at least ``MIN_RUN_DAYS`` before days on which the heat pump ran for that season
+    (mild days without any runtime are filed under cooling). When neither qualifies, the single season closest to it
+    (heating when there is nothing at all), so the refusal is about the right one."""
+    try:
+        b0, b1, a0, a1 = (_as_date(x) for x in (before[0], before[1], after[0], after[1]))
+    except (TypeError, ValueError, IndexError):
+        return ["heating"]
+    if b1 < b0 or a1 < a0:
+        return ["heating"]
+    tz = _tz(conn)
+    bdays, adays = _days(conn, tz, b0, b1), _days(conn, tz, a0, a1)
+    score = {}
+    for name, season in SEASONS.items():
+        ub, ua = _usable(bdays, season), _usable(adays, season)
+        ran = int((pd.to_numeric(ub[season.runtime], errors="coerce") > 0).sum()) if len(ub) else 0
+        score[name] = (ran >= MIN_RUN_DAYS, min(len(ub), len(ua)), len(ub) + len(ua))
+    ready = [n for n, (ran, both, _) in score.items() if ran and both >= MIN_DAYS]
+    if ready:
+        return sorted(ready, key=lambda n: score[n][1:], reverse=True)
+    return [max(score, key=score.get)]
+
+
+def compare(conn: sqlite3.Connection, before: tuple, after: tuple, season: str = "heating") -> AnalysisResult:
+    """Before/after comparison of heating or cooling runtime; see the module note. ``before`` and ``after`` are
     ``(first_day, last_day)`` local dates, inclusive. Never raises for a bad range or too little data."""
+    result = _compare(conn, before, after, SEASONS[season])
+    result.details = {**result.details, "season": season}
+    return result
+
+
+def _compare(conn: sqlite3.Connection, before: tuple, after: tuple, season: Season) -> AnalysisResult:
     try:
         b0, b1 = _as_date(before[0]), _as_date(before[1])
         a0, a1 = _as_date(after[0]), _as_date(after[1])
@@ -535,7 +672,7 @@ def compare(conn: sqlite3.Connection, before: tuple, after: tuple) -> AnalysisRe
         return _refusal(REFUSE_CONFIG, periods=periods, config_changes=changes)
 
     bdays, adays = _days(conn, tz, b0, b1), _days(conn, tz, a0, a1)
-    ub, ua = _usable(bdays), _usable(adays)
+    ub, ua = _usable(bdays, season), _usable(adays, season)
     counts = {"before": int(len(ub)), "after": int(len(ua))}
     if min(counts.values()) < MIN_DAYS:
         return _refusal(REFUSE_FEW_DAYS, n=min(counts.values()), periods=periods, usable_days=counts)
@@ -548,16 +685,16 @@ def compare(conn: sqlite3.Connection, before: tuple, after: tuple) -> AnalysisRe
             n=len(ua), periods=periods, usable_days=counts, before_range_f=[lo, hi], days_outside=outside,
         )
 
-    fit = changepoint.fit_heating(bdays)
+    fit = season.fit(bdays)
     if not fit.ok:
-        return _refusal(f"the before period's heating model could not be fitted: {fit.refusal}", n=fit.n, periods=periods, usable_days=counts)
+        return _refusal(f"the before period's {season.name} model could not be fitted: {fit.refusal}", n=fit.n, periods=periods, usable_days=counts)
     if fit.details.get("early"):
-        return _refusal(REFUSE_EARLY.format(period="before", n=fit.n), n=fit.n, periods=periods, usable_days=counts)
+        return _refusal(season.refuse_early("before", fit.n), n=fit.n, periods=periods, usable_days=counts)
     if fit.grade not in ("A", "B"):
         return _refusal(REFUSE_GRADE, n=fit.n, periods=periods, usable_days=counts, before_grade=fit.grade)
 
     pred = changepoint.predict(fit, ua).to_numpy(dtype="float64")
-    actual = ua["runtime_heat_min"].to_numpy(dtype="float64")
+    actual = ua[season.runtime].to_numpy(dtype="float64")
     ok = np.isfinite(pred) & np.isfinite(actual)
     m = int(ok.sum())
     if m < MIN_DAYS:
@@ -567,14 +704,14 @@ def compare(conn: sqlite3.Connection, before: tuple, after: tuple) -> AnalysisRe
     actual = actual[ok]
     total_pred, total_actual = float(pred.sum()), float(actual.sum())
     if total_pred <= 0:
-        return _refusal("the before model predicts no heating runtime for the after days, so there is nothing to compare", n=m, periods=periods)
+        return _refusal(f"the before model predicts no {season.name} runtime for the after days, so there is nothing to compare", n=m, periods=periods)
     savings = (total_pred - total_actual) / total_pred * 100.0
-    stat_iv, u, boot_n, sun_pts = _statistical_interval(fit, ub, ua_ok, savings, total_actual, total_pred / m)
+    stat_iv, u, boot_n, sun_pts = _statistical_interval(fit, ub, ua_ok, savings, total_actual, total_pred / m, season.runtime)
 
     values: dict[str, float | None] = {
         "savings_pct": savings, "savings_pct_statistical": savings, "predicted_min_per_day": total_pred / m,
         "actual_min_per_day": total_actual / m, "savings_pct_model": None, "model_expected_min_per_day": None,
-        "model_actual_min_per_day": None, "normal_year_heating_hours_change": None,
+        "model_actual_min_per_day": None, f"normal_year_{season.name}_hours_change": None,
     }
     intervals: dict[str, tuple[float, float]] = {}
     if stat_iv is not None:
@@ -582,10 +719,12 @@ def compare(conn: sqlite3.Connection, before: tuple, after: tuple) -> AnalysisRe
     details: dict = {
         "periods": periods, "usable_days": {**counts, "after_with_weather": m}, "before_range_f": [lo, hi], "days_outside_range": outside,
         "before_model": {"grade": fit.grade, "n": int(fit.n), "cv_rmse": fit.metrics.get("cv_rmse"), "rho": fit.metrics.get("rho"),
-                         "balance_point": fit.values.get("balance_point"), "heat_loss_index": fit.values.get("heat_loss_index")},
+                         "balance_point": fit.values.get("balance_point"), season.slope: fit.values.get(season.slope)},
         "savings_uncertainty_points": u, "statistical_bootstrap_draws": boot_n, "statistical_sun_shift_points": sun_pts, "method": "statistical",
     }
     weather, caveats = _caveats(ub, ua)
+    if season.mode == "cool":
+        weather["dew_point"] = {"before": _outdoor_dew(conn, tz, ub, b0, b1), "after": _outdoor_dew(conn, tz, ua, a0, a1)}
     details["weather"] = weather
     if stat_iv is None:
         details["interval_note"] = "the uncertainty of the statistical estimate cannot be computed for these numbers (too few effective days)"
@@ -594,12 +733,14 @@ def compare(conn: sqlite3.Connection, before: tuple, after: tuple) -> AnalysisRe
     fitted = changepoint.predict(fit, ub).to_numpy(dtype="float64")
     rows = []
     for period, frame, yhat in (("before", ub, fitted), ("after", ua, changepoint.predict(fit, ua).to_numpy(dtype="float64"))):
-        for d, o, a, p in zip(frame.index, frame["out_mean"], frame["runtime_heat_min"], yhat):
+        for d, o, a, p in zip(frame.index, frame["out_mean"], frame[season.runtime], yhat):
             rows.append({"date": pd.Timestamp(d).date().isoformat(), "period": period, "out_mean": float(o), "actual": float(a),
                          "predicted": None if not np.isfinite(p) else float(max(p, 0.0)), "model": None})
     details["days"] = rows
 
-    changes_, head, note, windows, rb, ra = _physical(conn, tz, (b0, b1), (a0, a1), settings)
+    # the thermal fits take the days nearest the change; for cooling, nearest among the days that had a cooling season
+    near = ((b0, b1), (a0, a1)) if season.mode == "heat" else ((b0, ub.index[-1].date()), (ua.index[0].date(), a1))
+    changes_, head, note, windows, rb, ra = _physical(conn, tz, *near, settings, season)
     details["param_changes"] = changes_
     details["headline"] = head
     details["physical_windows"] = windows
@@ -608,7 +749,7 @@ def compare(conn: sqlite3.Connection, before: tuple, after: tuple) -> AnalysisRe
 
     # the headline saving: the before thermal model's counterfactual when it can be run (it handles sun physically)
     try:
-        cf, why = _counterfactual(conn, tz, rb, a0, a1, pd.DatetimeIndex(ua_ok.index))
+        cf, why = _counterfactual(conn, tz, rb, a0, a1, pd.DatetimeIndex(ua_ok.index), season)
     except Exception:
         log.exception("thermal-model counterfactual for the comparison failed")
         cf, why = None, "the thermal-model simulation failed unexpectedly; see the log"
@@ -633,39 +774,42 @@ def compare(conn: sqlite3.Connection, before: tuple, after: tuple) -> AnalysisRe
             )
     else:
         details["model_note"] = why
-    details["caveats"] = caveats + _season_caveats(weather, details["method"])
+    details["caveats"] = caveats + _season_caveats(weather, details["method"], season)
+    if season.mode == "cool":
+        details["caveats"] += _humidity_caveats(weather, details["method"], fit.details.get("terms", ()),
+                                               rb is not None and rb.ok and rb.details.get("w_ref_gkg") is not None)
 
     hours = None
     try:
-        hours, hiv, ny = _rc_normal_year(conn, tz, rb, ra, cf["setpoint_by_hour"] if cf is not None else None)
+        hours, hiv, ny = _rc_normal_year(conn, tz, rb, ra, cf["setpoint_by_hour"] if cf is not None else None, season)
     except Exception:
         log.exception("thermal-model normal-year rating for the comparison failed")
         ny = None
     if ny is not None:
         details["normal_year"] = ny
     else:
-        hours, hiv, extra = _normal_year(conn, tz, fit, adays)
+        hours, hiv, extra = _normal_year(conn, tz, fit, adays, season)
         details.update(extra)
         if hours is not None and _sun_shift(weather) is not None:
             details["caveats"].append(
                 "the typical-year change comes from two change-point models fitted to periods with different sun; "
                 "it carries the same seasonal bias as the statistical saving"
             )
-    values["normal_year_heating_hours_change"] = hours
+    values[f"normal_year_{season.name}_hours_change"] = hours
     if hours is not None and hiv is not None:
-        intervals["normal_year_heating_hours_change"] = hiv
+        intervals[f"normal_year_{season.name}_hours_change"] = hiv
 
     return AnalysisResult(kind=KIND, ok=True, n=int(fit.n), grade=fit.grade, values=values, intervals=intervals,
                           metrics={"cv_rmse": fit.metrics.get("cv_rmse", float("nan"))}, details=details)
 
 
-def compare_log_entry(conn: sqlite3.Connection, log_id: int, days_each_side: int = DEFAULT_DAYS_EACH_SIDE) -> AnalysisResult:
-    """Compare the ``days_each_side`` days before a house-log entry with those after it. The before period ends the
+def log_periods(conn: sqlite3.Connection, log_id: int, days_each_side: int = DEFAULT_DAYS_EACH_SIDE) -> tuple[tuple, tuple, date] | None:
+    """(before, after, entry date) around a house-log entry, or None without such an entry. The before period ends the
     day before the entry and the after period starts the day after (the entry's own day is in neither); both are cut
     to the days that exist in the day table (the after period stops at the newest day)."""
     row = conn.execute("SELECT date FROM log_entry WHERE id = ?", (int(log_id),)).fetchone()
     if row is None:
-        return _refusal("there is no such house-log entry")
+        return None
     n = max(int(days_each_side), 1)
     d = _as_date(row["date"])
     first, last = conn.execute("SELECT MIN(date), MAX(date) FROM day").fetchone()
@@ -677,6 +821,16 @@ def compare_log_entry(conn: sqlite3.Connection, log_id: int, days_each_side: int
         b0 = max(b0, _as_date(first))
         a1 = min(a1, _as_date(last))
     b0, a1 = min(b0, b1), max(a1, a0)     # an empty side stays a (too short) period instead of a bad range
-    result = compare(conn, (b0, b1), (a0, a1))
+    return (b0, b1), (a0, a1), d
+
+
+def compare_log_entry(conn: sqlite3.Connection, log_id: int, days_each_side: int = DEFAULT_DAYS_EACH_SIDE,
+                      season: str = "heating") -> AnalysisResult:
+    """Compare the ``days_each_side`` days before a house-log entry with those after it (``log_periods``)."""
+    got = log_periods(conn, log_id, days_each_side)
+    if got is None:
+        return _refusal("there is no such house-log entry", season=season)
+    before, after, d = got
+    result = compare(conn, before, after, season)
     result.details = {**result.details, "log_id": int(log_id), "log_date": d.isoformat()}
     return result

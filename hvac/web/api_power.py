@@ -46,7 +46,7 @@ def build_power(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
         "recent": power.recent_summary(conn, now, tz),
         "result": render_result(result),
         **{key: d.get(key, empty) for key, empty in (("months", []), ("bins", []), ("standby", {}))},
-        **{key: d.get(key) for key in ("load", "baseline", "rising", "rising_cool")},
+        **{key: d.get(key) for key in ("load", "baseline", "baseline_cool", "rising", "rising_cool")},
     }
 
 

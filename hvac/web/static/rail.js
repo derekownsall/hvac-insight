@@ -4,7 +4,7 @@
 
      window.Rail.set([{ temp: 46, label: 'now outside', kind: 'now' }, ...], { animate: true })
 
-   kinds: now, balance, coldlimit, design, low, custom. `approx: true` draws a marker as approximate (an early
+   kinds: now, balance, coldlimit, design, low, hotlimit, high, custom. `approx: true` draws a marker as approximate (an early
    estimate: dashed pin, lighter label, a ≈ before the number). A page's markers replace the default marker of the
    same kind (custom markers are always added); the defaults (now outside, heating starts, cold limit,
    design low, tonight's low) come from /api/rail, so a page that never calls Rail.set still shows them.
@@ -13,9 +13,11 @@
    Also exposes window.Thermal: the colour of a temperature on the same scale, for charts. */
 'use strict';
 (function () {
-  const STOPS = ['#1B1446', '#7A1F7E', '#D9412B', '#F6A21E', '#FDF1B0'];   // cold -> warm
-  const SCALE_LO = -5, SCALE_HI = 75;                                          // where the colours sit (fixed)
-  const KINDS = ['now', 'balance', 'coldlimit', 'design', 'low', 'custom'];
+  // cold -> warm -> hot, one stop every 20 °F; above 75 °F it turns rose and crimson so hot days can be told apart
+  const STOPS = ['#1B1446', '#7A1F7E', '#D9412B', '#F6A21E', '#FDF1B0', '#E0607A', '#7A0C2E'];
+  const SCALE_LO = -5, SCALE_HI = 115;                                         // where the colours sit (fixed)
+  const AXIS_HI = 75;                                                          // the rail's top until a marker is hotter
+  const KINDS = ['now', 'balance', 'coldlimit', 'design', 'low', 'hotlimit', 'high', 'custom'];
 
   const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
   function color(t) {
@@ -37,7 +39,7 @@
   }
 
   function range(marks) {
-    let lo = SCALE_LO, hi = SCALE_HI;
+    let lo = SCALE_LO, hi = AXIS_HI;
     for (const m of marks) { lo = Math.min(lo, m.temp - 5); hi = Math.max(hi, m.temp + 5); }
     return [Math.floor(lo / 5) * 5, Math.ceil(hi / 5) * 5];
   }

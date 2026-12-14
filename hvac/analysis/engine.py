@@ -39,7 +39,7 @@ import pandas as pd
 
 from hvac import config
 from hvac.analysis.changepoint import fit_5p, fit_cooling, fit_heating
-from hvac.analysis.changepoint import fit_heating_night
+from hvac.analysis.changepoint import fit_cooling_night, fit_heating_night
 from hvac.analysis.cycles import rebuild_cycles
 from hvac.analysis import humidity, normal_year, rc_model
 from hvac.analysis import solar
@@ -153,7 +153,7 @@ _COLUMNS = "id, kind, window_start, window_end, params_json, cov_json, metrics_j
 def latest(conn: sqlite3.Connection, kind: str) -> AnalysisResult | None:
     """The newest stored result of ``kind`` (the one whose window ends last), or None."""
     row = conn.execute(f"SELECT {_COLUMNS} FROM model_fit WHERE kind = ? ORDER BY window_end DESC, id DESC LIMIT 1", (kind,)).fetchone()
-    return None if row is None else unseen_refusal(conn, kind) or _load(row)
+    return None if row is None else _shown(conn, kind, row)
 
 
 def latest_window(conn: sqlite3.Connection, kind: str) -> tuple[pd.Timestamp, pd.Timestamp, AnalysisResult] | None:
@@ -162,7 +162,7 @@ def latest_window(conn: sqlite3.Connection, kind: str) -> tuple[pd.Timestamp, pd
     if row is None:
         return None
     stamp = lambda v: pd.NaT if v is None else pd.Timestamp(int(v), unit="s", tz="UTC")  # noqa: E731
-    return stamp(row["window_start"]), stamp(row["window_end"]), unseen_refusal(conn, kind) or _load(row)
+    return stamp(row["window_start"]), stamp(row["window_end"]), _shown(conn, kind, row)
 
 
 def history(conn: sqlite3.Connection, kind: str, *, rolling_only: bool = False) -> list[tuple[pd.Timestamp, pd.Timestamp, AnalysisResult]]:
@@ -233,6 +233,9 @@ def _refresh_derived(conn: sqlite3.Connection, now: pd.Timestamp, tz: ZoneInfo, 
         first_day = conn.execute("SELECT MIN(date) FROM day").fetchone()[0]
         if first_day is not None and pd.Timestamp(first_day).date() > first_sample.tz_convert(tz).date():
             start = first_midnight  # samples were added before the first stored day (an import): build those days too
+        if conn.execute("SELECT 1 FROM day WHERE date >= ? AND data_json NOT LIKE ? LIMIT 1",
+                        (first_sample.tz_convert(tz).date().isoformat(), '%"out_w"%')).fetchone():
+            start = first_midnight  # days stored before the outdoor moisture was kept: build them again, once
         start = max(start, first_midnight)
         cycle_start = start
     rebuild_cycles(conn, cycle_start, now)
@@ -253,6 +256,27 @@ def unseen_refusal(conn: sqlite3.Connection, kind: str) -> AnalysisResult | None
     if not unseen or kind not in _NEEDS_ALL_HEAT:
         return None
     return AnalysisResult.refuse(kind, f"there is a heat source the app cannot see ({unseen}), so this would be wrong")
+
+
+_NORMAL_YEAR_HEATING = ("heating_hours", "full_capacity_share", "heating_hours_rc", "heating_extrapolated_share")
+
+
+def _shown(conn: sqlite3.Connection, kind: str, row: sqlite3.Row) -> AnalysisResult:
+    """A stored row as the pages may show it. An unseen heater does not cool the house, so the typical year keeps its
+    cooling hours and loses only the heating ones (``details["heating_note"]`` says why)."""
+    refused = unseen_refusal(conn, kind)
+    if refused is None:
+        return _load(row)
+    if kind == normal_year.KIND:
+        result = _load(row)
+        if result.ok and result.values.get("cooling_hours") is not None:
+            for key in _NORMAL_YEAR_HEATING:
+                result.values[key] = None
+                result.intervals.pop(key, None)
+            result.details.pop("extrapolation_note", None)
+            result.details["heating_note"] = refused.refusal
+            return result
+    return refused
 
 
 def _window_results(kind: str, inp: EngineInput) -> AnalysisResult:
@@ -511,9 +535,13 @@ from hvac.analysis import setbacks  # noqa: E402  (after rc_heat is registered: 
 
 register_analysis(setbacks.MEASURED, setbacks.run_measured, window_days=setbacks.WINDOW_DAYS)
 register_analysis(setbacks.SIMULATED, setbacks.run_simulated, window_days=setbacks.WINDOW_DAYS)
+register_analysis(setbacks.MEASURED_COOL, setbacks.run_measured_cool, window_days=setbacks.WINDOW_DAYS)
+register_analysis(setbacks.SIMULATED_COOL, setbacks.run_simulated_cool, window_days=setbacks.WINDOW_DAYS)
 register_analysis("cp_heat_night", lambda inp: fit_heating_night(inp.hours), window_days=60, rolling_step_days=30)
+register_analysis("cp_cool_night", lambda inp: fit_cooling_night(inp.hours), window_days=60, rolling_step_days=30)
 register_analysis(solar.SOLAR, solar.run_solar, window_days=90)
 register_analysis(solar.SUN_PAIRS, solar.run_sun_pairs, window_days=90)
+register_analysis(solar.SUN_PAIRS_COOL, solar.run_sun_pairs_cool, window_days=90)
 
 from hvac.analysis import towt  # noqa: E402
 
@@ -529,6 +557,11 @@ from hvac.analysis import coldlimit  # noqa: E402  (after rc_heat and cp_heat: t
 
 register_analysis(coldlimit.EMPIRICAL, coldlimit.run_empirical, window_days=365)
 register_analysis(coldlimit.PHYSICAL, coldlimit.run_physical, window_days=30)
+
+from hvac.analysis import hotlimit  # noqa: E402  (the cooling mirror: reads rc_cool and cp_cool)
+
+register_analysis(hotlimit.EMPIRICAL, hotlimit.run_empirical, window_days=365)
+register_analysis(hotlimit.PHYSICAL, hotlimit.run_physical, window_days=30)
 
 from hvac.analysis import power  # noqa: E402
 

@@ -33,7 +33,7 @@ from scipy import stats as sps
 from hvac import config
 from hvac.analysis.frames import as_utc_ts, state_on_grid
 from hvac.analysis.stats import AnalysisResult, cv_rmse, grade, nmbe, ols_hac
-from hvac.weather.psychro import dew_point_f, humidity_ratio
+from hvac.weather.psychro import STANDARD_PRESSURE_HPA, dew_point_f, humidity_ratio, sat_vapor_pressure_pa
 
 AIR_EXCHANGE = "air_exchange"
 MOISTURE_SUMMER = "moisture_summer"
@@ -49,6 +49,25 @@ MIN_HOURS_PER_DAY = 18
 MOULD_RH, DRY_RH = 60.0, 25.0
 CI_LEVEL = 0.90
 DEFAULT_TZ = "America/New_York"
+
+
+def moisture_gkg(temp_f, rh_pct, pressure_hpa=None) -> np.ndarray:
+    """Outdoor moisture as grams of water per kg of dry air, from weather arrays; an unknown pressure counts as
+    standard, an unknown temperature or humidity gives NaN."""
+    p = STANDARD_PRESSURE_HPA if pressure_hpa is None else np.asarray(pressure_hpa, dtype="float64")
+    p = np.where(np.isfinite(p), p, STANDARD_PRESSURE_HPA)
+    return 1000.0 * np.asarray(humidity_ratio(np.asarray(temp_f, dtype="float64"), np.asarray(rh_pct, dtype="float64"), p), dtype="float64")
+
+
+def dew_point_of_moisture(w_gkg: float) -> float:
+    """Dew point (F) of air holding ``w_gkg`` g/kg at standard pressure: the temperature at which that is 100% RH."""
+    w = float(w_gkg) / 1000.0
+    vapour_pa = 100.0 * STANDARD_PRESSURE_HPA * w / (0.62198 + w)
+    lo, hi = -80.0, 120.0
+    for _ in range(50):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if float(sat_vapor_pressure_pa(mid)) < vapour_pa else (lo, mid)
+    return (lo + hi) / 2
 
 
 def _col(df: pd.DataFrame, name: str) -> pd.Series:

@@ -125,8 +125,13 @@ def design_temperature_99(hourly: pd.DataFrame) -> float:
     return float(np.nanpercentile(hourly["temp"].to_numpy(dtype="float64"), 1))
 
 
+def design_temperature_1(hourly: pd.DataFrame) -> float:
+    """Temperature (F) that hourly readings are above only 1% of the time: the hot-weather design temperature."""
+    return float(np.nanpercentile(hourly["temp"].to_numpy(dtype="float64"), 99))
+
+
 def normals(hourly: pd.DataFrame, tz: str = DEFAULT_TZ) -> dict:
-    """Annual HDD65/CDD65 (from local-day mean temperature), 99% design temperature, years covered.
+    """Annual HDD65/CDD65 (from local-day mean temperature), 99% and 1% design temperatures, years covered.
 
     Degree days are the mean per day scaled to 365 days, so leap years and a partial
     first/last year do not distort the annual figure.
@@ -140,6 +145,7 @@ def normals(hourly: pd.DataFrame, tz: str = DEFAULT_TZ) -> dict:
         "hdd65_annual": float(hdd),
         "cdd65_annual": float(cdd),
         "design_temp_99": design_temperature_99(hourly),
+        "design_temp_1": design_temperature_1(hourly),
         "years": [int(hourly.index.year.min()), int(hourly.index.year.max())],
     }
 

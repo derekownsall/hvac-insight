@@ -101,15 +101,22 @@
     box.append(h('p', { class: 'details' }, 'The maximum is the unit’s own observed one, ' + num(l.max_w, 0) + ' W (not a rating), over ' + num(l.running_h, 0) + ' running hours.'));
   }
 
+  // heating always; cooling once it has a fit, or once cooling has run so its reason is worth saying
   function baseline(j) {
-    const box = $('pw-base'), b = j.baseline;
+    const box = $('pw-base'), c = j.baseline_cool;
+    energy(box, j.baseline, false);
+    if (c && (c.ok || c.ran > 0)) energy(box, c, true);
+  }
+
+  function energy(box, b, cooling) {
+    const what = cooling ? 'Cooling' : 'Heating';
     if (!b || !b.ok) { waiting(box, b ? b.message : 'no power readings yet'); return; }
     const iv = b.kwh_per_dd_interval;
-    box.append(h('p', { class: 'answer' }, (b.early ? 'Early estimate: about ' : 'About '), ...big(b.kwh_per_dd, 2, 'kWh'), ' for each °F-day'
+    box.append(h('p', { class: 'answer' }, what + ': ' + (b.early ? 'early estimate, about ' : 'about '), ...big(b.kwh_per_dd, 2, 'kWh'), ' for each °F-day'
       + (iv ? ' (90% range ' + num(iv[0], 2) + ' to ' + num(iv[1], 2) + ')' : '') + ', from ' + b.n + ' days, grade ' + b.grade + '.'));
     const xs = b.points.map(p => p.out_mean), lo = Math.min(...xs), hi = Math.max(...xs);
     const fit = [];
-    for (let i = 0; i <= 40; i++) { const t = lo + (hi - lo) * i / 40; fit.push([t, b.base_kwh + b.kwh_per_dd * Math.max(0, b.balance_point - t)]); }
+    for (let i = 0; i <= 40; i++) { const t = lo + (hi - lo) * i / 40; fit.push([t, b.base_kwh + b.kwh_per_dd * Math.max(0, cooling ? t - b.balance_point : b.balance_point - t)]); }
     chart(box, {
       tooltip: { trigger: 'item' }, legend: { top: 0 }, grid: { left: 52, right: 16, top: 34, bottom: 40 },
       xAxis: { type: 'value', scale: true, name: 'mean outdoor °F', nameLocation: 'middle', nameGap: 26 }, yAxis: { type: 'value', name: 'kWh a day' },
@@ -117,7 +124,7 @@
         { name: 'Measured day', type: 'scatter', itemStyle: { color: ink2 }, data: b.points.map(p => [p.out_mean, +p.kwh.toFixed(2)]) },
         { name: 'Fitted', type: 'line', showSymbol: false, itemStyle: { color: action }, data: fit },
       ],
-    }, 'Daily kWh against mean outdoor temperature with the fitted line');
+    }, what + ' days: daily kWh against mean outdoor temperature with the fitted line');
   }
 
   function rising(j) {

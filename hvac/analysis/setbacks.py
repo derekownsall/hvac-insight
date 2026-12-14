@@ -1,4 +1,5 @@
-"""Setbacks and presets: what lowering the heating setpoint really saves (spec: setbacks, advice only).
+"""Setbacks and presets: what lowering the heating setpoint, or raising the cooling setpoint, really saves (spec:
+setbacks, advice only).
 
 Three pieces:
 
@@ -12,6 +13,11 @@ Three pieces:
 * ``simulated`` (kind ``setback_simulated``) runs the fitted thermal model through every event twice, once
   with the setpoints that were really used and once with the setpoint held at its pre-setback value, and reports
   the net runtime difference (recovery included). Intervals come from 100 draws of the model parameters.
+
+**Cooling** is the mirror image (``mode="cool"``, kinds ``setback_measured_cool`` and ``setback_simulated_cool``): a
+setback is *raising* the cooling setpoint by at least 2 degF for at least an hour, ended by a fall; the house has
+recovered when the reading is down to within 0.5 degF above the restored setpoint; the runtime is the cooling runtime,
+the baseline is ``fit_cooling``, the thermal model is ``rc_cool`` and the outdoor bands are ``COOL_BANDS``.
 
 Everything here is analysis. The app never sends a setpoint to the thermostat: a result is advice, not a command.
 
@@ -33,7 +39,7 @@ Documented simplifications:
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -50,6 +56,8 @@ if TYPE_CHECKING:  # pragma: no cover
 
 MEASURED = "setback_measured"
 SIMULATED = "setback_simulated"
+MEASURED_COOL = "setback_measured_cool"
+SIMULATED_COOL = "setback_simulated_cool"
 WINDOW_DAYS = 120
 
 MIN_DROP_F = 2.0               # a setback is a fall of at least this much
@@ -70,17 +78,50 @@ BANDS: tuple[tuple[str, float, float], ...] = (
     ("<15", -math.inf, 15.0), ("15–30", 15.0, 30.0), ("30–45", 30.0, 45.0), ("≥45", 45.0, math.inf),
 )
 BAND_LABELS = tuple(b[0] for b in BANDS)
+COOL_BANDS: tuple[tuple[str, float, float], ...] = (
+    ("<70", -math.inf, 70.0), ("70–75", 70.0, 75.0), ("75–80", 75.0, 80.0), ("≥80", 80.0, math.inf),
+)
+COOL_BAND_LABELS = tuple(b[0] for b in COOL_BANDS)
+
+
+@dataclass(frozen=True)
+class _Mode:
+    """What differs between heating and cooling setbacks."""
+
+    sign: float                  # +1: a setback lowers the setpoint; -1: it raises it
+    season: str                  # day["season"], and the word used in messages
+    measured: str
+    simulated: str
+    rc_kind: str
+    bands: tuple[tuple[str, float, float], ...]
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        return tuple(b[0] for b in self.bands)
+
+    @property
+    def no_events(self) -> str:
+        step = "drop" if self.sign > 0 else "rise"
+        return f"no setback events (a {self.season} setpoint {step} of 2 F or more lasting an hour) were found in the window"
+
+
+MODES = {
+    "heat": _Mode(1.0, "heating", MEASURED, SIMULATED, "rc_heat", BANDS),
+    "cool": _Mode(-1.0, "cooling", MEASURED_COOL, SIMULATED_COOL, "rc_cool", COOL_BANDS),
+}
 # refusals that more data will not cure (the page shows them as they are, not as "not enough data yet")
 NOT_ABOUT_DATA = ("every heating day", "almost every heating day", "the baseline model predicts no heating runtime",
+                  "every cooling day", "almost every cooling day", "the baseline model predicts no cooling runtime",
                   "setback simulation needs")
 EVENT_COLUMNS = ["start", "end", "from_sp", "to_sp", "restored_sp", "preset_id", "recovery_end", "recovery_rate_f_per_h"]
 
 
-def band_of(out_mean: float) -> str | None:
-    """The outdoor-temperature band (daily mean degF) a day falls in, None if unknown."""
+def band_of(out_mean: float, mode: str = "heat") -> str | None:
+    """The outdoor-temperature band (daily mean degF) a day falls in (``mode`` picks the heating or cooling bands),
+    None if unknown."""
     if out_mean is None or not np.isfinite(out_mean):
         return None
-    for label, lo, hi in BANDS:
+    for label, lo, hi in MODES[mode].bands:
         if lo <= out_mean < hi:
             return label
     return None
@@ -97,8 +138,14 @@ def _empty_events() -> pd.DataFrame:
     })
 
 
-def detect_events(samples: pd.DataFrame, gaps: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Heating setback events in ``samples`` (a ``load_samples`` frame).
+def detect_events(samples: pd.DataFrame, gaps: pd.DataFrame | None = None, mode: str = "heat") -> pd.DataFrame:
+    """Heating (``mode="heat"``, the default) or cooling (``mode="cool"``) setback events.
+
+    Cooling is the mirror image of what follows: cool mode, the cooling setpoint *rises* by at least 2 degF and the
+    event ends when it *falls* by that much; ``to_sp`` is the highest setpoint, ``recovery_end`` the first reading at
+    most ``restored_sp + 0.5``, and ``recovery_rate_f_per_h`` the degrees *lost* per hour (positive, as in heating).
+
+    Heating setback events in ``samples`` (a ``load_samples`` frame).
 
     An event starts when the heating setpoint falls by at least 2 degF between two samples while the
     thermostat is in heat mode, and ends at the first later sample where the setpoint has risen by at least 2 degF
@@ -114,13 +161,15 @@ def detect_events(samples: pd.DataFrame, gaps: pd.DataFrame | None = None) -> pd
     ``gaps`` (``load_gaps``): the collector was not listening then, so the samples say nothing about it. An event that
     overlaps a gap is dropped (its fall or its rise may have happened unseen), and a recovery that spans one is
     reported as not seen (the first sample after a gap would otherwise end it late and understate the rate)."""
+    sign = MODES[mode].sign
     if len(samples) == 0:
         return _empty_events()
     s = samples.sort_index(kind="stable")
     t = s.index
-    sp = pd.to_numeric(s["heat_sp"], errors="coerce").to_numpy(dtype="float64")
-    indoor = pd.to_numeric(s["indoor_temp"], errors="coerce").to_numpy(dtype="float64")
-    heat = (s["mode_name"] == "heat").to_numpy() & np.isfinite(sp)
+    # cooling is searched with both temperatures negated, so that a setback is a fall in either mode
+    sp = sign * pd.to_numeric(s[f"{mode}_sp"], errors="coerce").to_numpy(dtype="float64")
+    indoor = sign * pd.to_numeric(s["indoor_temp"], errors="coerce").to_numpy(dtype="float64")
+    active = (s["mode_name"] == mode).to_numpy() & np.isfinite(sp)
     preset = pd.array(s["preset_id"], dtype="Int64") if "preset_id" in s else pd.array([pd.NA] * len(s), dtype="Int64")
     n = len(s)
     out: list[dict] = []
@@ -128,14 +177,14 @@ def detect_events(samples: pd.DataFrame, gaps: pd.DataFrame | None = None) -> pd
     start_i = -1
     lo = from_sp = 0.0
     for i in range(n):
-        if not heat[i]:
-            start_i, prev = -1, None  # not heating: an open event cannot be ended by a rise
+        if not active[i]:
+            start_i, prev = -1, None  # not in this mode: an open event cannot be ended by a rise
             continue
         if start_i >= 0:
             lo = min(lo, sp[i])
             if sp[i] >= lo + MIN_DROP_F:
                 if t[i] - t[start_i] >= MIN_DURATION:
-                    out.append(_event(t, indoor, heat, sp, preset, start_i, i, from_sp, lo))
+                    out.append(_event(t, indoor, active, sp, preset, start_i, i, from_sp, lo))
                 start_i, prev = -1, sp[i]
                 continue
         elif prev is not None and sp[i] <= prev - MIN_DROP_F:
@@ -156,6 +205,8 @@ def detect_events(samples: pd.DataFrame, gaps: pd.DataFrame | None = None) -> pd
         if not out:
             return _empty_events()
     df = pd.DataFrame(out, columns=EVENT_COLUMNS)
+    for col in ("from_sp", "to_sp", "restored_sp"):
+        df[col] = sign * df[col].astype("float64")
     df["start"] = pd.DatetimeIndex(df["start"]).as_unit("ns")
     df["end"] = pd.DatetimeIndex(df["end"]).as_unit("ns")
     df["recovery_end"] = pd.to_datetime(df["recovery_end"], utc=True).dt.as_unit("ns")
@@ -163,13 +214,14 @@ def detect_events(samples: pd.DataFrame, gaps: pd.DataFrame | None = None) -> pd
     return df.astype({"from_sp": "float64", "to_sp": "float64", "restored_sp": "float64", "recovery_rate_f_per_h": "float64"})
 
 
-def _event(t, indoor, heat, sp, preset, a: int, b: int, from_sp: float, to_sp: float) -> dict:
-    """One event from samples ``a`` (first low) to ``b`` (the rise), with its recovery."""
+def _event(t, indoor, active, sp, preset, a: int, b: int, from_sp: float, to_sp: float) -> dict:
+    """One event from samples ``a`` (first low) to ``b`` (the rise), with its recovery. In cooling the temperatures
+    arrive negated (see ``detect_events``)."""
     restored = float(sp[b])
     target = restored - RECOVERY_TOLERANCE_F
     rec_end, rate = pd.NaT, np.nan
     for k in range(b, len(t)):
-        if t[k] - t[b] > RECOVERY_LOOKAHEAD or not heat[k] or (k > b and sp[k] <= restored - MIN_DROP_F):
+        if t[k] - t[b] > RECOVERY_LOOKAHEAD or not active[k] or (k > b and sp[k] <= restored - MIN_DROP_F):
             break  # out of range, mode changed or a new setback began: recovery was not observed
         if np.isfinite(indoor[k]) and indoor[k] >= target:
             rec_end = t[k]
@@ -217,47 +269,50 @@ def _cell_key(preset: str, band: str) -> str:
 
 
 def measured(days: pd.DataFrame, events: pd.DataFrame, cp: AnalysisResult, *, tz: str = DEFAULT_TZ,
-             n_boot: int = BOOT_N, seed: int = 0) -> AnalysisResult:
+             n_boot: int = BOOT_N, seed: int = 0, mode: str = "heat") -> AnalysisResult:
     """Runtime on setback days against the baseline model, relative to the same on other days (kind ``setback_measured``).
 
     ``days`` are the daily rows (``load_days``), ``events`` from ``detect_events``, ``cp`` a heating change-point fit
     (``fit_heating``). For each preset (and all presets together) and each outdoor band (and all bands together):
     mean residual (actual - predicted runtime) on setback days minus the mean residual on other days of the
     same band, as a percentage of the mean predicted runtime on those setback days. Negative: setback days used less
-    than the model expects. 90% intervals from a weekly block bootstrap. A cell needs at least 5 days on each side. An early
+    than the model expects. With ``mode="cool"`` (kind ``setback_measured_cool``) the days are the cooling days, the runtime
+    the cooling runtime, ``cp`` a ``fit_cooling`` result and the bands ``COOL_BANDS``. 90% intervals from a weekly block bootstrap. A cell needs at least 5 days on each side. An early
     baseline (``details["early"]``, 5-20 days) is a refusal: a provisional fit's residuals are not a measurement."""
+    m = MODES[mode]
+    kind, season, runtime_col = m.measured, m.season, f"runtime_{mode}_min"
     if not cp.ok:
-        return AnalysisResult.refuse(MEASURED, f"the baseline heating model is not available yet ({cp.refusal})")
+        return AnalysisResult.refuse(kind, f"the baseline {season} model is not available yet ({cp.refusal})")
     if (cp.details or {}).get("early"):
         return AnalysisResult.refuse(
-            MEASURED, f"the baseline heating model is only an early estimate from {cp.n} usable days; setback savings are measured "
+            kind, f"the baseline {season} model is only an early estimate from {cp.n} usable days; setback savings are measured "
                       f"against the full model, which needs {changepoint.MIN_DAYS} days")
     if len(events) == 0:
-        return AnalysisResult.refuse(MEASURED, "no setback events (a heating setpoint drop of 2 F or more lasting an hour) were found in the window")
-    need = {"out_mean", "runtime_heat_min", "season", "excluded_reason"}
+        return AnalysisResult.refuse(kind, m.no_events)
+    need = {"out_mean", runtime_col, "season", "excluded_reason"}
     if len(days) == 0 or not need <= set(days.columns):
-        return AnalysisResult.refuse(MEASURED, "no usable heating days in the window yet")
-    ok = (days["season"] == "heating") & days["excluded_reason"].isna()
+        return AnalysisResult.refuse(kind, f"no usable {season} days in the window yet")
+    ok = (days["season"] == season) & days["excluded_reason"].isna()
     d = days[ok].sort_index()
     pred = changepoint.predict(cp, d)
-    runtime = pd.to_numeric(d["runtime_heat_min"], errors="coerce").astype("float64")
+    runtime = pd.to_numeric(d[runtime_col], errors="coerce").astype("float64")
     out = pd.to_numeric(d["out_mean"], errors="coerce").astype("float64")
     keep = pred.notna() & runtime.notna() & out.notna()
     d, pred, runtime, out = d[keep], pred[keep], runtime[keep], out[keep]
     if len(d) == 0:
-        return AnalysisResult.refuse(MEASURED, "no usable heating days in the window yet")
+        return AnalysisResult.refuse(kind, f"no usable {season} days in the window yet")
 
     sb_days = _setback_days(events, tz)
     idx = pd.DatetimeIndex(d.index)
     is_sb = np.array([x in sb_days for x in idx])
     preset = np.array([sb_days.get(x, "") for x in idx], dtype=object)
-    band = np.array([band_of(v) or "" for v in out], dtype=object)
+    band = np.array([band_of(v, mode) or "" for v in out], dtype=object)
     frame = pd.DataFrame({"resid": (runtime - pred).to_numpy(), "pred": pred.to_numpy()}, index=idx)
 
     presets = ["all"] + sorted({p for p in preset[is_sb]})
     cells: list[dict] = []
     for p in presets:
-        for b in ("all", *BAND_LABELS):
+        for b in ("all", *m.labels):
             in_band = np.ones(len(d), dtype=bool) if b == "all" else band == b
             sb = is_sb & in_band & (np.ones(len(d), dtype=bool) if p == "all" else preset == p)
             ns = ~is_sb & in_band
@@ -274,8 +329,8 @@ def measured(days: pd.DataFrame, events: pd.DataFrame, cp: AnalysisResult, *, tz
     good = [c for c in cells if c["ok"]]
     if int((~is_sb).sum()) < MIN_DAYS_PER_SIDE:
         return AnalysisResult.refuse(
-            MEASURED,
-            f"{'every' if not (~is_sb).any() else 'almost every'} heating day in the window has a setback "
+            kind,
+            f"{'every' if not (~is_sb).any() else 'almost every'} {season} day in the window has a setback "
             f"({int(is_sb.sum())} setback and {int((~is_sb).sum())} ordinary day(s); an overnight setback touches the evening it starts "
             f"and the morning it ends), so there are not {MIN_DAYS_PER_SIDE} ordinary days to measure against; "
             "the simulated estimate uses the thermal model instead",
@@ -284,9 +339,9 @@ def measured(days: pd.DataFrame, events: pd.DataFrame, cp: AnalysisResult, *, tz
     if not good:
         have = int(is_sb.sum())
         return AnalysisResult.refuse(
-            MEASURED,
+            kind,
             f"no outdoor-temperature band has at least {MIN_DAYS_PER_SIDE} setback days and {MIN_DAYS_PER_SIDE} other days to compare "
-            f"({have} setback and {int((~is_sb).sum())} other heating days in the window)",
+            f"({have} setback and {int((~is_sb).sum())} other {season} days in the window)",
             n=len(d),
         )
 
@@ -324,13 +379,13 @@ def measured(days: pd.DataFrame, events: pd.DataFrame, cp: AnalysisResult, *, tz
     for c in cells:
         c.pop("key", None)
     if not values:
-        return AnalysisResult.refuse(MEASURED, "the baseline model predicts no heating runtime on the setback days, so there is nothing to compare", n=len(d))
+        return AnalysisResult.refuse(kind, f"the baseline model predicts no {season} runtime on the setback days, so there is nothing to compare", n=len(d))
     details = {
-        "rows": cells, "bands": list(BAND_LABELS), "setback_days": int(is_sb.sum()), "other_days": int((~is_sb).sum()),
+        "rows": cells, "bands": list(m.labels), "setback_days": int(is_sb.sum()), "other_days": int((~is_sb).sum()),
         "note": "negative = setback days used less runtime than the baseline model predicts, compared with the same gap on other days; "
                 "a day is a setback day when events cover at least an hour of it (an overnight setback makes both days setback days)",
     }
-    return AnalysisResult(kind=MEASURED, ok=True, n=len(d), grade=cp.grade, values=values, intervals=intervals,
+    return AnalysisResult(kind=kind, ok=True, n=len(d), grade=cp.grade, values=values, intervals=intervals,
                           metrics={"setback_days": float(is_sb.sum()), "other_days": float((~is_sb).sum())}, details=details)
 
 
@@ -357,7 +412,7 @@ def param_draws(fit_: RCFit, n: int, seed: int) -> list[RCFit]:
     return [replace(fit_, params={name: float(row[i]) for i, name in enumerate(PARAM_NAMES)}) for row in sample]
 
 
-def _event_runs(fit_: RCFit, x: RCInputs, wins: list[dict]) -> list[tuple[float, float]]:
+def _event_runs(fit_: RCFit, x: RCInputs, wins: list[dict], mode: str) -> list[tuple[float, float]]:
     """(runtime with the actual setpoints, runtime holding the pre-setback setpoint), minutes, per window."""
     res = []
     c_off = fit_.params["c_off"]
@@ -366,13 +421,15 @@ def _event_runs(fit_: RCFit, x: RCInputs, wins: list[dict]) -> list[tuple[float,
         a = w["sp_actual"]
         x0 = (w["from_sp"] - c_off, w["from_sp"] - c_off)
         common = (x.to[sl], x.wind[sl], x.sun[sl], x.period[sl])
-        ra = rc_model.simulate(fit_, *common, a, x0, "heat", substeps=SUBSTEPS).run[w["warm"]:].sum() * 5.0
-        rb = rc_model.simulate(fit_, *common, np.full(len(a), w["from_sp"]), x0, "heat", substeps=SUBSTEPS).run[w["warm"]:].sum() * 5.0
+        wet = None if x.out_w is None else x.out_w[sl]   # the recorded outdoor moisture: only a cooling fit uses it
+        ra = rc_model.simulate(fit_, *common, a, x0, mode, substeps=SUBSTEPS, out_w=wet).run[w["warm"]:].sum() * 5.0
+        rb = rc_model.simulate(fit_, *common, np.full(len(a), w["from_sp"]), x0, mode, substeps=SUBSTEPS,
+                               out_w=wet).run[w["warm"]:].sum() * 5.0
         res.append((float(ra), float(rb)))
     return res
 
 
-def _windows(x: RCInputs, events: pd.DataFrame, tz: str) -> tuple[list[dict], list[str]]:
+def _windows(x: RCInputs, events: pd.DataFrame, tz: str, mode: str) -> tuple[list[dict], list[str]]:
     """The simulation window of every event that has complete inputs, and the reasons the others were skipped."""
     idx = pd.DatetimeIndex(x.index)
     local = idx.tz_convert(tz)
@@ -399,29 +456,33 @@ def _windows(x: RCInputs, events: pd.DataFrame, tz: str) -> tuple[list[dict], li
         mask = day_no == day_no[i_start]
         out_mean = float(np.nanmean(x.to[mask])) if mask.any() else float("nan")
         wins.append({"i0": i0, "i1": i1, "warm": warm, "from_sp": float(ev.from_sp), "sp_actual": sp,
-                     "preset": _preset_label(ev.preset_id), "band": band_of(out_mean)})
+                     "preset": _preset_label(ev.preset_id), "band": band_of(out_mean, mode)})
     return wins, skipped
 
 
 def simulated(fit: RCFit, inputs: RCInputs, events: pd.DataFrame, *, tz: str = DEFAULT_TZ,
-              n_draws: int = N_DRAWS, seed: int = 0) -> AnalysisResult:
+              n_draws: int = N_DRAWS, seed: int = 0, mode: str = "heat") -> AnalysisResult:
     """Net runtime of the setbacks, by simulating the fitted house (kind ``setback_simulated``).
 
     For every event the house starts at the pre-setback setpoint, warms up for three hours, then runs for 24 hours
     (or until the next event) twice: with the setpoints actually used and with the pre-setback setpoint held.
     The weather is the recorded one. The net difference is (setback - hold) / hold in percent of runtime, recovery after
     the setback included, pooled over the events of each preset x band cell. Intervals (90%) are percentiles over
-    ``n_draws`` draws of the model parameters (``details["interval_basis"]`` says when none were available)."""
-    if fit.mode != "heat" or inputs.mode != "heat":
-        return AnalysisResult.refuse(SIMULATED, "setback simulation needs the heating-mode thermal model")
+    ``n_draws`` draws of the model parameters (``details["interval_basis"]`` says when none were available).
+    With ``mode="cool"`` (kind ``setback_simulated_cool``) ``fit`` and ``inputs`` are the cooling ones and ``events``
+    come from ``detect_events(..., mode="cool")``."""
+    m = MODES[mode]
+    kind = m.simulated
+    if fit.mode != mode or inputs.mode != mode:
+        return AnalysisResult.refuse(kind, f"setback simulation needs the {m.season}-mode thermal model")
     if len(events) == 0:
-        return AnalysisResult.refuse(SIMULATED, "no setback events (a heating setpoint drop of 2 F or more lasting an hour) were found in the window")
-    wins, skipped = _windows(inputs, events, tz)
+        return AnalysisResult.refuse(kind, m.no_events)
+    wins, skipped = _windows(inputs, events, tz, mode)
     if not wins:
-        return AnalysisResult.refuse(SIMULATED, f"none of the {len(events)} setback event(s) has complete weather and thermostat inputs ({', '.join(sorted(set(skipped)))})")
-    runs = _event_runs(fit, inputs, wins)
+        return AnalysisResult.refuse(kind, f"none of the {len(events)} setback event(s) has complete weather and thermostat inputs ({', '.join(sorted(set(skipped)))})")
+    runs = _event_runs(fit, inputs, wins, mode)
     draws = param_draws(fit, n_draws, seed)
-    draw_runs = [_event_runs(d, inputs, wins) for d in draws]
+    draw_runs = [_event_runs(d, inputs, wins, mode) for d in draws]
 
     def pooled(rs: list[tuple[float, float]], sel: list[int]) -> float:
         a, b = sum(rs[i][0] for i in sel), sum(rs[i][1] for i in sel)
@@ -430,7 +491,7 @@ def simulated(fit: RCFit, inputs: RCInputs, events: pd.DataFrame, *, tz: str = D
     presets = ["all"] + sorted({w["preset"] for w in wins})
     cells, values, intervals = [], {}, {}
     for p in presets:
-        for b in ("all", *BAND_LABELS):
+        for b in ("all", *m.labels):
             sel = [i for i, w in enumerate(wins) if (p == "all" or w["preset"] == p) and (b == "all" or w["band"] == b)]
             cell = {"preset": p, "band": b, "n": len(sel), "ok": False, "pct": None, "lo": None, "hi": None, "refusal": None}
             cells.append(cell)
@@ -449,11 +510,11 @@ def simulated(fit: RCFit, inputs: RCInputs, events: pd.DataFrame, *, tz: str = D
                 cell["lo"], cell["hi"] = interval(draw_pct, CI_LEVEL)
                 intervals[f"pct:{key}"] = (cell["lo"], cell["hi"])
     details = {
-        "rows": cells, "bands": list(BAND_LABELS), "events_used": len(wins), "events_skipped": len(skipped), "draws": len(draws),
+        "rows": cells, "bands": list(m.labels), "events_used": len(wins), "events_skipped": len(skipped), "draws": len(draws),
         "interval_basis": "model parameter draws" if draws else "none: the fitted model carries no parameter uncertainty",
         "note": "negative = the setback used less runtime than holding the pre-setback setpoint over the same hours, recovery included",
     }
-    return AnalysisResult(kind=SIMULATED, ok=bool(values), refusal=None if values else "no usable setback events", n=len(wins),
+    return AnalysisResult(kind=kind, ok=bool(values), refusal=None if values else "no usable setback events", n=len(wins),
                           grade="insufficient", values=values, intervals=intervals, details=details)
 
 
@@ -466,26 +527,44 @@ def _tz(inp: EngineInput) -> str:
     return inp.settings.get("tz") or DEFAULT_TZ
 
 
-def run_measured(inp: EngineInput) -> AnalysisResult:
-    cp = changepoint.fit_heating(inp.days, extended=False)
+def _run_measured(inp: EngineInput, mode: str) -> AnalysisResult:
+    fit_baseline = changepoint.fit_heating if mode == "heat" else changepoint.fit_cooling
+    cp = fit_baseline(inp.days, extended=False)
     gaps = load_gaps(inp.conn, inp.start, inp.end)
-    return measured(inp.days, detect_events(inp.samples, gaps), cp, tz=_tz(inp))
+    return measured(inp.days, detect_events(inp.samples, gaps, mode), cp, tz=_tz(inp), mode=mode)
 
 
-def run_simulated(inp: EngineInput) -> AnalysisResult:
+def run_measured(inp: EngineInput) -> AnalysisResult:
+    return _run_measured(inp, "heat")
+
+
+def run_measured_cool(inp: EngineInput) -> AnalysisResult:
+    return _run_measured(inp, "cool")
+
+
+def _run_simulated(inp: EngineInput, mode: str) -> AnalysisResult:
     from hvac.analysis import engine
 
-    events = detect_events(inp.samples, load_gaps(inp.conn, inp.start, inp.end))
+    m = MODES[mode]
+    events = detect_events(inp.samples, load_gaps(inp.conn, inp.start, inp.end), mode)
     if len(events) == 0:
-        return AnalysisResult.refuse(SIMULATED, "no setback events (a heating setpoint drop of 2 F or more lasting an hour) were found in the window")
-    stored = engine.latest(inp.conn, "rc_heat")
-    fit_ = fit_from_result(stored)
+        return AnalysisResult.refuse(m.simulated, m.no_events)
+    stored = engine.latest(inp.conn, m.rc_kind)
+    fit_ = fit_from_result(stored, mode)
     if fit_ is None:
         why = "the thermal model has not run yet" if stored is None else (stored.refusal or "it could not be rebuilt")
-        return AnalysisResult.refuse(SIMULATED, f"the heating thermal model is not available yet ({why})")
+        return AnalysisResult.refuse(m.simulated, f"the {m.season} thermal model is not available yet ({why})")
     tz = _tz(inp)
     start, end = max(pd.Timestamp(inp.start), pd.Timestamp(inp.baseline_start)), pd.Timestamp(inp.end)
     gaps = load_gaps(inp.conn, start, end)
     wx = load_weather(inp.conn, start - pd.Timedelta(hours=2), end + pd.Timedelta(hours=2), "5min")
-    x = rc_model.build_inputs(inp.samples, wx, start, end, tz, "heat", gaps=gaps, known_until=inp.samples.attrs.get("known_until"))
-    return simulated(fit_, x, events, tz=tz)
+    x = rc_model.build_inputs(inp.samples, wx, start, end, tz, mode, gaps=gaps, known_until=inp.samples.attrs.get("known_until"))
+    return simulated(fit_, x, events, tz=tz, mode=mode)
+
+
+def run_simulated(inp: EngineInput) -> AnalysisResult:
+    return _run_simulated(inp, "heat")
+
+
+def run_simulated_cool(inp: EngineInput) -> AnalysisResult:
+    return _run_simulated(inp, "cool")

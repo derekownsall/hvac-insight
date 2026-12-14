@@ -10,6 +10,11 @@ Model, on a 5-minute grid with zero-order-held inputs and exact discretisation::
     dTi/dt = -(k_ua + k_inf wind)(Ti - To) + k_m (Tm - Ti) + a . sun + g_period + run (q0 + q1 (To - 32))
     dTm/dt = (k_m / r_m)(Ti - Tm)
 
+Cooling only: the delivery is ``q0 + q1 (To - 32) + q_w (W - w_ref)``, ``W`` the outdoor moisture in g of water per kg of
+dry air. Part of an air conditioner's work goes into drying the air, so a muggy day removes less heat per minute of
+running (``q0 < 0``, ``q_w >= 0``). ``w_ref`` is the mean moisture of the fitted window, so ``q0`` keeps meaning the output
+in that window's typical weather. ``q_w`` is fitted only when the moisture is known and varies; it is 0 otherwise.
+
 Measurements: the thermostat reading is the air temperature plus ``c_off``, rounded to a whole degF. The
 rounding is modelled as noise of variance 1/12 (plus 0.05 degF of sensor noise) at every grid point, and each
 1 degF step of the reading is an extra, sharper observation (the true temperature crossed the midpoint at that
@@ -59,6 +64,7 @@ from statsmodels.tsa.statespace import kalman_filter
 from statsmodels.tsa.statespace.kalman_filter import KalmanFilter
 
 from hvac.analysis.frames import state_on_grid
+from hvac.analysis.humidity import moisture_gkg
 from hvac.analysis.stats import AnalysisResult, cv_rmse, grade, nmbe
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -73,7 +79,7 @@ WALLS = ("n", "e", "s", "w")
 
 PARAM_NAMES = (
     "k_ua", "k_inf", "r_m", "k_m", "a_n", "a_e", "a_s", "a_w", "a_roof",
-    "g_night", "g_morning", "g_day", "g_evening", "q0", "q1", "c_off", "log_qproc",
+    "g_night", "g_morning", "g_day", "g_evening", "q0", "q1", "c_off", "log_qproc", "q_w",
 )
 P = {name: i for i, name in enumerate(PARAM_NAMES)}
 SUN_PARAMS = ("a_n", "a_e", "a_s", "a_w", "a_roof")
@@ -87,6 +93,8 @@ STRUCTURES = {
 }
 _SIMPLICITY = list(STRUCTURES)  # simplest first
 
+MOIST_MIN_KNOWN = 0.95          # q_w is fitted only if this share of the usable steps has a known outdoor moisture
+MOIST_MIN_SD = 0.5              # ... and it varies at least this much (g/kg): otherwise it cannot be told from q0
 MEAS_VAR = 1 / 12 + 0.05**2     # quantisation + sensor noise, degF^2, at every grid point
 STEP_VAR = 0.02                 # the midpoint observation at a 1 degF step
 QUANT_Z = 1.645                 # the quantisation-sensitivity term puts the other fit at the edge of the 90% interval
@@ -149,6 +157,7 @@ def _space(mode: str) -> _Space:
         "q1": (-1.0, 1.0, False, 0.01, 4.0),
         "c_off": (-3.0, 3.0, False, 0.1, 5.0),
         "log_qproc": (-9.0, 3.0, False, 1.0, 1.5),
+        "q_w": (0.0, 1.5, False, 0.02, 3.0),
     }
     lo = np.array([rows[n][0] for n in PARAM_NAMES])
     hi = np.array([rows[n][1] for n in PARAM_NAMES])
@@ -162,13 +171,14 @@ def _space(mode: str) -> _Space:
     return _Space(lo, hi, log, scale, sign, jitter)
 
 
-def _free_mask(structure: str, offset: bool = False) -> np.ndarray:
+def _free_mask(structure: str, offset: bool = False, moist: bool = False) -> np.ndarray:
     """Parameters the optimiser moves. ``c_off`` is fixed at its current value unless ``offset``: it is
     indistinguishable from the level of the internal gains (see the module note), so freeing it only slows the
     optimiser down along a flat ridge and widens every interval."""
     spec = STRUCTURES[structure]
     free = np.ones(len(PARAM_NAMES), dtype=bool)
     free[P["c_off"]] = offset
+    free[P["q_w"]] = moist
     if not spec["wind"]:
         free[P["k_inf"]] = False
     if not spec["mass"]:
@@ -209,6 +219,7 @@ class RCInputs:
     mode: str
     setpoint: np.ndarray
     _cache: dict = field(default_factory=dict, repr=False, compare=False)
+    out_w: np.ndarray | None = None   # outdoor moisture, g/kg, mean over the interval; NaN unknown
 
     def __len__(self) -> int:
         return len(self.index)
@@ -264,7 +275,9 @@ def build_inputs(
                     continue  # only whole-degree changes carry the midpoint information
                 j = int(round((pd.Timestamp(ts).as_unit("ns") - t0) / STEP))
                 steps.append((min(max(j, 0), n - 1), (a + b) / 2))
-    return RCInputs(idx, to, wind, sun, run, _period_of(idx, tz) if n else np.empty(0, dtype=int), y, steps, mode, sp)
+    wet = lambda f: moisture_gkg(col(f, "temp"), col(f, "rh"), col(f, "pressure"))  # noqa: E731
+    out_w = (wet(here) + wet(ahead)) / 2
+    return RCInputs(idx, to, wind, sun, run, _period_of(idx, tz) if n else np.empty(0, dtype=int), y, steps, mode, sp, out_w=out_w)
 
 
 def slice_inputs(x: RCInputs, i0: int, i1: int) -> RCInputs:
@@ -273,6 +286,7 @@ def slice_inputs(x: RCInputs, i0: int, i1: int) -> RCInputs:
     return RCInputs(
         x.index[i0:i1], c(x.to), c(x.wind), c(x.sun), c(x.run), c(x.period), c(x.y),
         [(j - i0, v) for j, v in x.steps if i0 <= j < i1], x.mode, c(x.setpoint),
+        out_w=None if x.out_w is None else c(x.out_w),
     )
 
 
@@ -294,6 +308,8 @@ class _Prep:
     mask: np.ndarray = field(default_factory=lambda: np.empty((2, 0), dtype=bool))  # (2, n) which observations exist
     meas_var: float = MEAS_VAR  # variance of a grid observation (the quantisation-sensitivity refit raises it)
     kfs: dict = field(default_factory=dict)
+    w: np.ndarray | None = None  # outdoor moisture per compact point (NaN unknown)
+    w_ref: float | None = None   # the moisture q_w is measured from; None: the term is off
 
     @property
     def n(self) -> int:
@@ -357,7 +373,7 @@ def _prepare(x: RCInputs) -> _Prep:
     prep = _Prep(
         gidx=gidx, first=first, last=last, to=x.to[gidx], wind=x.wind[gidx], sun=x.sun[gidx] if n else np.empty((0, 5)),
         run=x.run[gidx], period=x.period[gidx], y=y, ys=ys, y_init=y_init, n_obs=int(np.isfinite(y).sum()),
-        mask=np.isfinite(np.column_stack([y, ys])).T,
+        mask=np.isfinite(np.column_stack([y, ys])).T, w=None if x.out_w is None else x.out_w[gidx],
     )
     x._cache["prep"] = prep
     return prep
@@ -387,12 +403,31 @@ def _discretize(theta: np.ndarray, structure: str, wind: np.ndarray, dt: float) 
     }
 
 
-def _forcing(theta: np.ndarray, kappa: np.ndarray, to, sun, period, run=None):
-    """Forcing on Ti (degF/h) without the heat pump, and the heat-pump rate q0 + q1 (To - 32)."""
+def _moisture_ref(x: RCInputs) -> float | None:
+    """The mean outdoor moisture of the usable steps when ``q_w`` can be fitted to ``x`` (cooling, moisture known and
+    varying), else None."""
+    if x.mode != "cool" or x.out_w is None:
+        return None
+    w = x.out_w[_valid_steps(x)]
+    known = w[np.isfinite(w)]
+    if len(known) == 0 or len(known) < MOIST_MIN_KNOWN * len(w) or known.std() < MOIST_MIN_SD:
+        return None
+    return float(known.mean())
+
+
+def _excess(w: np.ndarray | None, ref: float | None):
+    """Moisture above the fit's reference; 0 where there is no reference or the moisture is unknown."""
+    if w is None or ref is None or not math.isfinite(ref):
+        return 0.0
+    return np.nan_to_num(np.asarray(w, dtype="float64") - ref)
+
+
+def _forcing(theta: np.ndarray, kappa: np.ndarray, to, sun, period, excess=0.0):
+    """Forcing on Ti (degF/h) without the heat pump, and the heat-pump rate q0 + q1 (To - 32) + q_w * excess."""
     a = theta[[P[n] for n in SUN_PARAMS]]
     g = theta[[P[n] for n in GAIN_PARAMS]]
     base = kappa * to + sun @ a + g[period]
-    q = theta[P["q0"]] + theta[P["q1"]] * (to - 32.0)
+    q = theta[P["q0"]] + theta[P["q1"]] * (to - 32.0) + theta[P["q_w"]] * excess
     return base, q
 
 
@@ -416,7 +451,7 @@ def _kalman(theta: np.ndarray, structure: str, prep: _Prep) -> KalmanFilter:
     n = prep.n
     d = _discretize(theta, structure, prep.wind, DT_H)
     s = d["s"]
-    base, qrate = _forcing(theta, d["kappa"], prep.to, prep.sun, prep.period)
+    base, qrate = _forcing(theta, d["kappa"], prep.to, prep.sun, prep.period, _excess(prep.w, prep.w_ref))
     f = base + prep.run * qrate
     c_off = theta[P["c_off"]]
     kf = prep.kfs.get(s)
@@ -526,7 +561,7 @@ def _residuals(theta: np.ndarray, structure: str, prep: _Prep, shift: float) -> 
 class RCFit:
     structure: str
     params: dict[str, float]
-    cov: np.ndarray                 # (17, 17) natural units, PARAM_NAMES order; NaN rows for fixed / at-bound parameters
+    cov: np.ndarray                 # (18, 18) natural units, PARAM_NAMES order; NaN rows for fixed / at-bound parameters
     loglik: float
     bic: float
     n_obs: int
@@ -543,6 +578,7 @@ class RCFit:
     fit_offset: bool = False
     model_form: str = "none"        # term added to the statistical covariance: "quantisation" | "fallback" | "none"
     quant_shift: np.ndarray | None = None  # the quantisation-sensitivity refit minus this fit (PARAM_NAMES order)
+    w_ref: float | None = None      # outdoor moisture (g/kg) q_w is measured from; None: no moisture term
 
     def theta(self) -> np.ndarray:
         return np.array([self.params[n] for n in PARAM_NAMES])
@@ -637,13 +673,16 @@ def fit(x: RCInputs, structure: str, n_starts: int = 8, seed: int = 0, *, start:
     sp = _space(x.mode)
     if prep.n < MIN_SEGMENT_POINTS or prep.n_obs < MIN_OBS:
         return _failed(structure, x.mode, prep.n_obs)
-    free = _free_mask(structure, fit_offset)
+    prep.w_ref = _moisture_ref(x)
+    free = _free_mask(structure, fit_offset, prep.w_ref is not None)
     free_idx = np.nonzero(free)[0]
     guess = _initial_guess(x, structure) if start is None else np.asarray(start, dtype=float).copy()
     if not STRUCTURES[structure]["wind"]:
         guess[P["k_inf"]] = 0.0
     if not STRUCTURES[structure]["mass"]:
         guess[P["r_m"]], guess[P["k_m"]] = 1.0, 1.0
+    if prep.w_ref is None:
+        guess[P["q_w"]] = 0.0
     ulo, uhi = sp.u_bounds()
     lin_idx = np.array([P[n] for n in (*SUN_PARAMS, *GAIN_PARAMS, "q0", "q1")])
 
@@ -713,7 +752,7 @@ def _finish(x: RCInputs, structure: str, theta: np.ndarray, loglik: float, conve
     return RCFit(
         structure, _theta_from(structure, theta), cov, loglik, bic, prep.n_obs, float("nan"), float("nan"),
         _tau(theta, structure), converged, x.mode, k, tuple(n for n, b in zip(PARAM_NAMES, at_bound) if b), method,
-        fit_offset=fit_offset, model_form=model_form, quant_shift=shift,
+        fit_offset=fit_offset, model_form=model_form, quant_shift=shift, w_ref=prep.w_ref,
     )
 
 
@@ -835,7 +874,8 @@ def _concat_blocks(x: RCInputs, blocks: list[tuple[int, int]]) -> RCInputs:
     """Blocks of ``x`` joined end to end with one unknown interval between them (so the filter restarts)."""
     pieces, steps, offset = [], [], 0
     pad_i = lambda a, fill: np.concatenate([a, np.full((1,) + a.shape[1:], fill, dtype=float)])  # noqa: E731
-    cols: dict[str, list] = {k: [] for k in ("to", "wind", "sun", "run", "period", "y", "setpoint")}
+    names = ("to", "wind", "sun", "run", "period", "y", "setpoint") + (("out_w",) if x.out_w is not None else ())
+    cols: dict[str, list] = {k: [] for k in names}
     for a, b in blocks:
         s = slice_inputs(x, a, b)
         for k in cols:
@@ -847,12 +887,13 @@ def _concat_blocks(x: RCInputs, blocks: list[tuple[int, int]]) -> RCInputs:
     joined["period"] = joined["period"].astype(int)
     index = pd.date_range("2000-01-01", periods=offset, freq="5min", tz="UTC")
     return RCInputs(index, joined["to"], joined["wind"], joined["sun"], joined["run"], joined["period"], joined["y"],
-                    steps, x.mode, joined["setpoint"])
+                    steps, x.mode, joined["setpoint"], out_w=joined.get("out_w"))
 
 
 # ---------------------------------------------------------------------------------- filtering outputs
 def _filtered(fitres: RCFit, x: RCInputs):
     prep = _prepare(x)
+    prep.w_ref = fitres.w_ref
     return prep, _filter_run(fitres.theta(), fitres.structure, prep)
 
 
@@ -882,7 +923,7 @@ def predict_one_step(fit_: RCFit, x: RCInputs) -> np.ndarray:
 def fit_from_result(result: AnalysisResult | None, mode: str = "heat") -> RCFit | None:
     """Rebuild a simulation-ready ``RCFit`` from a stored ``rc_heat`` / ``rc_cool`` result (values, intervals,
     structure, process noise), or None when it is missing, a refusal or lacks the parameters. The covariance is
-    ``details["param_cov"]`` (the full 17 x 17 matrix in ``PARAM_NAMES`` order, already including the
+    ``details["param_cov"]`` (the full matrix in ``PARAM_NAMES`` order, already including the
     quantisation-sensitivity term) when the result has one; results stored before it was kept fall back to
     variances from the stored intervals (independent, no correlations; parameters without an interval get zero
     variance)."""
@@ -915,16 +956,19 @@ def fit_from_result(result: AnalysisResult | None, mode: str = "heat") -> RCFit 
     return RCFit(
         structure=result.details["structure"], params=params, cov=cov, loglik=nan, bic=nan, n_obs=int(result.n),
         holdout_rmse_1step=nan, holdout_rmse_24h=nan, tau_h=float(tau) if tau is not None else nan, converged=True, mode=mode,
+        w_ref=result.details.get("w_ref_gkg"),
     )
 
 
 def _stored_cov(raw) -> np.ndarray | None:
-    """``details["param_cov"]`` as a symmetric (17, 17) array with unknown entries 0, or None if unusable."""
+    """``details["param_cov"]`` as a symmetric (18, 18) array with unknown entries 0, or None if unusable."""
     n_par = len(PARAM_NAMES)
     try:
         arr = np.array(raw, dtype="float64")
     except (TypeError, ValueError):
         return None
+    if arr.shape == (n_par - 1, n_par - 1):   # stored before q_w (the last parameter) existed
+        arr = np.pad(arr, ((0, 1), (0, 1)))
     if arr.shape != (n_par, n_par):
         return None
     arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
@@ -948,13 +992,14 @@ class SimResult:
 def simulate(
     fit_: RCFit, to, wind, sun, period, setpoint, x0: tuple[float, float], mode: str, deadband: float = 0.5,
     min_on_steps: int = 1, capacity_scale: float = 1.0, heat_on: bool = True, *, index: pd.DatetimeIndex | None = None,
-    substeps: int = 5,
+    substeps: int = 5, out_w=None,
 ) -> SimResult:
     """Run the fitted house under a thermostat: heating turns on when the reading (Ti + c_off) falls below
     ``setpoint - deadband`` and off when it reaches ``setpoint + deadband`` (cooling: the mirror image). One
     entry per 5-minute step in every input array; the thermostat looks at the reading ``substeps`` times per step
     (default every minute) with the inputs held. ``capacity_scale`` scales the heat-pump delivery, ``heat_on=False``
-    keeps the equipment off (the house coasting), ``min_on_steps`` is the shortest run once started."""
+    keeps the equipment off (the house coasting), ``min_on_steps`` is the shortest run once started. ``out_w`` is the
+    outdoor moisture (g/kg) per step for a cooling fit with a moisture term; without it the fit's reference is used."""
     to = np.asarray(to, dtype=float)
     n = len(to)
     wind, setpoint = np.asarray(wind, dtype=float), np.asarray(setpoint, dtype=float)
@@ -962,7 +1007,7 @@ def simulate(
     theta = fit_.theta()
     dt = DT_H / substeps
     d = _discretize(theta, fit_.structure, wind, dt)
-    base, qrate = _forcing(theta, d["kappa"], to, sun, period)
+    base, qrate = _forcing(theta, d["kappa"], to, sun, period, _excess(out_w, fit_.w_ref))
     two = d["s"] == 2
     psi1, psi2 = d["psi1"], d.get("psi2")
     c_off = theta[P["c_off"]]
@@ -1023,7 +1068,7 @@ def simulate(
 def _mean_forecast(theta: np.ndarray, structure: str, prep: _Prep, k0: np.ndarray, steps: int, x0: np.ndarray) -> np.ndarray:
     """Open-loop state means for blocks starting at compact points ``k0`` (``steps`` steps each, actual runs)."""
     d = _discretize(theta, structure, prep.wind, DT_H)
-    base, qrate = _forcing(theta, d["kappa"], prep.to, prep.sun, prep.period)
+    base, qrate = _forcing(theta, d["kappa"], prep.to, prep.sun, prep.period, _excess(prep.w, prep.w_ref))
     f = base + prep.run * qrate
     s = d["s"]
     out = np.empty((len(k0), steps + 1, s))
@@ -1100,7 +1145,7 @@ def _runtime_metrics(fit_: RCFit, x: RCInputs, prep: _Prep, filt: np.ndarray, bl
         x0 = (float(filt[0, b]), float(filt[-1, b]))
         r = simulate(
             fit_, prep.to[sl], prep.wind[sl], prep.sun[sl], prep.period[sl], x.setpoint[prep.gidx[sl]], x0, fit_.mode,
-            deadband=DEFAULT_DEADBAND,
+            deadband=DEFAULT_DEADBAND, out_w=None if prep.w is None else prep.w[sl],
         )
         sim_all.append(r.runtime_min_per_hour.to_numpy())
         act_all.append(prep.run[sl].reshape(nh, hour).sum(axis=1) * 5.0)
@@ -1321,7 +1366,7 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
     th = f.params
     values: dict[str, float | None] = {"tau_h": f.tau_h}
     intervals: dict[str, tuple[float, float]] = {}
-    free = _free_mask(f.structure, f.fit_offset)
+    free = _free_mask(f.structure, f.fit_offset, f.w_ref is not None)
     space = _space(f.mode)
     not_identified: list[str] = []
     for name in ("k_ua", "k_inf", "r_m", "k_m", *SUN_PARAMS, *GAIN_PARAMS, "q0", "q1", "c_off"):
@@ -1334,6 +1379,11 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
             not_identified.append(name)  # a (nearly) flat likelihood direction: an interval would be meaningless
         elif math.isfinite(sd):
             intervals[name] = (th[name] - CI_LEVEL * sd, th[name] + CI_LEVEL * sd)
+    if f.w_ref is not None:
+        values["q_w"] = th["q_w"]
+        sd = f.sd("q_w")
+        if math.isfinite(sd):
+            intervals["q_w"] = (th["q_w"] - CI_LEVEL * sd, th["q_w"] + CI_LEVEL * sd)
     r_m, k_ua = th["r_m"], th["k_ua"]
     grad = {"k_ua": -f.tau_h / k_ua}
     if STRUCTURES[f.structure]["mass"]:
@@ -1355,6 +1405,8 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
         "note": "ratios (time constant, solar and wind effects relative to heat loss) are identified by the idle periods; "
                 "a constant thermometer offset cannot be told from a constant level of internal gains, so c_off has a wide interval",
     }
+    if f.w_ref is not None:
+        details["w_ref_gkg"] = f.w_ref
     if not_identified:
         details["not_identified"] = not_identified
     if f.quant_shift is not None:

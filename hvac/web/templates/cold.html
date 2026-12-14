@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
+<div id="cold-part">
 <section>
   <h1 class="ask">How cold can it get before the heat pump falls behind?</h1>
   <div id="cold-answer" class="answer"><p>Loading.</p></div>
@@ -21,4 +22,28 @@
   <p id="cold-forecast-note" class="details"></p>
   <div id="cold-days" class="scroll details"></div>
 </section>
+</div>
+<div id="hot-part">
+<section>
+  <h2 class="ask">How hot can it get before the heat pump falls behind?</h2>
+  <div id="hot-answer" class="answer"></div>
+  <div id="hot-scatter" class="figure"></div>
+  <div class="details">
+    <p id="hot-scatter-note"></p>
+    <div id="hot-cards"></div>
+    <p>Both limits are conservative: the cooling the pump delivers is learned from its normal cycling, so its true full-speed limit may be hotter.</p>
+  </div>
+</section>
+<section>
+  <h2 id="hot-day-ask" class="ask">Will the heat be a problem today?</h2>
+  <div id="hot-day" class="answer"></div>
+</section>
+<section>
+  <h2 class="ask">Will the next 7 days of heat be a problem?</h2>
+  <div id="hot-forecast-answer" class="answer"></div>
+  <div id="hot-forecast" class="figure"></div>
+  <p id="hot-forecast-note" class="details"></p>
+  <div id="hot-days" class="scroll details"></div>
+</section>
+</div>
 {% endblock %}

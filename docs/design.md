@@ -271,12 +271,22 @@ attic insulation: conduction −15%; air sealing: infiltration −25%; window fi
 −30%) and simulate the typical year: change in annual heating/cooling hours, cold limit, hold
 time, and summer peak runtime. Preset scenarios plus free sliders; clearly labelled as estimates.
 
+### 6.15 Cooling
+Every analysis above that is stated for heating has a cooling counterpart, kept apart by season and mode: baselines
+(whole-day and night-time, heat-gain index), the thermal model (with outdoor moisture, since part of the work is drying
+air), sunny vs cloudy pairs (only days that cooled; the sun adds runtime; overshoot is counted above the cool setpoint,
+running or not), hot limit and hold time, the forecast, setbacks (the setpoint raised), equipment health, before/after,
+normal year, cost, the whole home, tag suggestions and alerts. The honesty rules are the same. **Untested on real
+summer data:** thresholds and behaviour come from simulated data only.
+
 ## 7. Alerts (ntfy push)
 
 | Alert | Rule | Cooldown |
 |---|---|---|
 | **Falling behind** | Heating, heat pump running continuously, indoor ≥ 2 °F below setpoint for 45 min, and not recovering (slope ≤ 0) | 3 h |
 | **Won't keep up tonight** | Forecast (6.7) predicts indoor > 2 °F below setpoint within 24 h | once per event |
+| **Falling behind (cooling)** | Cooling, running continuously, indoor ≥ 2 °F above setpoint for 45 min, and not cooling down | 3 h |
+| **Cooling may not keep up** | Forecast predicts indoor > 2 °F above the cool setpoint within 24 h | once per event |
 | **Data connection down** | No data for 20 min, or sign-in renewal failed, or parsing errors | 1 h, plus "restored" |
 | **Unusual day** | Yesterday outside the 95% expected interval and not tagged | daily, morning |
 | **Equipment trend** | Capacity index change-point or CUSUM alarm (6.11) | weekly |

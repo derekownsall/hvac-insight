@@ -18,6 +18,7 @@
   const dayFmt = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
   const day = iso => { try { return dayFmt.format(new Date(iso + 'T00:00:00Z')); } catch (e) { return iso; } };
   const span2 = p => p ? day(p[0]) + ' to ' + day(p[1]) : '';
+  const seasonOf = j => j.season || (j.details && j.details.season) || 'heating';
   const LABEL = {
     k_ua: 'Heat loss through walls and roof (k_ua)', k_inf: 'Air leakage per mph of wind (k_inf)', tau_h: 'Time constant, hours (tau_h)',
     q0: 'Heat-pump output (q0)', a_n: 'Sun through the north side (a_n)', a_e: 'Sun through the east side (a_e)',
@@ -59,6 +60,7 @@
 
   // the headline: the saving, its range and what it means, in one sentence
   function answer(j, d) {
+    const season = seasonOf(j);
     const s = j.values.savings_pct, iv = j.intervals.savings_pct;
     const model = d.method === 'thermal model';
     const fell = s >= 0;
@@ -71,28 +73,39 @@
     }
     const sure = iv && (iv[0] > 0 || iv[1] < 0);
     const p = h('p', { class: 'answer' },
-      'Heating need ' + (fell ? 'fell' : 'rose') + ' about ', span('num', num(mag, 0)), span('unit', '%'), range + ' ' + what(d) + ' — ',
+      cap(season) + ' need ' + (fell ? 'fell' : 'rose') + ' about ', span('num', num(mag, 0)), span('unit', '%'), range + ' ' + what(d) + ' — ',
       model ? 'the thermal model accounts for sun, wind and the setpoints.'
         : 'from the statistical baseline, which accounts for outdoor temperature, wind and sun' + (d.model_note ? ' (the thermal model could not be used)' : '') + '.');
     const out = [p];
     if (!iv) out.push(h('p', { class: 'waiting' }, cap(d.interval_note || 'no range could be computed for this saving') + '.'));
     else if (!sure) out.push(h('p', { class: 'status-caution' }, 'The range includes no change at all, so this is not clearly different from zero.'));
-    const nyh = j.values.normal_year_heating_hours_change;
+    const key = 'normal_year_' + season + '_hours_change';
+    const nyh = j.values[key];
     if (ok(nyh)) {
-      const niv = j.intervals.normal_year_heating_hours_change;
+      const niv = j.intervals[key];
       let r = '';
       if (niv) {
         const a = [Math.abs(niv[0]), Math.abs(niv[1])].sort((x, y) => x - y);
         r = (niv[0] <= 0) === (niv[1] <= 0) ? ' (' + num(a[0], 0) + '–' + num(a[1], 0) + ')' : ' (anywhere from ' + num(-niv[0], 0) + ' fewer to ' + num(niv[1], 0) + ' more)';
       }
       out.push(h('p', { class: 'answer-more' }, 'In a typical weather year that is about ', span('num', num(Math.abs(nyh), 0)),
-        (nyh <= 0 ? ' fewer' : ' more') + ' heating hours' + r + '.'));
-      if (window.Costs) out.push(window.Costs.line(nyh));
+        (nyh <= 0 ? ' fewer ' : ' more ') + season + ' hours' + r + '.'));
+      if (season === 'cooling') out.push(coolingCost(nyh, j.rate));
+      else if (window.Costs) out.push(window.Costs.line(nyh));
     }
     return out;
   }
 
+  // dollars beside a change in cooling hours; the server sends the rate only with a price and a power draw
+  function coolingCost(hours, rate) {
+    if (!rate) return null;
+    const dollars = Math.round(Math.abs(hours) * rate.per_hour);
+    return h('p', { class: 'more' }, 'At $' + rate.price.toFixed(3) + ' per kWh that is about $' + dollars.toLocaleString('en-US')
+      + (hours <= 0 ? ' less' : ' more') + ' a year' + (rate.rough ? ' (a rough estimate: the power draw comes from the certified rating).' : '.'));
+  }
+
   function refusalText(j, d) {
+    const season = seasonOf(j);
     const out = [h('p', { class: 'waiting' }, cap(j.failed ? 'the comparison failed: ' + (j.message || 'no reason was given') : (j.message || 'the comparison was refused')) + '.')];
     const u = d.usable_days;
     if (u) {
@@ -101,8 +114,8 @@
       if (u.before < need) bits.push('the before period has ' + u.before);
       if (u.after < need) bits.push('the after period has ' + u.after);
       out.push(h('p', { class: 'waiting' }, bits.length
-        ? 'Each side needs ' + need + ' usable heating days; ' + bits.join(' and ') + '. Pick longer periods or wait for more heating days.'
-        : 'Usable heating days: ' + u.before + ' before and ' + u.after + ' after.'));
+        ? 'Each side needs ' + need + ' usable ' + season + ' days; ' + bits.join(' and ') + '. Pick longer periods or wait for more ' + season + ' days.'
+        : 'Usable ' + season + ' days: ' + u.before + ' before and ' + u.after + ' after.'));
     }
     if (d.config_changes && d.config_changes.length) {
       out.push(h('p', { class: 'waiting' }, 'Thermostat configuration changes inside the periods: ' + d.config_changes.map(c => day(c.date) + ' (' + c.field + ')').join(', ') + '. Pick periods that do not include them.'));
@@ -115,22 +128,23 @@
   }
 
   function crossCheck(j, d) {
+    const season = seasonOf(j);
     const row = (label, v, iv) => h('tr', {}, h('th', { scope: 'row' }, label), h('td', {}, signed(v, 1) + '%'),
       h('td', {}, iv ? signed(iv[0], 1) + ' to ' + signed(iv[1], 1) + '%' : '–'));
     const rows = [];
     if (d.method === 'thermal model') rows.push(row('Thermal model (the headline)', j.values.savings_pct_model, j.intervals.savings_pct_model));
     rows.push(row('Statistical baseline (runtime against outdoor temperature, wind and sun)', j.values.savings_pct_statistical, j.intervals.savings_pct_statistical));
     const per = d.method === 'thermal model'
-      ? 'Per day: ' + num(j.values.model_actual_min_per_day, 0) + ' min of heating against ' + num(j.values.model_expected_min_per_day, 0)
+      ? 'Per day: ' + num(j.values.model_actual_min_per_day, 0) + ' min of ' + season + ' against ' + num(j.values.model_expected_min_per_day, 0)
         + ' min the old house would have needed, over ' + (d.model ? d.model.days : '–') + ' days.'
-      : 'Per day: ' + num(j.values.actual_min_per_day, 0) + ' min of heating against ' + num(j.values.predicted_min_per_day, 0)
+      : 'Per day: ' + num(j.values.actual_min_per_day, 0) + ' min of ' + season + ' against ' + num(j.values.predicted_min_per_day, 0)
         + ' min expected with the old house. Baseline grade ' + j.grade + ', ' + j.n + ' days before, ' + (d.usable_days ? d.usable_days.after_with_weather : '–') + ' after.';
     const ny = d.normal_year || {};
     return [
-      h('table', { class: 'table' }, h('caption', {}, 'Both estimates of the saving (positive is less heating; ranges are 90% intervals)'),
+      h('table', { class: 'table' }, h('caption', {}, 'Both estimates of the saving (positive is less ' + season + '; ranges are 90% intervals)'),
         h('thead', {}, h('tr', {}, ['Estimate', 'Saving', 'Range'].map(x => h('th', { scope: 'col' }, x)))), h('tbody', {}, rows)),
       h('p', {}, per),
-      ok(j.values.normal_year_heating_hours_change)
+      ok(j.values['normal_year_' + season + '_hours_change'])
         ? h('p', {}, 'The typical-year figure comes from ' + (ny.method === 'thermal model' ? 'both thermal models run through the typical weather year.' : 'the two periods’ statistical baselines.'))
         : h('p', { class: 'waiting' }, 'No typical-year figure: ' + (d.normal_year_note || 'not available') + '.'),
     ];
@@ -139,15 +153,38 @@
   function weatherLine(w) {
     if (!w || !w.out_mean) return null;
     const f = (k, dg, u) => w[k] ? num(w[k].before, dg) + ' ' + u + ' before and ' + num(w[k].after, dg) + ' ' + u + ' after' : '–';
-    return h('p', {}, 'Mean weather: outdoors ' + f('out_mean', 1, '°F') + '; sun ' + f('sun_kwh', 1, 'kWh/m² a day') + '; wind ' + f('wind_mean', 1, 'mph') + '.');
+    return h('p', {}, 'Mean weather: outdoors ' + f('out_mean', 1, '°F') + '; sun ' + f('sun_kwh', 1, 'kWh/m² a day') + '; wind ' + f('wind_mean', 1, 'mph')
+      + (w.dew_point && ok(w.dew_point.before) && ok(w.dew_point.after) ? '; dew point (how muggy) ' + f('dew_point', 0, '°F') : '') + '.');
   }
 
+  // a response holds one season's comparison, and a second one in j.other when the periods have both
   function render(j) {
     clear();
+    const both = [j, j.other].filter(Boolean);
+    const ans = $('cmp-answer');
+    for (const r of both) {
+      if (both.length > 1 && !r.ok) ans.append(h('p', { class: 'waiting' }, cap(seasonOf(r)) + ':'));
+      ans.append(...(r.ok ? answer(r, r.details || {}) : refusalText(r, r.details || {})));
+    }
+    if (both.length > 1 && both.some(r => r.ok)) {
+      const buttons = both.filter(r => r.ok).map(r => h('button', { type: 'button', class: 'btn', 'data-season': seasonOf(r) }, cap(seasonOf(r))));
+      const press = season => { for (const b of buttons) b.setAttribute('aria-pressed', b.dataset.season === season ? 'true' : 'false'); };
+      for (const b of buttons) {
+        b.addEventListener('click', () => { press(b.dataset.season); show(both.find(r => seasonOf(r) === b.dataset.season)); });
+      }
+      if (buttons.length > 1) ans.append(h('p', {}, 'Chart and details below for: ', buttons.flatMap(b => [b, ' '])));
+      press(seasonOf(j));
+    }
+    if (j.ok) show(j);
+  }
+
+  // the chart, caveats and details of one season
+  function show(j) {
+    for (const id of ['cmp-status', 'cmp-headline', 'cmp-notes', 'cmp-params', 'cmp-caveats']) $(id).replaceChildren();
     const d = j.details || {};
-    const ans = $('cmp-answer'), status = $('cmp-status'), head = $('cmp-headline'), notes = $('cmp-notes'), params = $('cmp-params');
-    if (!j.ok) { ans.append(...refusalText(j, d)); return; }
-    ans.append(...answer(j, d));
+    const season = seasonOf(j);
+    const status = $('cmp-status'), head = $('cmp-headline'), notes = $('cmp-notes'), params = $('cmp-params');
+    $('cmp-chart-unit').textContent = cap(season) + ' minutes';
     const cav = $('cmp-caveats');
     for (const c of d.caveats || []) cav.append(h('li', {}, cap(c) + '.'));
     cav.hidden = !cav.children.length;
@@ -160,7 +197,7 @@
     if (names.length) {
       params.append(h('table', { class: 'table' }, h('caption', {}, 'Thermal-model parameters before and after'),
         h('thead', {}, h('tr', {}, ['Parameter', 'Before', 'After', 'Change', 'Range'].map(x => h('th', { scope: 'col' }, x)))),
-        h('tbody', {}, names.map(p => h('tr', {}, h('th', { scope: 'row' }, LABEL[p] || p), h('td', {}, sig(pc[p].before)), h('td', {}, sig(pc[p].after)),
+        h('tbody', {}, names.map(p => h('tr', {}, h('th', { scope: 'row' }, (p === 'q0' && season === 'cooling' ? 'Heat the heat pump removes (q0)' : LABEL[p]) || p), h('td', {}, sig(pc[p].before)), h('td', {}, sig(pc[p].after)),
           h('td', {}, signed(pc[p].change_pct, 0) + '%'), h('td', {}, pc[p].interval ? signed(pc[p].interval[0], 0) + ' to ' + signed(pc[p].interval[1], 0) + '%' : '–'))))));
       const w = d.physical_windows;
       if (w) params.append(h('p', {}, 'Fitted on ' + span2(w.before) + ' and ' + span2(w.after) + '.'));
@@ -168,10 +205,10 @@
       params.append(h('p', { class: 'waiting' }, 'Thermal-model parameters not compared: ' + (d.physical_note || 'there are none to compare') + '.'));
     }
     if (d.interval_note && ok(j.intervals && j.intervals.savings_pct && j.intervals.savings_pct[0])) notes.append(h('p', {}, cap(d.interval_note) + '.'));
-    drawChart(d.days || []);
+    drawChart(d.days || [], season);
   }
 
-  function drawChart(rows) {
+  function drawChart(rows, season) {
     const el = $('cmp-chart');
     if (!window.echarts || !rows.length) return;
     el.hidden = false;
@@ -194,7 +231,7 @@
       legend: { bottom: 0, type: 'scroll', textStyle: { color: c.ink2 } },
       grid: { left: 48, right: 16, top: 32, bottom: 56 },
       xAxis: { type: 'time', axisLine: { lineStyle: { color: c.ink } }, axisLabel: { color: c.ink2 }, splitLine: { show: false } },
-      yAxis: { type: 'value', name: 'heating min a day', nameTextStyle: { color: c.ink2, align: 'left' }, axisLabel: { color: c.ink2 }, splitLine: { lineStyle: { color: c.rule } } },
+      yAxis: { type: 'value', name: season + ' min a day', nameTextStyle: { color: c.ink2, align: 'left' }, axisLabel: { color: c.ink2 }, splitLine: { lineStyle: { color: c.rule } } },
       series,
     }, true);
     chart.resize();
@@ -218,7 +255,7 @@
     const busy = $('cmp-busy');
     const say = () => {
       const s = Math.round((Date.now() - started) / 1000);
-      busy.textContent = 'Comparing… this takes about 3 minutes' + (s >= 5 ? ' (' + (s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s') + ' so far)' : '') + '. You can leave this page open.';
+      busy.textContent = 'Comparing… this takes about 3 minutes for each season' + (s >= 5 ? ' (' + (s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s') + ' so far)' : '') + '. You can leave this page open.';
     };
     say();
     const tick = setInterval(say, 1000);
@@ -261,12 +298,12 @@
     $('cmp-log').addEventListener('submit', ev => {
       ev.preventDefault();
       if ($('cmp-busy').hidden === false) return;
-      if (sel.value) run({ log_id: Number(sel.value), days_each_side: Number($('cmp-each').value) || 60 });
+      if (sel.value) run({ log_id: Number(sel.value), days_each_side: Number($('cmp-each').value) || 60, season: $('cmp-season').value });
     });
     $('cmp-dates').addEventListener('submit', ev => {
       ev.preventDefault();
       if ($('cmp-busy').hidden === false) return;
-      run({ before_start: $('cmp-b0').value, before_end: $('cmp-b1').value, after_start: $('cmp-a0').value, after_end: $('cmp-a1').value });
+      run({ before_start: $('cmp-b0').value, before_end: $('cmp-b1').value, after_start: $('cmp-a0').value, after_end: $('cmp-a1').value, season: $('cmp-season').value });
     });
   }
   main().catch(err => {

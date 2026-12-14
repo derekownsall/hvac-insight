@@ -458,7 +458,7 @@ def unusual_day(ctx: RuleContext) -> list[Alert]:
         return []  # a push only for a day that ran MORE than the weather explains; a quiet day is on the Days page
     if ctx.conn.execute("SELECT 1 FROM day_tag WHERE date = ? AND accepted = 1 LIMIT 1", (yesterday,)).fetchone():
         return []
-    word = "heating" if result.details.get("mode") == "heat" else "cooling"
+    word = "heating" if entry.get("mode", result.details.get("mode")) == "heat" else "cooling"   # results stored before both modes were kept
     more = entry["flag"] == "high"
     text = (
         f"Yesterday ({yesterday}) the {word} ran {_fmt_minutes(entry['actual'])}, "
@@ -495,7 +495,7 @@ def _equipment_episodes(alarms: list[dict]) -> list[dict]:
         for a in rows:
             d = pd.Timestamp(a["detected"]).date()
             if cur is None or (d - cur["last"]).days > EQUIPMENT_EPISODE_GAP_DAYS:
-                cur = {"label": SERIES_LABEL.get(series, series), "start": d, "last": d, "direction": a.get("direction")}
+                cur = {"series": series, "label": SERIES_LABEL.get(series, series), "start": d, "last": d, "direction": a.get("direction")}
                 out.append(cur)
             else:
                 cur["last"], cur["direction"] = d, a.get("direction")
@@ -510,7 +510,7 @@ def _announced_text(ctx: RuleContext, kind: str) -> str:
 
 
 def equipment_trend(ctx: RuleContext) -> list[Alert]:
-    """Mondays from 08:00 local: a heat-pump trend alarm (capacity or recovery speed) raised in the last 14 days that has not
+    """Mondays from 08:00 local: a heat-pump trend alarm (capacity or recovery speed, heating or cooling) raised in the last 14 days that has not
     been announced yet. Only drops are announced (a rise is no reason to service the unit). Alarms of the same series
     within 42 days of each other are one episode, announced once."""
     from zoneinfo import ZoneInfo
@@ -538,9 +538,10 @@ def equipment_trend(ctx: RuleContext) -> list[Alert]:
         key = f"{ep['label']} changed (noticed {ep['start'].isoformat()})"
         if key in seen:
             continue
+        coils = "both coils (indoor and outdoor)" if ep["series"].startswith("cool_") else "the outdoor coil"
         out.append(Alert(
             "equipment_trend", "Heat pump trend", f"{key}: it now looks lower than in the first weeks of data. "
-            "Worth checking the filter, the outdoor coil and the log of maintenance.", priority=3, click_path="/equipment",
+            f"Worth checking the filter, {coils} and the log of maintenance.", priority=3, click_path="/equipment",
         ))
     return out
 
@@ -584,3 +585,75 @@ def wont_keep_up(ctx: RuleContext) -> list[Alert]:
 
 
 register_rule("wont_keep_up", wont_keep_up, cooldown_s=6 * 3600)
+
+
+# ---- the same two rules for cooling ------------------------------------------------------------------
+_TAGS["falling_behind_cool"] = "warning,thermometer"
+_TAGS["wont_keep_up_cool"] = "warning,sunny"
+
+
+def falling_behind_cool(ctx: RuleContext) -> list[Alert]:
+    """Cooling has run the whole window, the house is at least 2 F above its setting and not cooling down."""
+    win = _window(ctx, ctx.samples_24h, HEAT_WINDOW_MIN)
+    if win is None:
+        return []
+    cooling = (win["mode_name"] == "cool") & (win["equipment_status"] == 1).fillna(False).astype(bool)
+    over = (win["indoor_temp"] >= win["cool_sp"] + BEHIND_BY_F).fillna(False).astype(bool)
+    if not bool((cooling & over).all()):
+        return []
+    end = pd.Timestamp(ctx.now)
+    t = np.append((win.index - win.index[0]).total_seconds().to_numpy() / 3600.0, (end - win.index[0]).total_seconds() / 3600.0)
+    y = np.append(win["indoor_temp"].to_numpy(dtype="float64"), win["indoor_temp"].iloc[-1])
+    slope = float(np.polyfit(t, y, 1)[0])  # degF per hour over the window
+    if not slope >= -1e-9:  # a flat window can fit as a hair below zero
+        return []
+    last = win.iloc[-1]
+    behind = float(last["indoor_temp"] - last["cool_sp"])
+    return [Alert(
+        "falling_behind_cool", "House is falling behind",
+        f"The cooling has run for {HEAT_WINDOW_MIN} minutes straight and the house is {behind:.1f} degrees above its "
+        f"{last['cool_sp']:.0f} F setting ({last['indoor_temp']:.1f} F now) and not cooling down.",
+        priority=4, click_path="/",
+    )]
+
+
+register_rule("falling_behind_cool", falling_behind_cool, cooldown_s=3 * 3600)
+
+
+def wont_keep_up_cool(ctx: RuleContext) -> list[Alert]:
+    """``wont_keep_up`` for cooling: the next 24 hours of forecast leave the house more than 2 F above its setting.
+    The episode ends when the thermostat is no longer set to cool."""
+    from zoneinfo import ZoneInfo
+
+    from hvac.analysis import hotlimit
+    from hvac.cloud.parse import mode_name
+
+    kind = "wont_keep_up_cool"
+    tz = ctx.settings.get("tz") or "America/New_York"
+    heard = heard_ts(ctx)
+    outlook = None
+    if heard is not None and heard >= int(ctx.now.timestamp()) - FRESH_S:
+        row = ctx.conn.execute(
+            "SELECT mode FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1", (int(ctx.now.timestamp()),)
+        ).fetchone()
+        if row is not None and mode_name(row["mode"]) in ("heat", "off", "auto"):   # no cooling forecast in these
+            return []
+        outlook = hotlimit.outlook_cached(ctx.conn, ctx.now, tz)
+    if outlook is None:
+        if _is_active(ctx.conn, kind):
+            return [Alert(kind, "Cooling may not keep up", "The forecast cannot be checked right now.", priority=4, click_path="/cold")]
+        return []
+    over = float(outlook.get("max_over_f") or 0.0)
+    if over <= hotlimit.DEFICIT_ALERT_F:
+        return []
+    when = pd.Timestamp(outlook["when"]).tz_convert(ZoneInfo(tz))
+    return [Alert(
+        kind, "Cooling may not keep up",
+        f"The forecast says the house will fall behind: around {when.strftime('%a %H:%M')} it would be about "
+        f"{outlook['indoor_f']:.0f} F, {over:.1f} degrees above the {outlook['setpoint_f']:.0f} F setting, with "
+        f"{outlook['to_f']:.0f} F outside.",
+        priority=4, click_path="/cold",
+    )]
+
+
+register_rule("wont_keep_up_cool", wont_keep_up_cool, cooldown_s=6 * 3600)

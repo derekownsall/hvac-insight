@@ -1,8 +1,11 @@
-"""Setbacks page: what lowering the heating setpoint saves, measured and simulated, and the recent events.
+"""Setbacks page: what lowering the heating setpoint (or raising the cooling setpoint) saves, measured and simulated,
+and the recent events.
 
 ``GET /api/setbacks`` returns the latest stored ``setback_measured`` and ``setback_simulated`` results (or the reason they
-refused), one table row per preset x outdoor band with both answers side by side, and the setback events found in the
-last 120 days with their recovery times. Advice only: nothing here changes a setpoint or talks to the thermostat.
+refused), one table row per preset x outdoor band with both answers side by side, the same three under ``cooling`` from
+``setback_measured_cool`` / ``setback_simulated_cool``, the heating and cooling setback events found in the last 120
+days (``mode`` says which) with their recovery times, and ``seen`` (whether there is anything at all to say for each
+mode). Advice only: nothing here changes a setpoint or talks to the thermostat.
 """
 from __future__ import annotations
 
@@ -34,11 +37,11 @@ def _cell(row: dict | None) -> dict | None:
     return {k: _clean(row.get(k)) for k in keep if k in row}
 
 
-def _table(measured: AnalysisResult | None, simulated: AnalysisResult | None) -> list[dict]:
+def _table(measured: AnalysisResult | None, simulated: AnalysisResult | None, mode: str = "heat") -> list[dict]:
     m, s = _rows(measured), _rows(simulated)
     keys = set(m) | set(s)
     presets = sorted({p for p, _ in keys}, key=lambda p: (p != "all", p))
-    order = ("all", *setbacks.BAND_LABELS)
+    order = ("all", *setbacks.MODES[mode].labels)
     out = []
     for p in presets:
         for b in order:
@@ -48,17 +51,21 @@ def _table(measured: AnalysisResult | None, simulated: AnalysisResult | None) ->
 
 
 def _events(conn: sqlite3.Connection, now: pd.Timestamp) -> list[dict]:
+    """The setbacks of both modes, newest first (at most ``MAX_EVENTS`` of each)."""
     start = now - pd.Timedelta(days=setbacks.WINDOW_DAYS)
-    ev = setbacks.detect_events(load_samples(conn, start, now), load_gaps(conn, start, now))
+    samples, gaps = load_samples(conn, start, now), load_gaps(conn, start, now)
     rows = []
-    for e in ev.sort_values("start", ascending=False).head(MAX_EVENTS).itertuples(index=False):
-        rec = None if pd.isna(e.recovery_end) else (e.recovery_end - e.end) / pd.Timedelta(minutes=1)
-        rows.append({
-            "start": epoch_ms(e.start), "end": epoch_ms(e.end), "hours": (e.end - e.start) / pd.Timedelta(hours=1),
-            "from_sp": e.from_sp, "to_sp": e.to_sp, "preset": setbacks._preset_label(e.preset_id),
-            "recovery_min": rec, "recovery_rate_f_per_h": e.recovery_rate_f_per_h,
-        })
-    return rows
+    for mode in setbacks.MODES:
+        ev = setbacks.detect_events(samples, gaps, mode)
+        for e in ev.sort_values("start", ascending=False).head(MAX_EVENTS).itertuples(index=False):
+            rec = None if pd.isna(e.recovery_end) else (e.recovery_end - e.end) / pd.Timedelta(minutes=1)
+            rows.append({
+                "mode": mode,
+                "start": epoch_ms(e.start), "end": epoch_ms(e.end), "hours": (e.end - e.start) / pd.Timedelta(hours=1),
+                "from_sp": e.from_sp, "to_sp": e.to_sp, "preset": setbacks._preset_label(e.preset_id),
+                "recovery_min": rec, "recovery_rate_f_per_h": _clean(e.recovery_rate_f_per_h),
+            })
+    return sorted(rows, key=lambda r: r["start"], reverse=True)
 
 
 def _render(result: AnalysisResult | None) -> dict:
@@ -73,15 +80,18 @@ def _about_data(reason: str) -> bool:
     return not reason.startswith(setbacks.NOT_ABOUT_DATA)
 
 
+def _mode_block(conn: sqlite3.Connection, mode: str) -> dict:
+    m = setbacks.MODES[mode]
+    measured, simulated = engine.latest(conn, m.measured), engine.latest(conn, m.simulated)
+    return {"measured": _render(measured), "simulated": _render(simulated), "table": _table(measured, simulated, mode)}
+
+
 def build_setbacks(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
-    measured, simulated = engine.latest(conn, setbacks.MEASURED), engine.latest(conn, setbacks.SIMULATED)
-    return {
-        "tz": get_tz(conn).key,
-        "measured": _render(measured),
-        "simulated": _render(simulated),
-        "table": _table(measured, simulated),
-        "events": _events(conn, now),
-    }
+    heating, cooling = _mode_block(conn, "heat"), _mode_block(conn, "cool")
+    events = _events(conn, now)
+    seen = {mode: block["measured"]["ok"] or block["simulated"]["ok"] or any(e["mode"] == mode for e in events)
+            for mode, block in (("heat", heating), ("cool", cooling))}
+    return {"tz": get_tz(conn).key, **heating, "cooling": cooling, "events": events, "seen": seen}
 
 
 @router.get("/api/setbacks")

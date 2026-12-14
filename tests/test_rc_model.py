@@ -67,7 +67,7 @@ def truth_params(h: synth.House, calib: float = 0.0) -> np.ndarray:
 
 
 def fit_from(theta: np.ndarray, structure: str = "2R2C_wind") -> rc.RCFit:
-    return rc.RCFit(structure, {n: float(theta[i]) for i, n in enumerate(rc.PARAM_NAMES)}, np.full((17, 17), np.nan),
+    return rc.RCFit(structure, {n: float(theta[i]) for i, n in enumerate(rc.PARAM_NAMES)}, np.full((len(rc.PARAM_NAMES),) * 2, np.nan),
                     0.0, 0.0, 0, float("nan"), float("nan"), rc._tau(theta, structure), True, "heat")
 
 
@@ -388,7 +388,7 @@ def test_bootstrap_cov_needs_two_weeks(main):
 
 def test_fit_from_result_uses_the_stored_covariance():
     th = truth_params(synth.House())
-    cov = np.zeros((17, 17))
+    cov = np.zeros((len(rc.PARAM_NAMES),) * 2)
     i, j = rc.P["k_ua"], rc.P["q0"]
     cov[i, i], cov[j, j], cov[i, j], cov[j, i] = 1e-6, 4e-2, 1.6e-4, 1.6e-4
     values = {n: float(th[rc.P[n]]) for n in rc.PARAM_NAMES if n != "log_qproc"}
@@ -426,7 +426,7 @@ def test_rc_analysis_from_the_database(tmp_path, monkeypatch):
     assert r.ok, r.refusal
     assert r.details["structure"] == "2R2C_wind" and r.details["model_form"] == "quantisation"
     cov = np.array(r.details["param_cov"])
-    assert cov.shape == (17, 17) and np.allclose(cov, cov.T)
+    assert cov.shape == (len(rc.PARAM_NAMES),) * 2 and np.allclose(cov, cov.T)
     k = rc.P["k_ua"]
     lo, hi = r.intervals["k_ua"]
     assert (hi - lo) / 2 == pytest.approx(rc.CI_LEVEL * np.sqrt(cov[k, k]))

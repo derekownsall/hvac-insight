@@ -3,8 +3,14 @@
 {% block content %}
 <div class="tools">
 <section aria-labelledby="cmp-ask">
-  <h1 class="ask" id="cmp-ask">Did the work on the house cut heating?</h1>
+  <h1 class="ask" id="cmp-ask">Did the work on the house cut heating or cooling?</h1>
   <p class="lede">Pick a house-log entry, such as the day of the air sealing, or two date ranges. The app works out what the days after would have needed with the house as it was before, in the same weather, and compares that with what really happened. Days with data gaps, a tag you accepted or a thermostat configuration change are left out. Dates are in {{ tz }}. This reads stored data only and never touches the thermostat.</p>
+  <p><label for="cmp-season">Compare</label>
+    <select id="cmp-season">
+      <option value="auto">Whatever the dates have data for (heating, cooling or both)</option>
+      <option value="heating">Heating only</option>
+      <option value="cooling">Cooling only</option>
+    </select></p>
   <div class="tool-forms">
     <form id="cmp-log" class="tool-form">
       <h2 class="tool-form-title">Around a house-log entry</h2>
@@ -30,15 +36,15 @@
       <button type="submit" class="btn">Compare these periods</button>
     </form>
   </div>
-  <p id="cmp-busy" class="waiting" role="status" hidden>Comparing… this takes about 3 minutes.</p>
+  <p id="cmp-busy" class="waiting" role="status" hidden>Comparing… this takes about 3 minutes for each season.</p>
   <div id="cmp-answer" aria-live="polite">
-    <p class="waiting">No comparison yet. Pick an entry or two date ranges above; each side needs at least 14 usable heating days.</p>
+    <p class="waiting">No comparison yet. Pick an entry or two date ranges above; each side needs at least 14 usable heating days or 14 usable cooling days.</p>
   </div>
   <ul id="cmp-caveats" class="caveats" hidden></ul>
 </section>
 <section aria-labelledby="cmp-chart-ask">
   <h2 class="ask" id="cmp-chart-ask">How did each day compare with the old house?</h2>
-  <p class="lede">Heating minutes per day. The dots are what happened; the lines are what the house as it was before would have needed in the same weather.</p>
+  <p class="lede"><span id="cmp-chart-unit">Running minutes</span> per day. The dots are what happened; the lines are what the house as it was before would have needed in the same weather.</p>
   <div id="cmp-chart" class="figure chart tool-chart" hidden></div>
   <p id="cmp-chart-empty" class="waiting">The chart appears after a comparison has run.</p>
 </section>

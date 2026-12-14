@@ -153,6 +153,26 @@ pump's power draw while heating. The draw is the power monitor's measured averag
 until then it is a rough estimate from the certified rating (BTU/h at 47 F / HSPF2, or BTU/h at 5 F / COP at 5 F).
 Backup heat strips are not counted.
 
+The typical year's cooling cost on the bills page works the same way: the measured average draw once the monitor has an
+hour of cooling, until then a rough estimate (rated cooling BTU/h / SEER2). Once there has been cooling, the table of
+bills also shows each period's cooling hours beside its heating hours.
+
+## Cooling
+
+The cooling figures mirror the heating ones, with the setting read the other way round: the house "falls behind" when
+it stays above the cool setting, and a summer setback is raising the setting. They refuse, saying what is missing,
+until there are enough cooling days or hours, and the pages work with no cooling at all. **They have been tested only
+on simulated data, not on a real summer.** Expect to check them against what the house actually does, and to adjust
+alert thresholds, after the first warm season.
+
+- Typical year: the heating and the cooling hours each need only their own baseline, so a first summer gets cooling
+  hours and cost before there has been any heating (and the reverse).
+- The cooling baseline leaves outdoor mugginess out when it moved with the temperature too closely to tell apart.
+- Sun page: sunny against overcast days also for cooling days (only days the heat pump cooled; humidity is not matched).
+- Day tags suggested on cooling days: "windows open" (indoors warmed quickly while cooling ran and it was warmer
+  outside) and "other" when something besides the heat pump seems to be cooling the house. Suggestions only.
+- With several heat pumps the Heat pumps page also gives the whole home's heat gain.
+
 ## Power monitor and cost
 
 With a power monitor (chosen on the Setup page) readings land in the `power` table: `heat_pump` (outdoor unit),
@@ -199,6 +219,8 @@ With a power monitor (chosen on the Setup page) readings land in the `power` tab
 - **House is falling behind** (`falling_behind`): the heat has run for 45 minutes straight and the house is at least
   2 degrees below its setting and not warming. Check the thermostat, the outdoor unit and whether a door or window is open.
   Repeats at most every 3 hours.
+- **House is falling behind**, cooling (`falling_behind_cool`): the cooling has run for 45 minutes straight and the
+  house is at least 2 degrees above its setting and not cooling down. Repeats at most every 3 hours.
 - **Thermostat data connection down** (`connection_down`): nothing has arrived for 20 minutes, the cloud refused the
   sign-in, or many messages could not be read. A "Data connection restored" note follows when it recovers. Repeats at most
   hourly. For a refused sign-in see "Signing in again".
@@ -212,6 +234,8 @@ With a power monitor (chosen on the Setup page) readings land in the `power` tab
 - **Heat may not keep up** (`wont_keep_up`): the thermal model run over the next 24 hours of forecast says the house would
   end up more than 2 degrees below its setting. Repeats at most every 6 hours; it is also raised (as "cannot be checked")
   if the forecast cannot be read while an alert is open.
+- **Cooling may not keep up** (`wont_keep_up_cool`): the same for hot weather: the house would end up more than 2
+  degrees above its cool setting.
 
 ## Known limits
 

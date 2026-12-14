@@ -1,9 +1,9 @@
 # HVAC Insight
 
-**Find out how much heat your house really loses, and whether the things you fix make a difference.**
+**Find out how much heat your house loses in winter and lets in during summer, and whether the things you fix make a difference.**
 
 HVAC Insight records your thermostat and the local weather on your own computer, then answers questions in plain
-language: How much heating does the house need? Did the air sealing help? Will the heat pump keep up tonight? What is
+language: How much heating and cooling does the house need? Did the air sealing help? Will the heat pump keep up? What is
 it costing? It only reads. It never sends a command to your thermostat.
 
 ![The Now page, on example data](docs/screenshots/now.jpg)
@@ -19,13 +19,37 @@ The first page shows the last 24 hours at a glance: outside and inside temperatu
 - **Sun**: what the windows give you, using your house's real wall directions and the hills around it
 - **Equipment**: how the heat pump is holding up, and the temperature where it stops keeping up
 - **What-if**: what air sealing, insulation or a different schedule might save
+- **Cooling**: the same kinds of answers in summer (see below)
 - **Cost**: from your electric bill or a power monitor
 - **More than one heat pump**: one history each, and a heat loss for the whole home
 - **Phone alerts** (optional, through [ntfy](https://ntfy.sh)) when something looks wrong
 
-Each answer says how sure it is. Early estimates appear after 5 usable heating days; full results after 21.
+Each answer says how sure it is. Early estimates appear after 5 usable heating (or cooling) days; full results after 21.
 
 ![How much heat the house loses](docs/screenshots/performance.jpg)
+
+## Heating and cooling
+
+| In winter | In summer |
+| --- | --- |
+| How much heat the house loses | How much heat gets in, with humidity taken into account |
+| How cold it can get before the heat pump falls behind | How hot it can get before it falls behind |
+| What lowering the setting saves | What raising the setting saves |
+| Did an improvement help | Did an improvement help |
+| Equipment losing capacity or recovering slowly | The same, while cooling |
+
+Cooling also covers month-by-month trends, the sun's effect, cost, day tags, phone alerts and whole-home figures for
+more than one heat pump.
+
+![How well the house cools, on simulated summers](docs/screenshots/cooling.jpg)
+
+**None of the cooling side has been tried on real summer data yet.** It has only run on simulated houses, so treat its
+figures and alert thresholds with that in mind, and please report what looks wrong. What you need:
+
+- Your thermostat in **cool** mode, not auto, for the hot-weather limit, setbacks and alerts.
+- A few cooling days before the first estimates, and a second summer to compare one year with the next.
+- Your heat pump's cooling capacity and SEER2 (on **Your heat pump**) for a cost figure without a power monitor.
+- After updating, run `python -m hvac weather normals` once more so the hot design temperature appears.
 
 ## What you can connect
 
@@ -110,6 +134,7 @@ With a power monitor, you see the energy actually used, what it cost, and how ha
 - **Tested only against simulated data:** Home Assistant, Shelly, CSV import, the extra thermometers, the power analysis and
   the bill reader.
   If something breaks, please [open an issue](https://github.com/derekownsall/hvac-insight/issues).
+- **Cooling has not been tried on real summer data**, and the MRCOOL connection has only been seen reporting heat mode.
 - The **MRCOOL / SmartHVAC connection is unofficial** and may stop working at any time.
 - This project is not affiliated with or endorsed by MRCOOL or any other company named here.
 

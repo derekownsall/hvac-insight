@@ -32,6 +32,12 @@ and still find a step of 1.5 residual standard deviations within 30 days 94% (in
 slowly needs more or less runtime for the same weather (UA creeping up, a failing heat pump) shows up as an
 alarm. Alarm dates are in ``details.cusum_alarms``.
 
+Both modes. Heating and cooling are modelled, banded, flagged and drift-tested apart, each on its own days, and a mode
+without ``MIN_DAYS`` usable days is left out with its reason. The result's ``n``, grade, values, intervals and metrics
+belong to ``details.mode`` (the one that ran more among those that could be judged); ``details.modes`` has each mode's
+own. ``details.days`` holds both (each entry says its ``mode``; a day has 22 hours in one mode at most, so dates do not
+repeat) and ``details.cusum_alarms`` the alarm dates of both.
+
 Quality. The hourly CV(RMSE) and NMBE (ASHRAE Guideline 14) come from a 14-day hold-out: a model fitted
 on the days before them predicts them.
 """
@@ -279,12 +285,12 @@ def _drift(valid: pd.DataFrame, mode: str, tz: str, days: list) -> list[str]:
     return [when[i].date().isoformat() for i in drift_alarms(resid, expect)]
 
 
-def _pick_mode(hours: pd.DataFrame) -> str | None:
+def _modes_run(hours: pd.DataFrame) -> list[str]:
+    """The modes with any runtime, the one that ran more first."""
     if "run_frac" not in hours.columns or "mode_name" not in hours.columns:
-        return None
+        return []
     minutes = {m: float(hours.loc[hours["mode_name"] == m, "run_frac"].sum()) for m in ("heat", "cool")}
-    best = max(minutes, key=minutes.get)
-    return best if minutes[best] > 0 else None
+    return [m for m in sorted(minutes, key=minutes.get, reverse=True) if minutes[m] > 0]
 
 
 def _reason(days: pd.DataFrame, date: pd.Timestamp):
@@ -296,13 +302,8 @@ def _reason(days: pd.DataFrame, date: pd.Timestamp):
     return None if value is None or pd.isna(value) else str(value)
 
 
-def evaluate(hours: pd.DataFrame, days: pd.DataFrame, tz: str = DEFAULT_TZ) -> AnalysisResult:
-    """Expected vs actual (kind ``expected``); see the module note. Refuses below 28 usable days."""
-    if len(hours) == 0 or not set(_FEATURES) <= set(hours.columns):
-        return AnalysisResult.refuse(KIND, "no hourly thermostat and weather data yet; the expected-runtime model needs at least 28 days")
-    mode = _pick_mode(hours)
-    if mode is None:
-        return AnalysisResult.refuse(KIND, "no heating or cooling runtime recorded yet; the expected-runtime model needs at least 28 days of it")
+def _evaluate_mode(hours: pd.DataFrame, days: pd.DataFrame, tz: str, mode: str) -> AnalysisResult:
+    """``evaluate`` for one mode."""
     valid = hours[_valid_mask(hours, mode)]
     dates = _local_dates(valid.index, tz)
     per_day = pd.Series(1, index=dates).groupby(level=0).sum()
@@ -341,21 +342,51 @@ def evaluate(hours: pd.DataFrame, days: pd.DataFrame, tz: str = DEFAULT_TZ) -> A
             elif actual < row["lo95"] and expected - actual >= FLAG_MIN_MIN:
                 flag = "low"
         entries.append({
-            "date": date.date().isoformat(), "actual": round(actual, 1), "expected": round(expected, 1),
+            "date": date.date().isoformat(), "mode": mode, "actual": round(actual, 1), "expected": round(expected, 1),
             "lo": round(float(row["lo95"]), 1), "hi": round(float(row["hi95"]), 1), "flag": flag, "excluded": reason,
         })
     alarms = _drift(valid, mode, tz, train)
     return AnalysisResult(
         kind=KIND, ok=True, n=len(final_days), grade=quality,
-        values={
-            "train_days": float(len(final_days)), "band_lo_min": q_lo, "band_hi_min": q_hi,
-            "flagged_days": float(sum(e["flag"] is not None for e in entries)),
-        },
+        values={"train_days": float(len(final_days)), "band_lo_min": q_lo, "band_hi_min": q_hi},
         intervals={"daily_band_min": (q_lo, q_hi)},
         metrics={"cv_rmse_hourly": cv, "nmbe_hourly": bias},
+        details={"days": entries, "cusum_alarms": alarms, "holdout_days": len(holdout), "dropped_days": model.dropped_days},
+    )
+
+
+def _summary(r: AnalysisResult) -> dict:
+    """One mode's line in ``details.modes``."""
+    if not r.ok:
+        return {"ok": False, "n": r.n, "message": r.refusal}
+    return {"ok": True, "n": r.n, "grade": r.grade, **r.values, **r.metrics,
+            "cusum_alarms": r.details["cusum_alarms"], "holdout_days": r.details["holdout_days"]}
+
+
+def evaluate(hours: pd.DataFrame, days: pd.DataFrame, tz: str = DEFAULT_TZ) -> AnalysisResult:
+    """Expected vs actual (kind ``expected``), heating and cooling; see the module note. Refuses when neither mode has 28
+    usable days."""
+    if len(hours) == 0 or not set(_FEATURES) <= set(hours.columns):
+        return AnalysisResult.refuse(KIND, "no hourly thermostat and weather data yet; the expected-runtime model needs at least 28 days")
+    modes = _modes_run(hours)
+    if not modes:
+        return AnalysisResult.refuse(KIND, "no heating or cooling runtime recorded yet; the expected-runtime model needs at least 28 days of it")
+    results = {m: _evaluate_mode(hours, days, tz, m) for m in modes}
+    judged = [m for m in modes if results[m].ok]
+    if not judged:
+        return results[modes[0]]
+    main = results[judged[0]]
+    entries = sorted((e for m in judged for e in results[m].details["days"]), key=lambda e: e["date"])
+    return AnalysisResult(
+        kind=KIND, ok=True, n=main.n, grade=main.grade,
+        values={**main.values, "flagged_days": float(sum(e["flag"] is not None for e in entries))},
+        intervals=main.intervals, metrics=main.metrics,
         details={
-            "mode": mode, "days": entries, "cusum_alarms": alarms, "holdout_days": len(holdout),
-            "dropped_days": model.dropped_days,
+            "mode": judged[0], "days": entries,
+            "cusum_alarms": sorted({a for m in judged for a in results[m].details["cusum_alarms"]}),
+            "holdout_days": main.details["holdout_days"],
+            "dropped_days": sorted({d for m in judged for d in results[m].details["dropped_days"]}),
+            "modes": {m: _summary(r) for m, r in results.items()},
         },
     )
 

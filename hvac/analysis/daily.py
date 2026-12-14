@@ -15,6 +15,7 @@ import pandas as pd
 
 from hvac.analysis.cycles import known_until_secs
 from hvac.analysis.frames import BASELINE_FIELDS, _local_tz, hourly_frame, local_day_bounds, merged_gaps, secs
+from hvac.analysis.humidity import moisture_gkg
 
 COVERAGE_MIN_PCT = 95.0
 SHORT_CYCLE_MIN = 5.0
@@ -24,7 +25,7 @@ DAY_COLUMNS = [
     "runtime_heat_min", "runtime_cool_min", "duty_heat", "cycles", "cycles_short", "mean_cycle_min",
     "indoor_mean", "setpoint_mean", "out_mean", "out_min", "out_max", "dT", "wind_mean", "sun_kwh",
     "wall_n_kwh", "wall_e_kwh", "wall_s_kwh", "wall_w_kwh", "sunshine_h", "snow_depth_mean",
-    "indoor_rh_mean", "coverage_pct", "season", "excluded_reason",
+    "indoor_rh_mean", "coverage_pct", "season", "excluded_reason", "out_w",
 ]
 
 
@@ -143,6 +144,9 @@ def build_days(
         out["out_min"] = by_day.min().reindex(dates).fillna(out["out_min"])
         out["out_max"] = by_day.max().reindex(dates).fillna(out["out_max"])
     out["wind_mean"] = agg("wind", "mean")
+    # outdoor moisture, g of water per kg of dry air: the mean over the hours with temperature and humidity
+    moisture = moisture_gkg(_col(h, "temp"), _col(h, "rh"), _col(h, "pressure"))
+    out["out_w"] = pd.Series(moisture, index=h.index, dtype="float64").groupby(h_dates).mean().reindex(dates)
     out["sun_kwh"] = agg("ghi", "sum", 1 / 1000)
     for w in "nesw":
         out[f"wall_{w}_kwh"] = agg(f"wall_{w}", "sum", 1 / 1000)

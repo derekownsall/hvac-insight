@@ -6,8 +6,9 @@
   <h1 class="ask" id="eq-ask">Is the heat pump delivering what it used to?</h1>
   <div id="eq-status" aria-live="polite"><p class="waiting">Loading the equipment checks…</p></div>
   <div id="eq-alarms"></div>
-  <p class="lede">Three signs, none of them a diagnosis: how fast the house recovers after a setback, how much heat the fitted thermal model says the heat pump delivers, and how it cycles. Days and weeks are in {{ tz }}. Dashed lines on the charts are filter changes and maintenance from the house log.</p>
+  <p class="lede">Three signs for heating and for cooling, none of them a diagnosis: how fast the house gets back to its setting after a setback, how much the fitted thermal model says the heat pump delivers, and how it cycles. Days and weeks are in {{ tz }}. Dashed lines on the charts are filter changes and maintenance from the house log.</p>
 </section>
+<div id="eq-heating">
 <section aria-labelledby="eq-recovery-ask">
   <h2 class="ask" id="eq-recovery-ask">Does the house warm back up as fast after a setback?</h2>
   <div id="eq-recovery"></div>
@@ -26,6 +27,24 @@
   <h2 class="ask" id="eq-defrost-ask">Are there signs of frost on the outdoor unit?</h2>
   <div id="eq-defrost"></div>
 </section>
+</div>
+<div id="eq-cooling" hidden>
+<section aria-labelledby="eq-cool-recovery-ask">
+  <h2 class="ask" id="eq-cool-recovery-ask">Does the house cool back down as fast after the setting was raised?</h2>
+  <div id="eq-cool-recovery"></div>
+  <p class="details">Weekly mean °F per hour the house drops between the cool setting coming back down and the reading reaching it, adjusted to 85 °F outdoors and no sun. A sustained fall is worth a look at the filter and both coils. Humid weather also slows it.</p>
+</section>
+<section aria-labelledby="eq-cool-capacity-ask">
+  <h2 class="ask" id="eq-cool-capacity-ask">Is it removing as much heat?</h2>
+  <div id="eq-cool-capacity"></div>
+  <p class="details">From the thermal model, in °F per hour of the house's air heat capacity (a relative measure), at 82 °F and 95 °F outdoors with 90% ranges. One point per model window in the cooling months. It does not count the water taken out of the air, so muggy spells read a little low.</p>
+</section>
+<section aria-labelledby="eq-cool-cycles-ask">
+  <h2 class="ask" id="eq-cool-cycles-ask">Is it cycling normally when cooling?</h2>
+  <div id="eq-cool-cycles"></div>
+</section>
+</div>
+<p class="details" id="eq-no-cooling" hidden>Cooling checks appear here once the heat pump has been cooling.</p>
 </div>
 <script src="/static/equipment.js" defer></script>
 {% endblock %}

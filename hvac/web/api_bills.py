@@ -4,8 +4,8 @@
 to disk) and returns what was found and the line each number came from; it stores nothing. ``POST /api/bills`` saves
 the numbers the owner checked (``confirmed = 1``): the period and five numbers, nothing else from the bill.
 ``GET /api/bills`` lists them with overlapping periods, the price in use, the typical year's heating cost and each
-bill's kWh beside the heating hours of its period. ``GET /api/bills/rate`` is dollars per hour of heating for the
-other pages (null without a price and a power draw).
+bill's kWh beside the heating hours (and, once there has been cooling, the cooling hours) of its period. ``GET /api/bills/rate`` is dollars per hour of heating for the
+other pages (null without a price and a power draw), with ``cooling_rate`` beside it when cooling's is known.
 """
 from __future__ import annotations
 
@@ -50,18 +50,23 @@ def overlaps(rows: list[dict]) -> list[list[int]]:
 
 def usage(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
     """Each bill's kWh beside the heating hours of its period (start date up to, not including, the end date), counted
-    only on days with nearly complete thermostat data."""
-    out = []
+    only on days with nearly complete thermostat data. ``cooling_hours`` and ``cooling_hours_per_day`` are added to
+    every row when any of the periods had cooling."""
+    out, cooling = [], []
     for b in rows:
-        minutes = []
+        minutes, cool = [], []
         for r in conn.execute("SELECT data_json FROM day WHERE date >= ? AND date < ? AND coverage_pct >= ?",
                               (b["start_date"], b["end_date"], COVERAGE_MIN_PCT)):
             try:
-                value = json.loads(r[0] or "{}").get("runtime_heat_min")
+                data = json.loads(r[0] or "{}")
+                value, cooled = data.get("runtime_heat_min"), data.get("runtime_cool_min")
             except (ValueError, AttributeError):
-                value = None
+                value = cooled = None
             if value is not None:
                 minutes.append(float(value))
+            if cooled is not None:
+                cool.append(float(cooled))
+        cooling.append(cool)
         days = (date.fromisoformat(b["end_date"]) - date.fromisoformat(b["start_date"])).days
         hours = sum(minutes) / 60 if minutes else None
         out.append({
@@ -70,6 +75,10 @@ def usage(conn: sqlite3.Connection, rows: list[dict]) -> list[dict]:
             "heating_hours": hours, "data_days": len(minutes),
             "heating_hours_per_day": None if hours is None else hours / len(minutes),
         })
+    if any(sum(c) > 0 for c in cooling):
+        for row, c in zip(out, cooling):
+            row["cooling_hours"] = sum(c) / 60 if c else None
+            row["cooling_hours_per_day"] = sum(c) / 60 / len(c) if c else None
     return out
 
 
@@ -79,14 +88,16 @@ def api_bills(request: Request):
         today, rows = _today(request, conn), list_bills(conn)
         return {
             "bills": rows, "overlaps": overlaps(rows), "price": cost.price(conn, today), "power": cost.power_draw(conn),
-            "cost": cost.typical_year(conn, today), "usage": usage(conn, rows),
+            "cost": cost.typical_year(conn, today), "cooling_cost": cost.cooling_year(conn, today), "usage": usage(conn, rows),
         }
 
 
 @router.get("/api/bills/rate")
 def api_bills_rate(request: Request):
     with db_session(request) as conn:
-        return {"rate": cost.per_running_hour(conn, _today(request, conn))}
+        today = _today(request, conn)
+        cooling = cost.per_cooling_hour(conn, today)
+        return {"rate": cost.per_running_hour(conn, today)} | ({"cooling_rate": cooling} if cooling else {})
 
 
 @router.post("/api/bills/read")

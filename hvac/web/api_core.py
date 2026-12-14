@@ -21,7 +21,7 @@ from fastapi.responses import Response
 
 from hvac import alerts, config, systems
 from hvac.analysis import changepoint, engine
-from hvac.analysis import coldlimit, power, solar
+from hvac.analysis import coldlimit, hotlimit, power, solar
 from hvac.analysis.daily import DAY_COLUMNS
 from hvac.analysis.frames import (
     SAMPLE_COLUMNS,
@@ -173,7 +173,8 @@ def _outdoor(conn: sqlite3.Connection, now: pd.Timestamp) -> dict | None:
 def _sun_today(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp) -> dict:
     """Sun so far today (kWh/m2) and the heating runtime it saved, ``-sun_coef * sun`` of the heating baseline."""
     kwh = solar.sun_so_far_kwh(conn, tz, now)
-    return {"sun_kwh": kwh, "sun_saved_min": solar.sun_saved_min(engine.latest(conn, "cp_heat"), kwh)}
+    return {"sun_kwh": kwh, "sun_saved_min": solar.sun_saved_min(engine.latest(conn, "cp_heat"), kwh),
+            "sun_added_min": solar.sun_added_min(engine.latest(conn, "cp_cool"), kwh)}
 
 
 def _heat_progress(result: dict) -> dict | None:
@@ -181,6 +182,31 @@ def _heat_progress(result: dict) -> dict | None:
     if result["ok"] or "usable heating days" not in result["message"]:
         return None
     return {"have": result["n"], "early": changepoint.EARLY_MIN_DAYS, "full": changepoint.MIN_DAYS}
+
+
+def _cool_progress(result: dict) -> dict | None:
+    """The same for the cooling model."""
+    if result["ok"] or "usable cooling days" not in result["message"]:
+        return None
+    return {"have": result["n"], "early": changepoint.EARLY_MIN_DAYS, "full": changepoint.MIN_DAYS}
+
+
+def _cooling_weather(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp, state: dict | None) -> bool:
+    """The thermostat is set to cool, or the heat pump cooled in the last two weeks."""
+    if state is not None and state["mode_name"] == "cool":
+        return True
+    since = (now.tz_convert(tz).date() - timedelta(days=14)).isoformat()
+    return conn.execute("SELECT 1 FROM day WHERE date >= ? AND date <= ? AND json_extract(data_json, '$.runtime_cool_min') > 0 LIMIT 1",
+                        (since, now.tz_convert(tz).date().isoformat())).fetchone() is not None
+
+
+def _normal_year(conn: sqlite3.Connection) -> dict:
+    """The typical-year rating, with the reason it has no heating hours when it has only cooling ones."""
+    result = engine.latest(conn, "normal_year")
+    shown = render_result(result)
+    if shown["ok"]:
+        shown["heating_note"] = result.details.get("heating_note")
+    return shown
 
 
 def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
@@ -222,11 +248,15 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
         "collector": link,
         "banner": _banner(link, tz),
         "heat_loss": render_result(engine.latest(conn, "cp_heat")),
+        "heat_gain": render_result(engine.latest(conn, "cp_cool")),
         "sun": _sun_today(conn, tz, now),
-        "normal_year": render_result(engine.latest(conn, "normal_year")),
+        "normal_year": _normal_year(conn),
         "cold": coldlimit.now_summary(conn, now, tz.key),
+        "hot": hotlimit.now_summary(conn, now, tz.key),
     }
     out["heat_progress"] = _heat_progress(out["heat_loss"])
+    out["cooling_weather"] = _cooling_weather(conn, tz, now, state)
+    out["cool_progress"] = _cool_progress(out["heat_gain"]) if out["cooling_weather"] else None
     measured = power.now_summary(conn, now, tz.key)
     if measured is not None:   # only with a power monitor
         out["power"] = measured
@@ -382,6 +412,7 @@ def _expected_meta(conn: sqlite3.Connection) -> dict:
     ok = result is not None and result.ok
     shown["mode"] = result.details.get("mode") if ok else None
     shown["metrics"] = dict(result.metrics) if ok else {}
+    shown["modes"] = result.details.get("modes", {}) if ok else {}
     return shown
 
 
@@ -502,6 +533,8 @@ def build_health(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict
     if row is not None:
         text, cut = _truncate(row["payload_json"], RAW_EVENT_TEXT_BYTES)
         last_raw = {"id": row["id"], "received_at": row["received_at"] * 1000, "source": row["source"], "text": text, "truncated": cut}
+    from hvac.web.api_performance import title  # local: api_performance imports the app module
+
     models = []
     for kind in sorted(engine.ANALYSES):
         if kind == power.KIND and not power.has_data(conn):
@@ -509,7 +542,7 @@ def build_health(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict
         ws, we, result = engine.latest_window(conn, kind) or (pd.NaT, pd.NaT, None)
         shown = render_result(result)
         models.append({
-            "kind": kind, "ok": shown["ok"], "grade": shown["grade"], "n": shown["n"], "message": shown["message"],
+            "kind": kind, "title": title(kind), "ok": shown["ok"], "grade": shown["grade"], "n": shown["n"], "message": shown["message"],
             "window_start": epoch_ms(ws), "window_end": epoch_ms(we),
         })
     count, first_ts, last_ts = conn.execute("SELECT COUNT(*), MIN(ts), MAX(ts) FROM sample").fetchone()

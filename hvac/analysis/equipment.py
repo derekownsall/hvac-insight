@@ -14,6 +14,14 @@ Four views of the same question, none needing a technician's gauges:
   (``alerts.equipment_trend``); a rise is shown on the page as information.
 * ``defrost_flags`` and ``cycle_health``: cycle-level clues (frosting, short cycling, long mild-weather runs).
 
+**Cooling** gets the same views from the summer data (keys ``cool_*``, ``details["cooling"]``):
+
+* ``capacity_index(..., mode="cool")``: heat *removed*, ``-(q0 + q1 (To - 32))`` of every ``rc_cool`` window, at 82 and 95 degF.
+* ``recovery_index(..., mode="cool")``: how fast the house is pulled back down after the cool setpoint was *raised* and
+  restored (``setbacks.detect_events(..., mode="cool")``), adjusted to 85 degF outdoors and no sun.
+* the same ``trend_alarms`` (series ``cool_capacity`` and ``cool_recovery``), and ``cycle_health(..., mode="cool")`` for
+  short cycling and long runs in mild weather. There is no cooling counterpart of the defrost clue.
+
 ``equipment`` bundles them into one ``AnalysisResult`` (kind ``equipment``) for the page and the ``equipment_trend`` alert.
 Everything here is analysis: nothing is ever sent to the thermostat.
 
@@ -24,10 +32,13 @@ Documented simplifications:
 * The recovery index ignores the size of the setback and the indoor mass: it assumes the heat pump runs flat out during
   recovery. It is a trend indicator, not a capacity in BTU/h. Weeks with fewer than 2 recoveries are left out, so the
   series may have holes; the change-point detectors see consecutive available weeks.
-* Short-cycle and long-run counts are for heating cycles only. ``compressorMinimumOnTime`` comes from the last stored
+* Short-cycle and long-run counts are kept apart for heating and cooling. ``compressorMinimumOnTime`` comes from the last stored
   configuration snapshot and is assumed to be in minutes; a value above 30 is not plausible as minutes and is ignored.
 * Capacity windows arrive roughly every 30 days (the rolling step of ``rc_heat``), so that series needs about a year before
   it can alarm; the weekly recovery index is the quicker signal.
+* The cooling figures see temperature only. Part of a cooling unit's output goes into drying the air, so a humid spell looks
+  like a little less capacity and a slower recovery. The cooling capacity index is never anchored to the rated BTU/h.
+  Cooling windows exist only in summer, so the capacity series needs more than one summer before it can alarm.
 """
 from __future__ import annotations
 
@@ -40,7 +51,7 @@ import numpy as np
 import pandas as pd
 
 from hvac.analysis import setbacks, stats
-from hvac.analysis.frames import secs
+from hvac.analysis.frames import load_gaps, secs
 from hvac.analysis.stats import AnalysisResult
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -85,11 +96,26 @@ MAX_PLAUSIBLE_MIN_ON = 30.0
 MAX_LONG_MILD_LISTED = 20
 LOG_MARKER_CATEGORIES = ("filter_change", "maintenance")
 
+# cooling
+CAPACITY_TEMPS = {"heat": (17, 47), "cool": (82, 95)}
+RECOVERY_REF_F = {"heat": 30.0, "cool": 85.0}
+COOL_MILD_F = 80.0             # a long cooling run below this outdoor temperature is a "long mild run"
+COOL_BANDS: tuple[tuple[str, float, float], ...] = (
+    ("<75", -math.inf, 75.0), ("75–85", 75.0, 85.0), ("85–95", 85.0, 95.0), ("≥95", 95.0, math.inf),
+)
+
 CAPACITY_COLUMNS = [
     "window_start", "q_at_17", "q_at_17_lo", "q_at_17_hi", "q_at_47", "q_at_47_lo", "q_at_47_hi",
     "anchored", "btuh_at_17", "btuh_at_17_lo", "btuh_at_17_hi", "btuh_at_47", "btuh_at_47_lo", "btuh_at_47_hi",
 ]
 RECOVERY_COLUMNS = ["n", "index", "raw", "lo", "hi"]
+
+
+def capacity_columns(mode: str = "heat") -> list[str]:
+    """``CAPACITY_COLUMNS`` for the outdoor temperatures of ``mode``."""
+    temps = CAPACITY_TEMPS[mode]
+    return ["window_start", *[f"q_at_{t}{s}" for t in temps for s in ("", "_lo", "_hi")],
+            "anchored", *[f"btuh_at_{t}{s}" for t in temps for s in ("", "_lo", "_hi")]]
 
 
 # ---------------------------------------------------------------------------------- helpers
@@ -141,13 +167,38 @@ def _propagate(q0: float, q1: float, i0, i1, to: float) -> tuple[float, float, f
     return v, v - CI_Z * sd, v + CI_Z * sd
 
 
-def capacity_index(history: list[tuple[pd.Timestamp, pd.Timestamp, AnalysisResult]]) -> pd.DataFrame:
-    """Heat-pump delivery at 17 and 47 degF from the stored ``rc_heat`` windows (``engine.history``), one row per window,
-    indexed by the window end (UTC). Refused windows are skipped.
+def _removal(res: AnalysisResult, to: float) -> tuple[float, float, float]:
+    """Cooling delivered at ``to``, ``-(q0 + q1 (to - 32))``, with its 90% interval; NaN where the fit gives nothing
+    positive. Summer temperatures are far from 32 degF, where the errors of q0 and q1 nearly cancel, so the stored
+    covariance is used; only results without one fall back to independent intervals."""
+    d = to - 32.0
+    v = -(res.values["q0"] + res.values["q1"] * d)
+    if not v > 0:
+        return math.nan, math.nan, math.nan
+    details = res.details or {}
+    try:
+        names = list(details["param_names"])
+        idx = [names.index("q0"), names.index("q1")]
+        c = np.asarray(details["param_cov"], dtype="float64")[np.ix_(idx, idx)]
+        var = float(c[0, 0] + d * d * c[1, 1] + d * (c[0, 1] + c[1, 0]))
+    except (KeyError, ValueError, IndexError, TypeError):
+        var = math.nan
+    if math.isfinite(var) and var > 0:
+        half = CI_Z * math.sqrt(var)
+        return v, v - half, v + half
+    _, lo, hi = _propagate(res.values["q0"], res.values["q1"], res.intervals.get("q0"), res.intervals.get("q1"), to)
+    return v, -hi, -lo
 
-    ``q_at_17``/``q_at_47`` are ``q0 + q1 (To - 32)`` in degF/h of air heat capacity, with 90% intervals ``_lo``/``_hi``.
-    ``anchored`` is true when the window was tied to the rated capacities; ``btuh_at_*`` then hold the absolute BTU/h
-    (``NaN`` otherwise), their intervals scaled from the relative ones."""
+
+def capacity_index(history: list[tuple[pd.Timestamp, pd.Timestamp, AnalysisResult]], *, mode: str = "heat") -> pd.DataFrame:
+    """Heat-pump delivery from the stored thermal-model windows (``engine.history``), one row per window, indexed by the
+    window end (UTC). Refused windows are skipped.
+
+    Heating (``rc_heat``): ``q_at_17``/``q_at_47`` are ``q0 + q1 (To - 32)`` in degF/h of air heat capacity, with 90%
+    intervals ``_lo``/``_hi``. ``anchored`` is true when the window was tied to the rated capacities; ``btuh_at_*`` then
+    hold the absolute BTU/h (``NaN`` otherwise), their intervals scaled from the relative ones.
+    Cooling (``mode="cool"``, ``rc_cool``): ``q_at_82``/``q_at_95`` are the heat removed (positive); never anchored."""
+    columns = capacity_columns(mode)
     rows: dict[pd.Timestamp, dict] = {}
     for start, end, res in history:
         if res is None or not res.ok:
@@ -156,24 +207,32 @@ def capacity_index(history: list[tuple[pd.Timestamp, pd.Timestamp, AnalysisResul
         if not (_finite(q0) and _finite(q1)):
             continue
         row: dict = {"window_start": start}
-        for to in (17, 47):
-            v, lo, hi = _propagate(q0, q1, res.intervals.get("q0"), res.intervals.get("q1"), float(to))
+        anchored = False
+        for to in CAPACITY_TEMPS[mode]:
+            if mode == "heat":
+                v, lo, hi = _propagate(q0, q1, res.intervals.get("q0"), res.intervals.get("q1"), float(to))
+                ab = res.values.get(f"q_hp_btuh_{to}")
+                anchored = anchored or _finite(ab)
+            else:
+                v, lo, hi = _removal(res, float(to))
+                ab = None
             row[f"q_at_{to}"], row[f"q_at_{to}_lo"], row[f"q_at_{to}_hi"] = v, lo, hi
-            ab = res.values.get(f"q_hp_btuh_{to}")
             if _finite(ab) and v > 0:
                 scale = ab / v
                 row[f"btuh_at_{to}"], row[f"btuh_at_{to}_lo"], row[f"btuh_at_{to}_hi"] = ab, lo * scale, hi * scale
             else:
                 row[f"btuh_at_{to}"] = row[f"btuh_at_{to}_lo"] = row[f"btuh_at_{to}_hi"] = math.nan
-        row["anchored"] = _finite(res.values.get("q_hp_btuh_17")) or _finite(res.values.get("q_hp_btuh_47"))
+        row["anchored"] = anchored
+        if mode == "cool" and not any(_finite(row[f"q_at_{to}"]) for to in CAPACITY_TEMPS[mode]):
+            continue  # the fit says the unit removed no heat at all: not a measurement
         rows[pd.Timestamp(end)] = row  # the later of two windows with the same end wins
     if not rows:
-        df = pd.DataFrame({c: pd.Series(dtype="float64") for c in CAPACITY_COLUMNS})
+        df = pd.DataFrame({c: pd.Series(dtype="float64") for c in columns})
         df["window_start"] = pd.Series(dtype="datetime64[ns, UTC]")
         df["anchored"] = pd.Series(dtype=bool)
         df.index = pd.DatetimeIndex([], tz="UTC", name="window_end")
         return df
-    df = pd.DataFrame.from_dict(rows, orient="index")[CAPACITY_COLUMNS].sort_index()
+    df = pd.DataFrame.from_dict(rows, orient="index")[columns].sort_index()
     df.index = pd.DatetimeIndex(df.index, name="window_end")
     df["window_start"] = pd.to_datetime(df["window_start"], utc=True)
     df["anchored"] = df["anchored"].astype(bool)
@@ -216,7 +275,8 @@ def _fit_recovery(regressors: dict[str, np.ndarray], rate: np.ndarray, in_fit: n
     return fit
 
 
-def recovery_index(events: pd.DataFrame, weather: pd.DataFrame, *, tz: str = DEFAULT_TZ, fit_days: int = FIT_DAYS) -> pd.DataFrame:
+def recovery_index(events: pd.DataFrame, weather: pd.DataFrame, *, tz: str = DEFAULT_TZ, fit_days: int = FIT_DAYS,
+                   mode: str = "heat") -> pd.DataFrame:
     """Weekly mean recovery rate after setbacks, adjusted to To = 30 degF and no sun.
 
     ``events`` come from ``setbacks.detect_events`` (``end`` is the rise of the setpoint, ``recovery_end`` when the reading
@@ -228,33 +288,43 @@ def recovery_index(events: pd.DataFrame, weather: pd.DataFrame, *, tz: str = DEF
     Recoveries in weather far outside what the fit period saw (outdoor temperature more than 10 degF beyond its range, or
     clearly more sun) are left out rather than extrapolated; ``fit["n_out_of_range"]`` counts them.
 
+    ``mode="cool"``: ``events`` are the cooling ones (``detect_events(..., mode="cool")``), the reference is 85 degF outdoors and no sun, and the fit
+    period is the first ``fit_days`` days from the first cooling event (the weather may start months earlier, in winter).
+
     Returns one row per local week (index ``week`` = the Monday, naive local date) with ``n`` recoveries, ``index`` (mean adjusted
     rate, degF/h), ``raw`` (mean unadjusted rate) and a 90% interval ``lo``/``hi`` (NaN below 3 recoveries). The fit is in
     ``df.attrs["fit"]``; when nothing can be computed the frame is empty and ``df.attrs["refusal"]`` says why."""
+    cool = mode == "cool"
+    ref = RECOVERY_REF_F[mode]
     if len(events) == 0:
-        return _empty_recovery("no setback events (a heating setpoint drop of 2 F or more lasting an hour) were found in the window")
+        return _empty_recovery(
+            "no raised-setpoint events (a cooling setpoint rise of 2 F or more lasting an hour, then lowered again) were found in the window"
+            if cool else "no setback events (a heating setpoint drop of 2 F or more lasting an hour) were found in the window")
     if len(weather) == 0 or "temp" not in weather.columns:
         return _empty_recovery("no outdoor weather is stored for the window, so recovery speeds cannot be adjusted for it")
     ev = events[events["recovery_end"].notna() & events["recovery_rate_f_per_h"].notna()]
     if len(ev) == 0:
-        return _empty_recovery("none of the setback events was followed by a recovery that reached its setpoint within 12 hours")
+        return _empty_recovery(("none of the raised-setpoint events" if cool else "none of the setback events")
+                               + " was followed by a recovery that reached its setpoint within 12 hours")
     a, b = _epoch(ev["end"]), _epoch(ev["recovery_end"])
     to = _window_mean(weather, "temp", a, b)
     sun = _window_mean(weather, "ghi", a, b) * (b - a) / 3600.0 / 1000.0
     rate = ev["recovery_rate_f_per_h"].to_numpy(dtype="float64")
     ok = np.isfinite(to) & np.isfinite(sun) & np.isfinite(rate)
     if ok.sum() == 0:
-        return _empty_recovery("the weather does not cover the setback recoveries (outdoor temperature or sun missing)")
+        return _empty_recovery("the weather does not cover the " + ("cooling" if cool else "setback")
+                               + " recoveries (outdoor temperature or sun missing)")
     end, to, sun, rate = pd.DatetimeIndex(pd.to_datetime(ev["end"], utc=True))[ok], to[ok], sun[ok], rate[ok]
 
     t0_candidates = [pd.Timestamp(events["start"].min())]
-    if len(weather):
+    if len(weather) and not cool:
         t0_candidates.append(pd.Timestamp(weather.index.min()))
     t0 = min(t0_candidates)
     in_fit = np.asarray(end < t0 + pd.Timedelta(days=fit_days))
     if in_fit.sum() < MIN_FIT_EVENTS:
         return _empty_recovery(
-            f"only {int(in_fit.sum())} setback recovery(ies) with weather in the first {fit_days} days of data; "
+            f"only {int(in_fit.sum())} {'cooling' if cool else 'setback'} recovery(ies) with weather in the first {fit_days} days "
+            f"of {'cooling data' if cool else 'data'}; "
             f"at least {MIN_FIT_EVENTS} are needed to separate the weather from the equipment")
     fit = _fit_recovery({"b_to": to, "b_sun": sun}, rate, in_fit)
     # a line fitted on the first weeks must not be extrapolated far: recoveries in much warmer (or sunnier) weather than the fit saw
@@ -268,7 +338,7 @@ def recovery_index(events: pd.DataFrame, weather: pd.DataFrame, *, tz: str = DEF
         inside &= sun <= sun_hi
     fit["n_out_of_range"] = int((~inside).sum())
     end, to, sun, rate = end[inside], to[inside], sun[inside], rate[inside]
-    adjusted = rate - fit["b_to"] * (to - 30.0) - fit["b_sun"] * sun
+    adjusted = rate - fit["b_to"] * (to - ref) - fit["b_sun"] * sun
 
     local = _local_date(end, tz)
     week = local - pd.to_timedelta(local.day_of_week, unit="D")
@@ -283,7 +353,7 @@ def recovery_index(events: pd.DataFrame, weather: pd.DataFrame, *, tz: str = DEF
     out.index = pd.DatetimeIndex(out.index, name="week")
     out.attrs["fit"] = fit
     if len(out) == 0:
-        out.attrs["refusal"] = f"no week has {MIN_EVENTS_PER_WEEK} or more setback recoveries yet"
+        out.attrs["refusal"] = f"no week has {MIN_EVENTS_PER_WEEK} or more {'cooling' if cool else 'setback'} recoveries yet"
     return out
 
 
@@ -460,8 +530,15 @@ def compressor_min_on_minutes(conn: sqlite3.Connection) -> float | None:
     return value if 0 < value <= MAX_PLAUSIBLE_MIN_ON else None
 
 
-def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict) -> dict:
-    """Short cycling and over-long runs among the complete heating cycles.
+def _cool_band_of(value: float) -> str | None:
+    if not np.isfinite(value):
+        return None
+    return next((label for label, lo, hi in COOL_BANDS if lo <= value < hi), None)
+
+
+def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict, *, mode: str = "heat") -> dict:
+    """Short cycling and over-long runs among the complete heating cycles (``mode="cool"``: cooling cycles, where a long
+    mild run is one with the outdoor temperature *below* ``mild_f``, 80 by default, and the bands are summer ones).
 
     ``thresholds``: ``tz`` (days), ``compressor_min_on_min`` (None if unknown), optionally ``short_min`` (5), ``long_min`` (120)
     and ``mild_f`` (45). A cycle is short when it ran under ``short_min`` or under ``compressor_min_on_min + 1`` minutes; a long
@@ -474,17 +551,20 @@ def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict) 
     tz = thresholds.get("tz") or DEFAULT_TZ
     short_min = float(thresholds.get("short_min", SHORT_MIN))
     long_min = float(thresholds.get("long_min", LONG_MIN))
-    mild_f = float(thresholds.get("mild_f", MILD_F))
+    cool = mode == "cool"
+    mild_f = float(thresholds.get("mild_f", COOL_MILD_F if cool else MILD_F))
+    labels_of_mode = tuple(b[0] for b in COOL_BANDS) if cool else setbacks.BAND_LABELS
+    band_of = _cool_band_of if cool else setbacks.band_of
     min_on = thresholds.get("compressor_min_on_min")
     threshold = max(short_min, float(min_on) + 1.0) if min_on else short_min
     empty = {
         "cycles": 0, "days": 0, "short_cycles": 0, "short_per_day": None, "short_by_day": {}, "short_threshold_min": threshold,
         "long_mild_runs": 0, "long_mild": [],
-        "length_by_band": [{"band": b, "n": 0, "mean_min": None, "median_min": None, "p10_min": None, "p90_min": None} for b in setbacks.BAND_LABELS],
+        "length_by_band": [{"band": b, "n": 0, "mean_min": None, "median_min": None, "p10_min": None, "p90_min": None} for b in labels_of_mode],
     }
     if len(cycles) == 0:
         return empty
-    done = cycles[(cycles["mode"] == "heat") & cycles["complete"].astype(bool) & cycles["end"].notna()]
+    done = cycles[(cycles["mode"] == mode) & cycles["complete"].astype(bool) & cycles["end"].notna()]
     if len(done) == 0:
         return empty
     a, b = _epoch(done["start"]), _epoch(done["end"])
@@ -494,14 +574,14 @@ def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict) 
     day = _local_date(pd.DatetimeIndex(pd.to_datetime(done["start"], utc=True)), tz)
     is_short = minutes < threshold
     by_day = pd.Series(is_short.astype(int), index=day).groupby(level=0).sum()
-    long_mild = (minutes > long_min) & np.isfinite(to) & (to > mild_f)
+    long_mild = (minutes > long_min) & np.isfinite(to) & ((to < mild_f) if cool else (to > mild_f))
     listed = [
         {"start": pd.Timestamp(done["start"].iloc[i]).isoformat(), "minutes": float(minutes[i]), "out_temp": float(to[i])}
         for i in np.flatnonzero(long_mild)[-MAX_LONG_MILD_LISTED:]
     ]
     bands = []
-    labels = np.array([setbacks.band_of(v) or "" for v in to], dtype=object)
-    for label in setbacks.BAND_LABELS:
+    labels = np.array([band_of(v) or "" for v in to], dtype=object)
+    for label in labels_of_mode:
         m = minutes[labels == label]
         bands.append({
             "band": label, "n": int(len(m)),
@@ -516,7 +596,8 @@ def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict) 
 
 
 # ---------------------------------------------------------------------------------- the analysis
-SERIES_LABEL = {"recovery": "Recovery speed after setbacks", "capacity": "Heat-pump capacity"}
+SERIES_LABEL = {"recovery": "Recovery speed after setbacks", "capacity": "Heat-pump capacity",
+                "cool_recovery": "Cooling recovery speed after a raised setpoint", "cool_capacity": "Cooling capacity"}
 
 
 def _alarm_rows(series: str, alarms: dict, detect_shift: pd.Timedelta, as_date) -> list[dict]:
@@ -599,6 +680,99 @@ def _latest_row(df: pd.DataFrame, col: str):
     return None if len(v) == 0 else float(v.iloc[-1])
 
 
+def _capacity_rows(cap: pd.DataFrame, mode: str) -> list[dict]:
+    numeric = [c for c in capacity_columns(mode) if c not in ("window_start", "anchored")]
+    return [{"t": pd.Timestamp(i).isoformat(), "window_start": pd.Timestamp(r["window_start"]).isoformat(), "anchored": bool(r["anchored"]),
+             **{c: (None if pd.isna(r[c]) else float(r[c])) for c in numeric}}
+            for i, r in cap.iterrows()]
+
+
+def _recovery_rows(rec: pd.DataFrame) -> list[dict]:
+    return [{"week": i.date().isoformat(), "n": int(r["n"]), "index": float(r["index"]), "raw": float(r["raw"]),
+             "lo": None if pd.isna(r["lo"]) else float(r["lo"]), "hi": None if pd.isna(r["hi"]) else float(r["hi"])}
+            for i, r in rec.iterrows()]
+
+
+def _whole_weeks(rec: pd.DataFrame, end: pd.Timestamp, tz: str) -> pd.DataFrame:
+    """A week still running is incomplete: only whole weeks count."""
+    local_now = end.tz_convert(tz).tz_localize(None).normalize()
+    return rec[rec.index + pd.Timedelta(days=7) <= local_now + pd.Timedelta(days=1)]
+
+
+def _recovery_change(rec: pd.DataFrame) -> float | None:
+    """The last 4 weeks against the first 8, in percent."""
+    if len(rec) < BASELINE_WEEKS + 4:
+        return None
+    base, now4 = rec["index"].iloc[:BASELINE_WEEKS].mean(), rec["index"].iloc[-4:].mean()
+    return None if base == 0 else float(100.0 * (now4 - base) / abs(base))
+
+
+def _cooling(inp: EngineInput, end: pd.Timestamp, tz: str, min_on: float | None) -> tuple[dict, dict, dict, list[dict], dict]:
+    """The cooling half of ``equipment``: (values, intervals, details["cooling"], alarms, refusals), keys ``cool_*``."""
+    values: dict[str, float | None] = {}
+    intervals: dict[str, tuple[float, float]] = {}
+    refusals: dict[str, str] = {}
+    alarms: list[dict] = []
+
+    cap = capacity_index([h for h in rolling_history(inp.conn, "rc_cool") if pd.Timestamp(h[1]) <= end], mode="cool")
+    if len(cap) == 0:
+        refusals["cool_capacity"] = "the cooling thermal model has no fitted window yet"
+    else:
+        for to in CAPACITY_TEMPS["cool"]:
+            col = f"q_at_{to}"
+            v = _latest_row(cap, col)
+            if v is not None:
+                values[f"cool_q{to}_latest"] = v
+                last = cap.loc[cap[col].notna()].iloc[-1]
+                if np.isfinite(last[f"{col}_lo"]) and np.isfinite(last[f"{col}_hi"]):
+                    intervals[f"cool_q{to}_latest"] = (float(last[f"{col}_lo"]), float(last[f"{col}_hi"]))
+        q95 = cap["q_at_95"].dropna()
+        if len(q95) > 1:
+            values["cool_q95_change_pct"] = float(100.0 * (q95.iloc[-1] - q95.iloc[0]) / q95.iloc[0])
+        ca = trend_alarms(cap["q_at_95"])
+        if ca["refusal"]:
+            refusals["cool_capacity_trend"] = (ca["refusal"]
+                                               + " (about one window a month in summer only, so this takes more than one summer)")
+        alarms += _alarm_rows("cool_capacity", ca, pd.Timedelta(0), _iso)
+
+    events = setbacks.detect_events(inp.samples, load_gaps(inp.conn, inp.start, inp.end), mode="cool")
+    rec = _whole_weeks(recovery_index(events, inp.weather_1h, tz=tz, mode="cool"), end, tz)
+    if len(rec) == 0:
+        refusals["cool_recovery"] = rec.attrs.get("refusal") or "no complete week has enough cooling recoveries yet"
+    else:
+        values["cool_recovery_latest"] = float(rec["index"].iloc[-1])
+        change = _recovery_change(rec)
+        if change is not None:
+            values["cool_recovery_change_pct"] = change
+        ra = trend_alarms(rec["index"], min_rel_change=RECOVERY_MIN_REL_CHANGE)
+        if ra["refusal"]:
+            refusals["cool_recovery_trend"] = ra["refusal"]
+        alarms += _alarm_rows("cool_recovery", ra, pd.Timedelta(days=7), _iso)
+
+    thresholds = {"tz": tz, "compressor_min_on_min": min_on}
+    health = cycle_health(inp.cycles, inp.weather_1h, thresholds, mode="cool")
+    if health["cycles"] == 0:
+        refusals["cool_cycles"] = "no complete cooling cycles in the window yet"
+    elif health["days"] < MIN_CYCLE_DAYS:
+        refusals["cool_cycles"] = (f"only {health['days']} day(s) with complete cooling cycles in the window; "
+                                   f"at least {MIN_CYCLE_DAYS} are needed before cycling can be judged")
+        health = cycle_health(inp.cycles.iloc[0:0], inp.weather_1h, thresholds, mode="cool")
+    else:
+        values.update(cool_short_cycles_per_day=health["short_per_day"], cool_long_mild_runs=float(health["long_mild_runs"]))
+
+    weeks = len(rec)
+    details = {
+        "capacity": _capacity_rows(cap, "cool"), "recovery": _recovery_rows(rec),
+        "recovery_fit": rec.attrs.get("fit") if weeks else None, "cycle_health": health,
+        "n": max(weeks, len(cap), health["cycles"]), "grade": _grade(weeks),
+    }
+    return values, intervals, details, alarms, refusals
+
+
+def _grade(weeks: int) -> str:
+    return "A" if weeks >= 26 else "B" if weeks >= 12 else "C"
+
+
 def equipment(inp: EngineInput) -> AnalysisResult:
     """Everything the equipment page shows, in one result (kind ``equipment``).
 
@@ -607,7 +781,12 @@ def equipment(inp: EngineInput) -> AnalysisResult:
     first 8), ``short_cycles_per_day``, ``long_mild_runs``, ``defrost_cycles``, ``defrost_share_pct``, ``alarms_recent``.
     ``details``: ``capacity`` and ``recovery`` rows, ``alarms``, ``cycle_health``, ``defrost``, ``markers`` (filter-change and
     maintenance log entries in the window), ``refusals`` (why a piece is missing) and notes. A refusal only when no piece has
-    anything to show."""
+    anything to show.
+
+    Cooling: ``values`` ``cool_q82_latest``/``cool_q95_latest``, ``cool_q95_change_pct``, ``cool_recovery_latest``,
+    ``cool_recovery_change_pct``, ``cool_short_cycles_per_day``, ``cool_long_mild_runs``; ``details["cooling"]`` with its own
+    ``capacity``, ``recovery``, ``cycle_health``, ``n`` and ``grade``; cooling alarms and refusals share ``alarms`` and
+    ``refusals``. ``n`` and ``grade`` of the result are the heating ones unless there is only cooling to show."""
     from hvac.analysis import engine
 
     tz = inp.settings.get("tz") or DEFAULT_TZ
@@ -636,12 +815,7 @@ def equipment(inp: EngineInput) -> AnalysisResult:
         first = cap["q_at_17"].iloc[0]
         if np.isfinite(first) and first > 0 and np.isfinite(cap["q_at_17"].iloc[-1]) and len(cap) > 1:
             values["q17_change_pct"] = float(100.0 * (cap["q_at_17"].iloc[-1] - first) / first)
-        numeric = [c for c in CAPACITY_COLUMNS if c not in ("window_start", "anchored")]
-        cap_rows = [
-            {"t": pd.Timestamp(i).isoformat(), "window_start": pd.Timestamp(r["window_start"]).isoformat(), "anchored": bool(r["anchored"]),
-             **{c: (None if pd.isna(r[c]) else float(r[c])) for c in numeric}}
-            for i, r in cap.iterrows()
-        ]
+        cap_rows = _capacity_rows(cap, "heat")
         ca = trend_alarms(cap["q_at_17"])
         if ca["refusal"]:
             refusals["capacity_trend"] = ca["refusal"] + " (the thermal model produces about one window a month)"
@@ -650,21 +824,16 @@ def equipment(inp: EngineInput) -> AnalysisResult:
     # recovery after setbacks
     events = setbacks.detect_events(inp.samples)
     rec = recovery_index(events, inp.weather_1h, tz=tz)
-    # a week still running is incomplete: only whole weeks count
-    local_now = end.tz_convert(tz).tz_localize(None).normalize()
-    rec = rec[rec.index + pd.Timedelta(days=7) <= local_now + pd.Timedelta(days=1)]
+    rec = _whole_weeks(rec, end, tz)
     rec_rows: list[dict] = []
     if len(rec) == 0:
         refusals["recovery"] = rec.attrs.get("refusal") or "no complete week has enough setback recoveries yet"
     else:
         values["recovery_latest"] = float(rec["index"].iloc[-1])
-        if len(rec) >= BASELINE_WEEKS + 4:
-            base, now4 = rec["index"].iloc[:BASELINE_WEEKS].mean(), rec["index"].iloc[-4:].mean()
-            if base != 0:
-                values["recovery_change_pct"] = float(100.0 * (now4 - base) / abs(base))
-        rec_rows = [{"week": i.date().isoformat(), "n": int(r["n"]), "index": float(r["index"]), "raw": float(r["raw"]),
-                     "lo": None if pd.isna(r["lo"]) else float(r["lo"]), "hi": None if pd.isna(r["hi"]) else float(r["hi"])}
-                    for i, r in rec.iterrows()]
+        change = _recovery_change(rec)
+        if change is not None:
+            values["recovery_change_pct"] = change
+        rec_rows = _recovery_rows(rec)
         ra = trend_alarms(rec["index"], min_rel_change=RECOVERY_MIN_REL_CHANGE)
         if ra["refusal"]:
             refusals["recovery_trend"] = ra["refusal"]
@@ -692,23 +861,40 @@ def equipment(inp: EngineInput) -> AnalysisResult:
         values.update(short_cycles_per_day=health["short_per_day"], long_mild_runs=float(health["long_mild_runs"]),
                       defrost_cycles=float(n_flag), defrost_share_pct=defrost["share_pct"])
 
+    cool_values, cool_intervals, cooling, cool_alarms, cool_refusals = _cooling(inp, end, tz, thresholds["compressor_min_on_min"])
+    values.update(cool_values)
+    intervals.update(cool_intervals)
+    alarms += cool_alarms
+    refusals.update(cool_refusals)
+    heating_shown = len(cap) > 0 or len(rec) > 0 or health["cycles"] > 0
+    cooling_shown = cooling["n"] > 0
+
     now_date = end.tz_convert(tz).date()
     recent = [a for a in alarms if 0 <= (now_date - pd.Timestamp(a["detected"]).date()).days <= RECENT_ALARM_DAYS]
     values["alarms_recent"] = float(len(recent))
     markers = _markers(inp.conn, start, end, tz)
 
-    if len(cap) == 0 and len(rec) == 0 and health["cycles"] == 0:
-        why = "; ".join(f"{k}: {v}" for k, v in refusals.items() if k in ("capacity", "recovery", "cycles"))
+    if not heating_shown and not cooling_shown:
+        # explain the season the unit has actually been running in
+        keys = ["capacity", "recovery", "cycles"]
+        done = inp.cycles[inp.cycles["complete"].astype(bool)] if len(inp.cycles) else inp.cycles
+        if len(done) and (done["mode"] == "cool").any():
+            keys = ["cool_capacity", "cool_recovery", "cool_cycles"] + (keys if (done["mode"] == "heat").any() else [])
+        why = "; ".join(f"{k.replace('cool_', 'cooling ')}: {refusals[k]}" for k in keys if k in refusals)
         return AnalysisResult.refuse(KIND, why or "no equipment data yet")
     weeks = len(rec)
     details = {
         "capacity": cap_rows, "recovery": rec_rows, "recovery_fit": rec.attrs.get("fit") if len(rec) else None, "alarms": alarms,
         "cycle_health": health, "defrost": defrost, "markers": markers, "refusals": refusals,
+        "cooling": cooling,
         "note": "capacity values are relative (degF/h of air heat capacity) unless anchored; the recovery index is weather-adjusted "
-                "to 30 F without sun; alarms are advice to look at the filter, coils or outdoor unit, not a diagnosis",
+                "to 30 F without sun (cooling: 85 F); alarms are advice to look at the filter, coils or outdoor unit, not a diagnosis",
     }
+    n, grade = max(weeks, len(cap), health["cycles"]), _grade(weeks)
+    if not heating_shown:
+        n, grade = cooling["n"], cooling["grade"]
     return AnalysisResult(
-        kind=KIND, ok=True, n=max(weeks, len(cap), health["cycles"]), grade="A" if weeks >= 26 else "B" if weeks >= 12 else "C",
+        kind=KIND, ok=True, n=n, grade=grade,
         values=values, intervals=intervals, details=details,
     )
 

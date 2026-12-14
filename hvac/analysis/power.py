@@ -12,8 +12,10 @@ The analyses (registered with the engine as ``power``):
 * running watts against outdoor temperature, binned, and compressor load: running watts relative to the unit's own
   observed maximum (the 99.5th percentile, so one start-up spike does not set it). Runtime alone misses the modulation
   of a variable-speed compressor. "Running" is a draw of at least ``max(150 W, 8% of the maximum)``.
-* a heating energy baseline, kWh per degree-day, fitted by ``changepoint.fit_heating`` (balance point and bootstrap
-  intervals) with kWh in place of runtime; refused below ``MIN_BASELINE_DAYS`` usable days.
+* a heating and a cooling energy baseline, kWh per degree-day, fitted by ``changepoint.fit_heating`` / ``fit_cooling``
+  (balance point and bootstrap intervals) with kWh in place of runtime; refused below ``MIN_BASELINE_DAYS`` usable days.
+  The cooling one also needs cooling to have run on ``MIN_COOLING_RUN_DAYS`` of them (mild days with nothing running
+  count as "cooling" season in the day table, and idle draw alone is not a cooling baseline).
 * rising draw: the latest ``RECENT_DAYS`` running days against the unit's own earlier days *at the same outdoor
   temperature* (each hour against the baseline hours within ``MATCH_F``). The flag needs a change that is both large
   (``RISE_MIN``), clear (one-sided 99.5% on daily values, widened for day-to-day autocorrelation) and present in both
@@ -61,6 +63,7 @@ BIN_MIN_HOURS = 3
 
 MIN_BASELINE_DAYS = 14
 BASELINE_COVERAGE = 0.95       # a day's energy counts only when the monitor covered this much of it
+MIN_COOLING_RUN_DAYS = 5       # ... and cooling must have run on this many of the cooling baseline's days
 
 RECENT_DAYS = 14               # running days compared ...
 BASE_MIN_DAYS = 30             # ... against at least this many earlier ones
@@ -360,29 +363,49 @@ def temperature_bins(hours: pd.DataFrame) -> list[dict]:
     return out
 
 
-# ---------------------------------------------------------------------------------- heating energy baseline
-def heating_baseline(days: pd.DataFrame) -> dict:
-    """kWh = base + slope * degree-days below a fitted balance point. ``days``: ``out_mean``, ``kwh`` (NaN when the
-    monitor did not cover the day), ``season``, ``excluded_reason``."""
-    need = ("out_mean", "kwh", "season", "excluded_reason")
-    use = days if set(need) <= set(days.columns) else pd.DataFrame(columns=list(need))
-    use = use[(use["season"] == "heating") & use["excluded_reason"].isna() & use["kwh"].notna() & use["out_mean"].notna()]
+# ---------------------------------------------------------------------------------- energy baselines
+def _energy_baseline(days: pd.DataFrame, season: str) -> dict:
+    """kWh = base + slope * degree-days past a fitted balance point, on the usable days of ``season``."""
+    need = ["out_mean", "kwh", "season", "excluded_reason"]
+    cooling = season == "cooling"
+    use = days if set(need) <= set(days.columns) else pd.DataFrame(columns=need)
+    use = use[(use["season"] == season) & use["excluded_reason"].isna() & use["kwh"].notna() & use["out_mean"].notna()]
     n = int(len(use))
+    # ``ran``: the days the equipment actually cooled, so a page can stay quiet about cooling in a winter-only record
+    extra = {"ran": int((use["runtime_cool_min"] > 0).sum()) if "runtime_cool_min" in use.columns else 0} if cooling else {}
+    refuse = lambda message: {"ok": False, "n": n, "needed": MIN_BASELINE_DAYS, "message": message, **extra}  # noqa: E731
     if n < MIN_BASELINE_DAYS:
-        return {"ok": False, "n": n, "needed": MIN_BASELINE_DAYS,
-                "message": f"only {n} usable heating days of the {MIN_BASELINE_DAYS} needed (a day counts when the monitor covered it)"}
-    fit = changepoint.fit_heating(use[["out_mean", "season", "excluded_reason"]].assign(runtime_heat_min=use["kwh"].astype("float64")))
+        return refuse(f"only {n} usable {season} days of the {MIN_BASELINE_DAYS} needed (a day counts when the monitor covered it)")
+    if cooling and extra["ran"] < MIN_COOLING_RUN_DAYS:
+        return refuse(f"only {extra['ran']} of the measured days had any cooling; {MIN_COOLING_RUN_DAYS} are needed")
+    # outdoor moisture is a term of the cooling model (muggy days cost more at the same temperature)
+    columns = ["out_mean", "season", "excluded_reason"] + (["out_w"] if cooling and "out_w" in use.columns else [])
+    y = "runtime_cool_min" if cooling else "runtime_heat_min"
+    fit = (changepoint.fit_cooling if cooling else changepoint.fit_heating)(use[columns].assign(**{y: use["kwh"].astype("float64")}))
     if not fit.ok:
-        return {"ok": False, "n": n, "needed": MIN_BASELINE_DAYS, "message": str(fit.refusal).replace("runtime", "energy use")}
+        return refuse(str(fit.refusal).replace("runtime", "energy use"))
     interval = lambda k: list(fit.intervals[k]) if k in fit.intervals else None  # noqa: E731
+    slope = "heat_gain_index" if cooling else "heat_loss_index"
     return {
         "ok": True, "n": int(fit.n), "grade": fit.grade, "early": bool(fit.details.get("early")),
-        "kwh_per_dd": fit.values.get("heat_loss_index"), "kwh_per_dd_interval": interval("heat_loss_index"),
+        "kwh_per_dd": fit.values.get(slope), "kwh_per_dd_interval": interval(slope),
         "balance_point": fit.values.get("balance_point"), "balance_point_interval": interval("balance_point"),
-        "base_kwh": fit.values.get("b0"),
+        "base_kwh": fit.values.get("b0"), **extra,
         "points": [{"date": pd.Timestamp(d).date().isoformat(), "out_mean": float(o), "kwh": float(k)}
                    for d, o, k in zip(use.index, use["out_mean"], use["kwh"])],
     }
+
+
+def heating_baseline(days: pd.DataFrame) -> dict:
+    """kWh = base + slope * degree-days below a fitted balance point. ``days``: ``out_mean``, ``kwh`` (NaN when the
+    monitor did not cover the day), ``season``, ``excluded_reason``."""
+    return _energy_baseline(days, "heating")
+
+
+def cooling_baseline(days: pd.DataFrame) -> dict:
+    """The mirror: kWh = base + slope * degree-days above a fitted balance point, on cooling days. ``days`` as for
+    ``heating_baseline``, plus ``runtime_cool_min`` and (when known) ``out_w``."""
+    return _energy_baseline(days, "cooling")
 
 
 # ---------------------------------------------------------------------------------- rising draw
@@ -482,7 +505,7 @@ def run_power(inp: EngineInput) -> AnalysisResult:
     w, s = _segments(ts, watts, start.timestamp(), end.timestamp())
     idle: dict = {}
     bins: list = []
-    load = baseline = rising = rising_cool = {"ok": False, "message": _NEEDS_HEAT_PUMP}
+    load = baseline = baseline_cool = rising = rising_cool = {"ok": False, "message": _NEEDS_HEAT_PUMP}
     max_w = None
     since30 = end - pd.Timedelta(days=RECENT_WINDOW_DAYS)
     if len(w):
@@ -491,7 +514,9 @@ def run_power(inp: EngineInput) -> AnalysisResult:
         hours = running_hours(ts, watts, threshold, inp.hours)
         bins = temperature_bins(hours)
         load = load_distribution(ts, watts, max_w, start.timestamp(), end.timestamp())
-        baseline = heating_baseline(_baseline_days(conn, inp.days, tz, end))
+        measured = _baseline_days(conn, inp.days, tz, end)
+        baseline = heating_baseline(measured)
+        baseline_cool = cooling_baseline(measured)
         rising = rising_draw(hours[hours["mode"] == "heat"], tz)
         rising_cool = rising_draw(hours[hours["mode"] == "cool"], tz)
         idle_hp = standby(ts, watts, threshold, since30, end)
@@ -507,15 +532,17 @@ def run_power(inp: EngineInput) -> AnalysisResult:
         "kwh_30d": head["kwh"] if head else None, "cost_30d": head["cost"] if head else None,
         "standby_w": idle.get("heat_pump", {}).get("watts"), "observed_max_w": None if max_w is None else round(max_w),
         "kwh_per_dd": baseline.get("kwh_per_dd"), "rising_pct": rising.get("change_pct"),
+        "kwh_per_dd_cool": baseline_cool.get("kwh_per_dd"),
     }
     intervals = {}
     for key, pair in (("kwh_per_dd", baseline.get("kwh_per_dd_interval")), ("balance_point", baseline.get("balance_point_interval")),
-                      ("rising_pct", rising.get("interval"))):
+                      ("rising_pct", rising.get("interval")),
+                      ("kwh_per_dd_cool", baseline_cool.get("kwh_per_dd_interval"))):
         if pair:
             intervals[key] = (pair[0], pair[1])
     measured_days = max((sum(m["days"].get(c, 0) for m in by_month) for c in CIRCUITS), default=0)
     return AnalysisResult(
-        kind=KIND, ok=True, n=int(measured_days), grade=baseline.get("grade", "insufficient"), values=values, intervals=intervals,
-        details={"recent": recent, "months": by_month, "bins": bins, "load": load, "baseline": baseline, "rising": rising,
+        kind=KIND, ok=True, n=int(measured_days), grade=baseline.get("grade") or baseline_cool.get("grade", "insufficient"), values=values, intervals=intervals,
+        details={"recent": recent, "months": by_month, "bins": bins, "load": load, "baseline": baseline, "baseline_cool": baseline_cool, "rising": rising,
                  "rising_cool": rising_cool, "standby": idle},
     )

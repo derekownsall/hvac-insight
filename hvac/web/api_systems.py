@@ -17,10 +17,11 @@ router = APIRouter()
 _FIELDS = ("name", "source", "entities", "device_mac", "power_entity", "units", "tons", "backup")
 
 
-def _fit_view(fit, why: str | None = None) -> dict:
+def _fit_view(fit, why: str | None = None, key: str = "heat_loss") -> dict:
+    """A heating (``heat_loss``) or cooling (``heat_gain``) fit as the page wants it."""
     if fit is None or fit.refusal:
-        return {"heat_loss": None, "balance_point": None, "grade": None, "why": why or (fit.refusal if fit else None)}
-    return {"heat_loss": fit.values.get("heat_loss_index"), "balance_point": fit.values.get("balance_point"),
+        return {key: None, "balance_point": None, "grade": None, "why": why or (fit.refusal if fit else None)}
+    return {key: fit.values.get(key + "_index"), "balance_point": fit.values.get("balance_point"),
             "grade": fit.grade, "why": None}
 
 
@@ -40,10 +41,13 @@ def list_systems(request: Request):
             finally:
                 conn.close()
             unseen = config.get_setting(main, "unseen_heat")
-            waiting = "No full day of readings yet." if days.empty else None
+            no_days = "No full day of readings yet." if days.empty else None
+            waiting = no_days
             if unseen:
                 waiting = f"Off while there is a heat source the app cannot see ({unseen})."
+            cooled = "runtime_cool_min" in days and days["runtime_cool_min"].sum() > 0
             out.append(s | {
+                "cool_fit": _fit_view(None if no_days else changepoint.fit_cooling(days), no_days, "heat_gain") if cooled else None,
                 "run_hours_week": None if run is None or week.empty else round(float(run) / 60, 1),
                 "last_heard": None if heard is None else heard * 1000,
                 "share": home["shares"].get(s["id"]),
@@ -55,7 +59,9 @@ def list_systems(request: Request):
             thermostats = []
         return {"systems": out, "unseen_heat": config.get_setting(main, "unseen_heat"), "thermostats": thermostats,
                 "home": _fit_view(home["heat"], home["why"]) | {"basis": home["basis"],
-                                                                  "equal_weights": home["equal_weights"]}}
+                                                                  "equal_weights": home["equal_weights"]},
+                "home_cooling": _fit_view(home["cool"], home["cool_why"], "heat_gain") | {"basis": home["basis"]}
+                if home["cooled"] else None}
 
 
 def _values(payload: dict) -> dict:
