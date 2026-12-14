@@ -7,6 +7,8 @@ from datetime import datetime
 from fastapi import APIRouter, Body, Form, HTTPException, Request, UploadFile
 
 from hvac import config
+from hvac.analysis import engine
+from hvac.analysis import rooms as room_report
 from hvac.sources import csv_import, factory, rooms
 from hvac.sources import home_assistant as ha
 from hvac.web.app import db_session, get_tz, now_utc, register_router, render_page
@@ -14,6 +16,11 @@ from hvac.web.app import db_session, get_tz, now_utc, register_router, render_pa
 router = APIRouter()
 
 _FUTURE_S = 300
+
+
+def _recalculate(conn) -> None:
+    """The stored heat-loss windows are worked out again at the next nightly run."""
+    engine.kinds_changed(conn, ("cp_heat", "cp_cool", "cp_5p"))
 
 
 def _now_s(request: Request) -> int:
@@ -32,8 +39,10 @@ def list_sensors(request: Request):
 def add_sensor(request: Request, payload: dict = Body(...)):
     with db_session(request) as conn:
         try:
-            return rooms.add(conn, payload.get("name"), payload.get("place"), payload.get("source"),
-                             entity=payload.get("entity") or "", humidity_entity=payload.get("humidity_entity") or "")
+            added = rooms.add(conn, payload.get("name"), payload.get("place"), payload.get("source"),
+                              entity=payload.get("entity") or "", humidity_entity=payload.get("humidity_entity") or "")
+            _recalculate(conn)
+            return added
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
@@ -42,7 +51,25 @@ def add_sensor(request: Request, payload: dict = Body(...)):
 def remove_sensor(request: Request, payload: dict = Body(...)):
     with db_session(request) as conn:
         rooms.remove(conn, str(payload.get("id") or ""))
+        _recalculate(conn)
     return {"ok": True}
+
+
+@router.post("/api/sensors/update")
+def update_sensor(request: Request, payload: dict = Body(...)):
+    with db_session(request) as conn:
+        try:
+            rooms.update(conn, str(payload.get("id") or ""), payload.get("zone"), payload.get("target_heat"),
+                         payload.get("target_cool"))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+    return {"ok": True}
+
+
+@router.get("/api/sensors/report")
+def sensor_report(request: Request):
+    with db_session(request) as conn:
+        return room_report.report(conn, _now_s(request))
 
 
 def _number(payload: dict, key: str, required: bool) -> float | None:
@@ -93,6 +120,7 @@ def import_readings(request: Request, file: UploadFile, sensor: str = Form(...),
             raise HTTPException(404, "no such thermometer")
         try:
             result = rooms.import_csv(conn, sensor, csv_import.decode(data), celsius=celsius)
+            _recalculate(conn)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         tz = get_tz(conn)

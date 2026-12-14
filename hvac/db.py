@@ -168,7 +168,10 @@ CREATE TABLE IF NOT EXISTS room_sensor (
     place TEXT NOT NULL,
     source TEXT NOT NULL,
     entity TEXT,
-    humidity_entity TEXT
+    humidity_entity TEXT,
+    zone TEXT NOT NULL DEFAULT '',
+    target_heat REAL NOT NULL DEFAULT 68,
+    target_cool REAL NOT NULL DEFAULT 76
 );
 
 CREATE TABLE IF NOT EXISTS bill (
@@ -193,11 +196,19 @@ CREATE INDEX IF NOT EXISTS idx_power_circuit_ts ON power(circuit, ts);
 """.replace("@W@", _WEATHER_SQL)
 
 
+_ADDED_SENSOR_COLUMNS = (("zone", "TEXT NOT NULL DEFAULT ''"), ("target_heat", "REAL NOT NULL DEFAULT 68"),
+                         ("target_cool", "REAL NOT NULL DEFAULT 76"))
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     """Create all tables if missing. Idempotent."""
     with conn:
         for statement in _split(_SCHEMA):
             conn.execute(statement)
+        have = {r[1] for r in conn.execute("PRAGMA table_info(room_sensor)")}
+        for column, definition in _ADDED_SENSOR_COLUMNS:
+            if column not in have:   # a table made before this column existed
+                conn.execute(f"ALTER TABLE room_sensor ADD COLUMN {column} {definition}")
         if conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 0:
             conn.execute("INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
 

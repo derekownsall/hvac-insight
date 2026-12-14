@@ -286,3 +286,7 @@ table.table, table.grid { border-collapse: collapse; width: 100%; font-variant-n
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
+
+.rm-table { overflow-x: auto; }
+#rm-table { width: 100%; border-collapse: collapse; }
+#rm-table th, #rm-table td { text-align: left; padding: 8px 14px 8px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }

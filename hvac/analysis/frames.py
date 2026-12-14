@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from hvac.analysis import house_temp
 from hvac import config
 from hvac.cloud.parse import mode_name
 from hvac.weather.store import LINEAR_COLUMNS
@@ -421,7 +422,7 @@ def load_days(conn: sqlite3.Connection, start: datetime, end: datetime) -> pd.Da
         records.append(rec)
     df = pd.DataFrame(records, columns=None if records else ["coverage_pct", "excluded_reason"])
     df.index = pd.DatetimeIndex(pd.to_datetime([r["date"] for r in rows]), name="date")
-    return df
+    return house_temp.apply(conn, df, str(_local_tz(conn)))   # optional thermometers
 
 
 def load_tags(conn: sqlite3.Connection, start: datetime, end: datetime, include_suggested: bool = False) -> pd.DataFrame:

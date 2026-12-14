@@ -3,8 +3,22 @@
 <section>
   <h1 class="ask">What do your other thermometers say?</h1>
   <p class="details">Optional. Add a thermometer in another room, or one outside, to see how it compares. Everything else works without any.</p>
+  <p class="details">Once added, they count in the heat-loss figures: indoor ones as the temperature of the whole house, an outdoor one for how your yard differs from the weather service day to day.</p>
   <p id="rm-empty" class="waiting" hidden>No thermometers added yet. Add one below.</p>
   <div id="rm-list" class="pairs"></div>
+</section>
+
+<section id="rm-rank-box" hidden>
+  <h2 class="ask">Which rooms do best?</h2>
+  <p class="details">The last 14 days. The room that holds heat best is first.</p>
+  <div class="rm-table"><table id="rm-table"><thead><tr><th>Room</th><th>Average</th><th>Next to the thermostat</th><th>Lost per hour on a 30 °F night</th><th>Daily swing</th><th></th></tr></thead><tbody id="rm-rank"></tbody></table></div>
+  <p id="rm-waiting" class="details"></p>
+</section>
+
+<section id="rm-zone-box" hidden>
+  <h2 class="ask">What should you set?</h2>
+  <div id="rm-zones"></div>
+  <p class="details">These are suggestions. HVAC Insight never changes anything on your thermostat.</p>
 </section>
 
 <section id="rm-chart-box" hidden>

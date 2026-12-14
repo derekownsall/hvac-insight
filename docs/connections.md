@@ -70,7 +70,16 @@ rating.
 ## Room and outdoor thermometers (optional)
 
 Add them on the **Rooms** page (under House). Nothing else depends on them. Their readings are shown beside the
-thermostat's, on the Now page and the Rooms page; they are not used in the heat-loss calculations.
+thermostat's, on the Now page and the Rooms page.
+
+- **Heat-loss figures**: indoor thermometers are averaged with the thermostat, so a day when the whole house ran warmer
+  counts as a colder day. An outdoor one adds how your yard differed from the weather service from day to day. A day
+  needs 12 hours of readings to count. The thermal-mass model and the cold-weather forecast still use the thermostat's
+  own reading, because that is what turns the heat pump on.
+- **Room ranking**: average, difference from the thermostat, daily swing, and how fast each room cools on winter nights
+  while the heat pump is off.
+- **Setting suggestions**: give thermometers a zone name and comfort temperatures (68 °F winter and 76 °F summer to
+  begin with). Suggestions are only shown; nothing is sent to the thermostat.
 
 - **Home Assistant**: connect it on the Setup page first, then pick a temperature sensor (and humidity, if wanted).
 - **A program sends them**: `POST /api/sensors/reading` with `{"sensor": "den", "temperature": 66.5}` and, if wanted,

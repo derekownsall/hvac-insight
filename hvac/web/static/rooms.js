@@ -35,10 +35,26 @@
       await call('/api/sensors/remove', { id: s.id });
       load();
     });
+    const settings = [];
+    if (s.place === 'inside') {
+      const input = (label, value, attrs) => { const i = el('input', Object.assign({ value }, attrs)); settings.push(i); return el('label', {}, label, i); };
+      const zone = input('Zone', s.zone, { type: 'text', maxLength: 40, placeholder: "the thermostat's" });
+      const heat = input('Winter °F', s.target_heat, { type: 'number', min: 55, max: 80 });
+      const cool = input('Summer °F', s.target_cool, { type: 'number', min: 65, max: 85 });
+      const note = el('span', { className: 'more' });
+      const save = el('button', { type: 'button', className: 'small', textContent: 'Save' });
+      save.addEventListener('click', async () => {
+        try {
+          await call('/api/sensors/update', { id: s.id, zone: settings[0].value, target_heat: settings[1].value, target_cool: settings[2].value });
+          load();
+        } catch (e) { note.textContent = 'Not saved: ' + e.message + '.'; }
+      });
+      settings.box = el('details', {}, el('summary', { textContent: 'Zone and comfort temperature' }), zone, heat, cool, save, note);
+    }
     return el('div', {},
       el('span', { className: 'label', textContent: s.name + (s.place === 'outside' ? ' (outside)' : '') }), value,
       el('p', { className: 'more', textContent: (s.rh == null ? '' : s.rh.toFixed(0) + '% humidity. ') + (s.ts ? 'Read ' + ago(s.ts) + '. ' : '') + versus(s) }),
-      el('p', { className: 'more', textContent: 'id: ' + s.id }), remove);
+      el('p', { className: 'more', textContent: 'id: ' + s.id }), ...(settings.box ? [settings.box] : []), remove);
   }
 
   async function draw(list) {
@@ -58,6 +74,21 @@
     }, true);
   }
 
+  async function report() {
+    const j = await call('/api/sensors/report');
+    const f = (v, unit) => v == null ? 'not known yet' : v.toFixed(1) + unit;
+    $('rm-rank').replaceChildren(...j.rooms.map(r => el('tr', {}, ...[
+      r.name + (r.zone ? ' (' + r.zone + ')' : ''), f(r.average, ' °F'),
+      r.name === 'Thermostat' ? '' : (r.difference > 0 ? '+' : '') + f(r.difference, ' °F'),
+      f(r.loss_per_hour, ' °F'), f(r.swing, ' °F'), r.notes.join(', '),
+    ].map(t => el('td', { textContent: t })))));
+    $('rm-waiting').textContent = j.waiting.length ? 'Waiting for a day of readings from: ' + j.waiting.join(', ') + '.' : '';
+    $('rm-rank-box').hidden = !j.rooms.length && !j.waiting.length;
+    $('rm-zones').replaceChildren(...j.zones.map(z => el('div', {},
+      el('h3', { textContent: (z.zone || "The thermostat's zone") + ', ' + j.season }), el('p', { textContent: z.advice }))));
+    $('rm-zone-box').hidden = !j.zones.length;
+  }
+
   async function load() {
     const j = await call('/api/sensors');
     const list = j.sensors;
@@ -69,6 +100,7 @@
     $('rm-push-box').hidden = !list.some(s => s.source === 'push');
     $('rm-url').textContent = location.origin + '/api/sensors/reading';
     draw(list);
+    report();
   }
 
   add.elements.source.addEventListener('change', async () => {

@@ -33,7 +33,7 @@ Each answer says how sure it is. Early estimates appear after 5 usable heating d
 | Thermostat | MRCOOL / SmartHVAC cloud, **Home Assistant** (most brands), or CSV files (including ecobee reports) |
 | Power monitor (optional) | Home Assistant power sensors, or a Shelly on your network |
 | Electric bills (optional) | upload the PDF; it is read on your computer and sent nowhere |
-| Room and outdoor thermometers (optional) | Home Assistant sensors, readings sent by your own program, or CSV files |
+| Room and outdoor thermometers (optional) | Home Assistant sensors, readings sent by your own program, or CSV files; they count in the heat-loss figures, rank your rooms and suggest a setting per zone |
 
 Heat pumps certified by ENERGY STAR can be looked up by model number, which fills in their capacity and efficiency
 ratings for you.

@@ -23,6 +23,8 @@ log = logging.getLogger("hvac.sources.rooms")
 PLACES = ("inside", "outside")
 SOURCES = ("home_assistant", "push", "csv")
 MAX_SENSORS = 30
+DEFAULT_TARGETS = (68.0, 76.0)   # comfort temperatures: heating, cooling
+_TARGET_LIMITS = ((55, 80), (65, 85))
 KEEP_EVERY_S = 300     # an unchanged Home Assistant reading is stored this often
 _COMPARE_WITHIN_S = 2 * 3600
 _WEEK_S = 7 * 86400
@@ -30,7 +32,8 @@ _WEEK_S = 7 * 86400
 
 # ---- the list of sensors ---------------------------------------------------------------------------------------------
 def sensors(conn: sqlite3.Connection) -> list[dict]:
-    rows = conn.execute("SELECT id, name, place, source, entity, humidity_entity FROM room_sensor ORDER BY place, name")
+    rows = conn.execute("SELECT id, name, place, source, entity, humidity_entity, zone, target_heat, target_cool "
+                        "FROM room_sensor ORDER BY place, name")
     return [dict(r) for r in rows]
 
 
@@ -67,6 +70,25 @@ def add(conn: sqlite3.Connection, name: str, place: str, source: str, *, entity:
         conn.execute("INSERT INTO room_sensor(id, name, place, source, entity, humidity_entity) VALUES (?,?,?,?,?,?)",
                      (sensor_id, name, place, source, entity, humidity_entity))
     return get(conn, sensor_id)
+
+
+def update(conn: sqlite3.Connection, sensor_id: str, zone: str, target_heat, target_cool) -> None:
+    """Change a thermometer's zone (blank = the thermostat's) and comfort temperatures."""
+    zone = " ".join(str(zone or "").split())
+    if len(zone) > 40:
+        raise ValueError("a zone name has at most 40 characters")
+    targets = []
+    for value, (low, high), season in zip((target_heat, target_cool), _TARGET_LIMITS, ("winter", "summer")):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = math.nan
+        if not low <= number <= high:
+            raise ValueError(f"the {season} temperature must be {low} to {high} °F")
+        targets.append(number)
+    with conn:
+        conn.execute("UPDATE room_sensor SET zone = ?, target_heat = ?, target_cool = ? WHERE id = ?",
+                     (zone, *targets, sensor_id))
 
 
 def remove(conn: sqlite3.Connection, sensor_id: str) -> None:

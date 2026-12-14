@@ -118,6 +118,12 @@ def _col(df: pd.DataFrame, name: str) -> pd.Series:
     return pd.Series(np.nan, index=df.index, dtype="float64")
 
 
+def _out(df: pd.DataFrame) -> pd.Series:
+    """The outdoor temperature the fits use: ``out_eff`` when thermometers adjust a day, else ``out_mean``."""
+    real = _col(df, "out_mean")
+    return _col(df, "out_eff").fillna(real) if "out_eff" in df.columns else real
+
+
 def _usable(days: pd.DataFrame, y_col: str | None, season: str | None) -> pd.DataFrame:
     """Non-excluded days of ``season`` with a known mean outdoor temperature and runtime, by date."""
     if len(days) == 0 or "out_mean" not in days.columns:
@@ -280,7 +286,7 @@ def _early_hinge(kind: str, df: pd.DataFrame, extended: bool) -> AnalysisResult:
     season, y_col, sign = _SEASON[kind], _Y_COL[kind], (1.0 if kind == "cp_heat" else -1.0)
     low = "heating" if kind == "cp_heat" else "cooling"
     n = len(df)
-    out = _col(df, "out_mean").to_numpy()
+    out = _out(df).to_numpy()
     y = _col(df, y_col).to_numpy()
     spread = float(out.max() - out.min())
     soon = f"the full model needs {MIN_DAYS} days and more temperature range"
@@ -379,7 +385,7 @@ def _fit_hinge(kind: str, days: pd.DataFrame, extended: bool) -> AnalysisResult:
             kind, f"only {n} {low} days have all the weather and setpoint values the model needs; it needs at least {MIN_DAYS} days", n=n
         )
 
-    out = _col(df, "out_mean").to_numpy()
+    out = _out(df).to_numpy()
     y = _col(df, y_col).to_numpy()
     spread = float(out.max() - out.min())
     if spread < MIN_TEMP_RANGE_F:
@@ -494,7 +500,7 @@ def fit_5p(days: pd.DataFrame) -> AnalysisResult:
             f"only {' and '.join(short)}; the 5-parameter model needs at least {MIN_DAYS} days in each season",
             n=len(df),
         )
-    out, y = _col(df, "out_mean").to_numpy(), _col(df, "_y").to_numpy()
+    out, y = _out(df).to_numpy(), _col(df, "_y").to_numpy()
     spread = float(out.max() - out.min())
     if spread < MIN_TEMP_RANGE_F:
         return AnalysisResult.refuse(kind, f"the daily mean outdoor temperature spans only {spread:.0f} F; the fit needs at least {MIN_TEMP_RANGE_F:.0f} F", n=len(df))
@@ -719,7 +725,7 @@ def predict(result: AnalysisResult, days: pd.DataFrame) -> pd.Series:
     if not result.ok:
         raise ValueError(f"cannot predict from a refused fit ({result.kind}: {result.refusal})")
     v, d = result.values, result.details
-    out = _col(days, "out_mean").to_numpy()
+    out = _out(days).to_numpy()
     if result.kind == "cp_5p":
         yhat = v["b0"] + v["heat_slope"] * np.maximum(0, v["heating_balance_point"] - out) \
             + v["cool_slope"] * np.maximum(0, out - v["cooling_balance_point"])
