@@ -204,11 +204,35 @@ def registered_pages() -> list[tuple[str, str]]:
     return list(_PAGES)
 
 
+# The menu: five groups; a page no group lists joins the last one.
+_GROUPS = [
+    ("Now", ["/"]),
+    ("History", ["/timeline", "/days", "/log"]),
+    ("House", ["/performance", "/sun", "/humidity", "/house", "/compare", "/whatif"]),
+    ("Equipment", ["/equipment", "/cold", "/setbacks", "/heatpump", "/power"]),
+    ("Setup", ["/setup", "/settings", "/bills", "/health"]),
+]
+
+
+def nav_groups(path: str) -> list[dict]:
+    """The menu for the page at ``path``: each group's label, its pages and whether ``path`` is in it."""
+    labels = dict(_PAGES)
+    listed = {href for _, hrefs in _GROUPS for href in hrefs}
+    out = []
+    for label, hrefs in _GROUPS:
+        if label == _GROUPS[-1][0]:
+            hrefs = hrefs + [p for p in labels if p not in listed]
+        pages = [(href, labels[href]) for href in hrefs if href in labels]
+        if pages:
+            out.append({"label": label, "pages": pages, "active": any(href == path for href, _ in pages)})
+    return out
+
+
 def render_page(request: Request, template: str, title: str, **extra) -> HTMLResponse:
     with db_session(request) as conn:
         tz = get_tz(conn).key
     context = {
-        "nav": registered_pages(), "title": title, "tz": tz, "path": request.url.path,
+        "nav": nav_groups(request.url.path), "title": title, "tz": tz, "path": request.url.path,
         "page": template.removesuffix(".html"), **extra,
     }
     return request.app.state.templates.TemplateResponse(request, template, context)
@@ -254,6 +278,8 @@ class _Guard:
                 h.setdefault("X-Content-Type-Options", "nosniff")
                 h.setdefault("Content-Security-Policy", _CSP)
                 h.setdefault("Referrer-Policy", "no-referrer")
+                if scope["path"].startswith("/static/"):
+                    h.setdefault("Cache-Control", "no-cache")   # ask again each time, so an update is seen at once
             await send(message)
 
         final = False

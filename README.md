@@ -10,6 +10,8 @@ it costing? It only reads. It never sends a command to your thermostat.
 
 <sub>All screenshots use simulated example data.</sub>
 
+The first page shows the last 24 hours at a glance: outside and inside temperature, and each time the heat pump ran.
+
 ## What it tells you
 
 - **Heat loss**, adjusted for outdoor temperature, sun, wind and your setpoints, with honest ranges

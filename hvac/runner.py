@@ -14,6 +14,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -43,6 +44,7 @@ class AppContext:
 
 JobFactory = Callable[[AppContext], Awaitable[None]]
 _JOBS: dict[str, JobFactory] = {}
+CYCLES_EVERY_S = 60   # how stale the drawn run periods can be
 
 
 def register_job(name: str, factory: JobFactory) -> None:
@@ -105,6 +107,7 @@ async def run_jobs(ctx: AppContext, jobs: dict[str, JobFactory]) -> None:
 
 def _builtin_jobs() -> dict[str, JobFactory]:
     from hvac.alerts import alerts_job
+    from hvac.analysis.cycles import refresh_recent_cycles
     from hvac.analysis.engine import analysis_job
     from hvac.cloud.client import CieloClient
     from hvac.sources import factory
@@ -131,7 +134,22 @@ def _builtin_jobs() -> dict[str, JobFactory]:
         finally:
             conn.close()
 
-    return {"collector": collector_job, "power": power_job, "weather": weather_job, "analysis": analysis_job,
+    async def cycles_job(ctx: AppContext) -> None:
+        def refresh() -> None:   # its own connection, opened in the worker thread
+            conn = ctx.conn_factory()
+            try:
+                refresh_recent_cycles(conn, datetime.now(timezone.utc))
+            finally:
+                conn.close()
+
+        while not ctx.stop.is_set():
+            await asyncio.to_thread(refresh)
+            try:
+                await asyncio.wait_for(ctx.stop.wait(), CYCLES_EVERY_S)
+            except TimeoutError:
+                pass
+
+    return {"cycles": cycles_job, "collector": collector_job, "power": power_job, "weather": weather_job, "analysis": analysis_job,
             "alerts": alerts_job}
 
 

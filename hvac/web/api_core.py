@@ -19,7 +19,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import Response
 
 from hvac import alerts, config
-from hvac.analysis import engine
+from hvac.analysis import changepoint, engine
 from hvac.analysis import coldlimit, power, solar
 from hvac.analysis.daily import DAY_COLUMNS
 from hvac.analysis.frames import (
@@ -152,6 +152,13 @@ def _sun_today(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp) -> dic
     return {"sun_kwh": kwh, "sun_saved_min": solar.sun_saved_min(engine.latest(conn, "cp_heat"), kwh)}
 
 
+def _heat_progress(result: dict) -> dict | None:
+    """How far the heating model is from its first and full estimates, while it is waiting for days."""
+    if result["ok"] or "usable heating days" not in result["message"]:
+        return None
+    return {"have": result["n"], "early": changepoint.EARLY_MIN_DAYS, "full": changepoint.MIN_DAYS}
+
+
 def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
     tz = get_tz(conn)
     now_s = int(now.timestamp())
@@ -193,6 +200,7 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
         "normal_year": render_result(engine.latest(conn, "normal_year")),
         "cold": coldlimit.now_summary(conn, now, tz.key),
     }
+    out["heat_progress"] = _heat_progress(out["heat_loss"])
     measured = power.now_summary(conn, now, tz.key)
     if measured is not None:   # only with a power monitor
         out["power"] = measured

@@ -10,7 +10,7 @@ inside it. A cycle still running when we last heard from the thermostat (``known
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -195,6 +195,15 @@ def save_cycles(conn: sqlite3.Connection, cycles: pd.DataFrame, start: datetime,
             " out_temp, complete, defrost_suspected) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
+
+
+RECENT = timedelta(days=2)
+
+
+def refresh_recent_cycles(conn: sqlite3.Connection, now: datetime) -> None:
+    """Bring the stored cycles of the last two days up to date, so pages do not wait for the nightly run."""
+    if conn.execute("SELECT 1 FROM sample WHERE ts >= ? LIMIT 1", (int((as_utc_ts(now) - RECENT).timestamp()),)).fetchone():
+        rebuild_cycles(conn, as_utc_ts(now) - RECENT, now)
 
 
 def rebuild_cycles(conn: sqlite3.Connection, start: datetime, end: datetime) -> pd.DataFrame:

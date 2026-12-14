@@ -148,15 +148,70 @@
   const thermalMap = (seriesIndex, dim) => ({ type: 'continuous', show: false, seriesIndex, dimension: dim, min: Thermal.lo, max: Thermal.hi, inRange: { color: Thermal.stops } });
   const emptyChart = (id, msg) => { const e = document.getElementById(id); if (e) { e.hidden = true; } return msg; };
 
+  // the last 24 hours on the Now page: temperatures above, run periods as a strip below
+  async function dayChart(serverNow) {
+    const box = document.getElementById('day');
+    const end = serverNow || Date.now(), begin = end - 24 * 3600000;   // the app's clock, not the browser's
+    let d;
+    try { d = await api('/api/timeline?start=' + encodeURIComponent(new Date(begin).toISOString()) + '&end=' + encodeURIComponent(new Date(end).toISOString())); } catch (e) { return; }
+    const zip = (t, v) => t.map((x, i) => [wall(x), fin(v[i]) ? v[i] : null]);
+    const inside = zip(d.series.ts, d.series.indoor), outside = zip(d.weather.ts, d.weather.temp);
+    box.hidden = !inside.some(p => p[1] !== null) && !outside.some(p => p[1] !== null);
+    if (box.hidden) return;
+    const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+    const colour = b => css(b.mode === 'cool' ? '--action' : b.aux ? '--t1' : '--t2');
+    document.getElementById('key-aux').hidden = !d.bands.running.some(b => b.aux);
+    document.getElementById('key-cool').hidden = !d.bands.running.some(b => b.mode === 'cool');
+    const chart = dayChart.chart || (dayChart.chart = chartIn('day-chart'));
+    const line = (name, data, color, width, extra) => Object.assign({ name, type: 'line', showSymbol: false, data, lineStyle: { width, color }, itemStyle: { color } }, extra);
+    chart.setOption({
+      useUTC: true, animation: false,
+      grid: [{ left: 44, right: 14, top: 16, bottom: 74 }, { left: 44, right: 14, height: 22, bottom: 30 }],
+      tooltip: { trigger: 'axis', valueFormatter: v => fin(v) ? v.toFixed(1) + ' °F' : 'no reading' },
+      axisPointer: { link: [{ xAxisIndex: 'all' }] },
+      xAxis: [0, 1].map(i => ({ type: 'time', gridIndex: i, min: wall(begin), max: wall(end), axisLine: { show: i === 1 }, axisTick: { show: false }, axisLabel: { show: i === 1, hideOverlap: true }, splitLine: { show: false } })),
+      yAxis: [{ type: 'value', scale: true, axisLabel: { formatter: '{value}°' } }, { type: 'value', gridIndex: 1, min: 0, max: 1, show: false }],
+      visualMap: [thermalMap(0, 1)],
+      series: [
+        { name: 'Outside', type: 'line', showSymbol: false, smooth: true, lineStyle: { width: 4 }, areaStyle: { opacity: 0.22 }, data: outside },
+        line('Inside', inside, css('--ink'), 2.5),
+        line('Set to', zip(d.series.ts, d.series.setpoint), css('--ink-2'), 1.5, { step: 'end', lineStyle: { width: 1.5, type: 'dashed', color: css('--ink-2') } }),
+        { type: 'line', xAxisIndex: 1, yAxisIndex: 1, data: [], silent: true,
+          markArea: { silent: true, data: d.bands.running.map(b => [{ xAxis: wall(b.start), itemStyle: { color: colour(b) } }, { xAxis: wall(b.end) }]) } },
+      ],
+    }, true);
+  }
+
+  // while the heating model waits for enough cold days, show how far along it is instead of the refusal
+  function heatProgress(p) {
+    const meter = document.getElementById('meter'), loss = document.getElementById('now-heatloss');
+    meter.hidden = !p;
+    loss.hidden = !!p;
+    if (!p) return;
+    const pct = v => Math.min(100, v / p.full * 100) + '%';
+    const early = p.have < p.early;
+    text('meter-say', p.have + ' of ' + (early ? p.early + ' cold days until the first estimate' : p.full + ' cold days until the full picture'));
+    const bar = document.getElementById('meter-bar');
+    bar.setAttribute('aria-valuemax', p.full);
+    bar.setAttribute('aria-valuenow', p.have);
+    document.getElementById('meter-fill').style.width = pct(p.have);
+    document.getElementById('meter-mark').style.left = pct(p.early);
+    document.getElementById('meter-early').style.left = pct(p.early);
+    text('meter-early', p.early + ' days: first estimate');
+    text('meter-full', p.full + ': full picture');
+    text('now-normalyear', 'This appears once the estimate above does.');
+  }
+
   // ---- Now ------------------------------------------------------------------------------
   async function pageNow() {
-    let first = true;
+    let first = true, serverNow = null;
     async function load() {
       let j;
       try { j = await api('/api/now'); } catch (e) {
         showBanner({ level: 'error', text: 'Cannot reach the dashboard server (' + e.message + '). Check that HVAC Insight is running on this PC.' });
         return;
       }
+      serverNow = j.now;
       const s = j.state;
       showBanner(!s && j.banner && j.banner.level === 'info' ? null : j.banner);   // the first answer already says there is no data
       const status = document.getElementById('now-status');
@@ -204,6 +259,7 @@
 
       hvacResult(document.getElementById('now-heatloss'), j.heat_loss, { keys: ['heat_loss_index'], before: 'About ', unit: 'min', after: ' of heating for each °F-day.', digits: 1, early: true });
       hvacResult(document.getElementById('now-normalyear'), j.normal_year, { keys: ['heating_hours'], before: 'About ', unit: 'h', after: ' of heating in a typical weather year.', digits: 0 });
+      heatProgress(j.heat_progress);
 
       const cd = j.cold, ct = cd && cd.tonight, lim = cd && cd.limit;
       const cold = document.getElementById('now-cold');
@@ -229,6 +285,8 @@
     }
     await load();
     setInterval(load, 15000);
+    dayChart(serverNow);
+    setInterval(() => dayChart(serverNow), 60000);
   }
 
   // ---- Timeline -------------------------------------------------------------------------------

@@ -13,8 +13,9 @@
 <a class="skip" href="#main">Skip to the page</a>
 <header class="top">
   <a class="brand" href="/">HVAC Insight</a>
-  <nav aria-label="Pages">{% for href, label in nav %}<a href="{{ href }}"{% if href == path %} class="active" aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav>
+  <nav aria-label="Sections">{% for g in nav %}<a href="{{ g.pages[0][0] }}"{% if g.active and g.pages|length == 1 %} aria-current="page"{% endif %}{% if g.active %} class="active"{% endif %}>{{ g.label }}</a>{% endfor %}</nav>
 </header>
+{% for g in nav if g.active and g.pages|length > 1 %}<nav class="subnav" aria-label="{{ g.label }}">{% for href, label in g.pages %}<a href="{{ href }}"{% if href == path %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav>{% endfor %}
 <div class="frame">
 <aside id="rail" class="rail" aria-label="Outdoor temperature scale, °F"></aside>
 <main id="main" tabindex="-1">
