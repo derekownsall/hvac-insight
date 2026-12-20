@@ -39,6 +39,15 @@
   <div id="bl-list"></div>
 </section>
 <section class="bl-section">
+  <h2 class="ask">Import SmartHub hourly CSV</h2>
+  <p class="details">Export an hourly usage CSV from your utility portal (e.g. Clark Energy SmartHub → Usage Explorer → Hourly → ☰ → Download CSV) and drop it here. HVAC Insight lines up every hour against your thermostat runtime to estimate your heat pump's real kW draw. You can also drop CSVs into <code>data/imports/</code>.</p>
+  <div class="bl-upload">
+    <label for="bl-sh-file">Hourly usage (CSV, up to 10 MB)</label>
+    <input id="bl-sh-file" type="file" accept=".csv,text/csv">
+  </div>
+  <p id="bl-sh-msg" class="details" role="status"></p>
+</section>
+<section class="bl-section">
   <h2 class="ask">How much electricity went with how much heating and cooling?</h2>
   <div id="bl-usage"></div>
 </section>

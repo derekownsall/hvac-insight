@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -298,7 +299,99 @@ async def evaluate(conn: sqlite3.Connection, ctx: RuleContext, http, outcomes: d
             config.set_setting(conn, _late_key(rule.kind), "")
         elif rule.kind in LATE_KINDS and not config.get_setting(conn, _late_key(rule.kind)):
             config.set_setting(conn, _late_key(rule.kind), f"{now_s}|{alerts[0].message}")
+    await maybe_send_digest(conn, http, ctx.now)
     return announced
+
+
+# ---- daily morning phone digest ----------------------------------------------------------------------
+def morning_digest(conn: sqlite3.Connection, now: datetime) -> Alert | None:
+    """Build a concise morning summary of yesterday's runtime/cost and tonight's low, or None if no data."""
+    from hvac import cost
+
+    tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
+    local_now = now.astimezone(tz)
+    yday = (local_now.date() - timedelta(days=1)).isoformat()
+    row = conn.execute("SELECT data_json, coverage_pct FROM day WHERE date = ?", (yday,)).fetchone()
+    if row is None or not row[0]:
+        return None
+    try:
+        d = json.loads(row[0])
+    except ValueError:
+        return None
+    heat_m = float(d.get("runtime_heat_min") or 0.0)
+    cool_m = float(d.get("runtime_cool_min") or 0.0)
+    use_cool = cool_m > heat_m
+    mins = cool_m if use_cool else heat_m
+    if mins <= 0 and (row[1] or 0) < 50:
+        return None
+    mode_word = "cooling" if use_cool else "heating"
+    hrs, rem = divmod(int(round(mins)), 60)
+    parts = [f"Yesterday ({yday}): {hrs}h {rem:02d}m {mode_word}"]
+    rate = cost.per_cooling_hour(conn, local_now.date()) if use_cool else cost.per_running_hour(conn, local_now.date())
+    if rate and rate.get("per_hour"):
+        est_cost = (mins / 60.0) * float(rate["per_hour"])
+        parts[0] += f" (~${est_cost:.2f})"
+    out_mean = d.get("out_mean")
+    if isinstance(out_mean, (int, float)) and math.isfinite(out_mean):
+        parts[0] += f", avg {out_mean:.0f} °F out."
+    else:
+        parts[0] += "."
+
+    try:
+        cold = coldlimit.now_summary(conn, pd.Timestamp(now), tz.key)
+        tonight = cold.get("tonight") if isinstance(cold, dict) else None
+        lim = cold.get("limit") if isinstance(cold, dict) else None
+        if tonight and tonight.get("ok") and tonight.get("low_f") is not None:
+            line = f"Tonight's low: {float(tonight['low_f']):.0f} °F"
+            if lim and lim.get("limit_f") is not None:
+                kind_w = "continuous run" if lim.get("limit_kind") == "continuous_run" else "cold limit"
+                line += f" ({kind_w} ~{float(lim['limit_f']):.0f} °F)"
+            parts.append(line + ".")
+    except Exception:
+        pass
+
+    return Alert(
+        kind="daily_digest",
+        priority=2,
+        title="HVAC Insight morning summary",
+        message=" ".join(parts),
+        click_path="/",
+    )
+
+
+async def maybe_send_digest(conn: sqlite3.Connection, http, now: datetime) -> bool:
+    """Send the daily morning digest once per local day after ``digest_hour`` (default 7 AM)."""
+    raw_hour = (config.get_setting(conn, "digest_hour") or "").strip().lower()
+    if not raw_hour or raw_hour == "off":
+        return False
+    try:
+        target_hour = int(raw_hour)
+    except ValueError:
+        return False
+    if not 0 <= target_hour <= 23:
+        return False
+    topic = config.get_setting(conn, "ntfy_topic")
+    if not topic:
+        return False
+    muted = {m.strip().lower() for m in (config.get_setting(conn, "alerts_muted") or "").split(",") if m.strip()}
+    if "daily_digest" in muted or "all" in muted:
+        return False
+    tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
+    local_now = now.astimezone(tz)
+    if local_now.hour < target_hour:
+        return False
+    today_iso = local_now.date().isoformat()
+    if config.get_setting(conn, "digest_last_date") == today_iso:
+        return False
+    alert = morning_digest(conn, now)
+    if alert is None:
+        return False
+    server = config.get_setting(conn, "ntfy_server") or "https://ntfy.sh"
+    dashboard = config.get_setting(conn, "dashboard_url") or "http://localhost:8765"
+    sent = await send_ntfy(http, server, topic, alert, dashboard)
+    if sent:
+        config.set_setting(conn, "digest_last_date", today_iso)
+    return sent
 
 
 # ---- building the context ----------------------------------------------------------------------------

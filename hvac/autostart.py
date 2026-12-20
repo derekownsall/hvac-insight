@@ -20,6 +20,11 @@ _XML = """<?xml version="1.0" encoding="UTF-16"?>
   <RegistrationInfo><Description>HVAC Insight: records the thermostat and weather, serves the dashboard.</Description></RegistrationInfo>
   <Triggers>
     <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>
+    <TimeTrigger>
+      <Repetition><Interval>PT15M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
@@ -30,7 +35,7 @@ _XML = """<?xml version="1.0" encoding="UTF-16"?>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author">
@@ -88,7 +93,7 @@ def install(
         raise AutostartError(f"could not create the scheduled task: {out}")
     return (
         f'Scheduled task "{TASK_NAME}" registered: runs `{python} -m hvac run` in {workdir} '
-        "when you sign in; restarts up to 3 times, 1 minute apart, if it fails."
+        "at sign-in with a 15-minute watchdog and automatic restart on failure."
     )
 
 

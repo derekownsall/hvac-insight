@@ -1,4 +1,10 @@
-/* Power and cost page: only what tools.css does not already cover. */
-.tools #pw-totals .table, .tools #pw-months .table, .tools #pw-temp .table, .tools #pw-expected .table { display: block; overflow-x: auto; max-width: 100%; }
-.tools #pw-temp details { margin: .2rem 0 .6rem; }
-.tools #pw-temp summary { cursor: pointer; color: var(--ink-2, #5B6878); }
+/* Power and cost page: aligned with the flagship telemetry theme in app.css & tools.css. */
+.tools #pw-totals .table, .tools #pw-months .table, .tools #pw-temp .table, .tools #pw-expected .table {
+  display: block; overflow-x: auto; max-width: 100%;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--raise);
+}
+.tools #pw-temp details {
+  margin: 8px 0 12px; background: var(--tint); border: 1px solid var(--border);
+  border-radius: var(--radius-xs); padding: 8px 12px;
+}
+.tools #pw-temp summary { cursor: pointer; color: var(--action); font-weight: 600; font-size: var(--s1); }

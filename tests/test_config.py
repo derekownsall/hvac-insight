@@ -25,7 +25,7 @@ def test_data_dir_env(monkeypatch, tmp_path):
 def test_defaults_keys():
     assert set(config.DEFAULTS) == {
         "tz", "lat", "lon", "location_name", "house_front_bearing", "rated_btuh_47",
-        "rated_btuh_17", "rated_btuh_5", "ntfy_server", "ntfy_topic", "dashboard_url",
+        "rated_btuh_17", "rated_btuh_5", "ntfy_server", "ntfy_topic", "digest_hour", "dashboard_url",
         "web_host", "web_port", "web_allowed_hosts", "alerts_muted", "device_mac",
         "rated_cooling_btuh", "seer2", "eer2", "hspf2", "cop_5f", "ahri_ref", "outdoor_model", "indoor_model",
         "heat_pump_name", "refrigerant", "specs_source", "compressor_staging",

@@ -178,6 +178,24 @@ def delete_bill(bill_id: int, request: Request):
     return {"deleted": bill_id}
 
 
+@router.post("/api/bills/smarthub")
+async def api_import_smarthub(request: Request):
+    """Import a Clark Energy SmartHub / utility hourly kWh CSV into whole_home power."""
+    from hvac.sources import smarthub
+
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, "empty CSV upload")
+    if len(data) > 10 * 1024 * 1024:
+        raise HTTPException(413, "CSV exceeds 10 MB limit")
+    text = data.decode("utf-8-sig", errors="replace")
+    with db_session(request) as conn:
+        try:
+            return smarthub.import_hourly_csv(conn, text)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+
 @router.get("/bills", include_in_schema=False, name="page_bills")
 def page_bills(request: Request):
     return render_page(request, "bills.html", "Electric bills")

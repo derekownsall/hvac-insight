@@ -171,7 +171,29 @@
     }
   }
 
+  async function importSmartHub() {
+    const input = $('bl-sh-file');
+    const file = input && input.files && input.files[0];
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) { say('bl-sh-msg', 'That CSV is over 10 MB.', true); return; }
+    say('bl-sh-msg', 'Importing hourly usage…');
+    try {
+      const r = await fetch('/api/bills/smarthub', { method: 'POST', headers: { 'Content-Type': 'text/csv' }, body: await file.arrayBuffer() });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.detail || 'HTTP ' + r.status);
+      const hp = j.hp_estimate;
+      let msg = 'Imported ' + j.hours + ' hours (' + num(j.total_kwh, 1) + ' kWh).';
+      if (hp) msg += ' Estimated heat-pump draw: ~' + num(hp.avg_hp_kw, 2) + ' kW (baseload ~' + num(hp.baseload_kw, 2) + ' kW, R² = ' + num(hp.r2, 2) + ', ' + hp.n_hours + ' matched hours).';
+      say('bl-sh-msg', msg);
+      input.value = '';
+      await refresh();
+    } catch (err) {
+      say('bl-sh-msg', 'Could not import CSV: ' + err.message, true);
+    }
+  }
+
   $('bl-file').addEventListener('change', readPdf);
+  if ($('bl-sh-file')) $('bl-sh-file').addEventListener('change', importSmartHub);
   $('bl-form').addEventListener('submit', save);
   $('bl-form').addEventListener('reset', () => { clearFound(); $('bl-file').value = ''; say('bl-read-msg', ''); });
   refresh();

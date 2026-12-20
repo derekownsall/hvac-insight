@@ -838,6 +838,7 @@
     ['rated_btuh_5', 'Rated heat output at 5 °F (BTU/h)', 'number', ''],
     ['ntfy_server', 'ntfy server', 'text', 'Where phone alerts are sent.'],
     ['ntfy_topic', 'ntfy topic', 'text', 'Letters, digits, - and _. Anyone who knows the topic can read the alerts.'],
+    ['digest_hour', 'Daily summary hour (0-23 or off)', 'text', 'Local hour for the daily morning ntfy summary (default 7 = 7 AM; "off" disables it).'],
     ['dashboard_url', 'Dashboard address in alerts', 'text', 'The link a phone alert opens.'],
     ['alerts_muted', 'Muted alerts', 'text', 'Comma-separated alert names.'],
     ['web_host', 'Listen address', 'text', '127.0.0.1 = this PC only. 0.0.0.0 = every device on the network (there is no login). Needs a restart.'],

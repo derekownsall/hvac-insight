@@ -873,6 +873,12 @@ def validate_setting(key: str, value) -> str:
         if not re.fullmatch(r"\d{1,5}", text) or not 1 <= int(text) <= 65535:
             raise HTTPException(422, "web_port must be a whole number from 1 to 65535")
         return str(int(text))
+    if key == "digest_hour":
+        if text == "" or text.lower() == "off":
+            return "off" if text else ""
+        if not re.fullmatch(r"\d{1,2}", text) or not 0 <= int(text) <= 23:
+            raise HTTPException(422, "digest_hour must be 0-23 or 'off'")
+        return str(int(text))
     if key == "nws_station":
         from hvac.weather import station as wx_station
 

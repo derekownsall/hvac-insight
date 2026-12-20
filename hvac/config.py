@@ -63,6 +63,7 @@ DEFAULTS: dict[str, str] = {
     "compressor_staging": "",
     "ntfy_server": "https://ntfy.sh",
     "ntfy_topic": "",
+    "digest_hour": "7",
     "dashboard_url": "http://localhost:8765",
     "web_host": "127.0.0.1",  # this PC only; the dashboard has no login. Docker sets HVAC_WEB_HOST.
     "web_port": "8765",
