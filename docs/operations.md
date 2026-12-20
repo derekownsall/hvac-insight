@@ -86,6 +86,11 @@ Settings are on the Settings page or `python -m hvac settings set KEY VALUE` (`p
   outdoors. Without them the thermal model shows only normalised values; with them it can express its results in BTU/h.
   The "Your heat pump" page fills them in from the certified record (below) instead of typing them.
 - `tz` the time zone used for "day" boundaries (default America/New_York).
+- `nws_station` ICAO/FAA airport station ID (e.g. `KORD`) for live temperature and dew point via NOAA
+  `aviationweather.gov` / NWS (`api.weather.gov` fallback) and historical backfill via IEM ASOS. Leave blank to
+  auto-detect the nearest airport; set to `off` to use Open-Meteo only. Run `python -m hvac weather station` to
+  backfill or refresh station observations.
+- `elevation_m` site elevation in metres (used for barometric pressure fallbacks in psychrometric calculations).
 
 Spike recordings from earlier experiments can be loaded with `python -m hvac import-raw FILE.jsonl`.
 

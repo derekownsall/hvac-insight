@@ -25,6 +25,8 @@ The first page shows the last 24 hours at a glance: outside and inside temperatu
 - **Cost**: from your electric bill or a power monitor
 - **More than one heat pump**: one history each, and a heat loss for the whole home
 - **Phone alerts** (optional, through [ntfy](https://ntfy.sh)) when something looks wrong
+- **Plain / Technical toggle** in the top bar: everyday language by default, full thermodynamic equations and model details one tap away
+- **Mobile-first layout** with sticky header, 44 px tap targets, and quick 24 h / 48 h / 7 d switching
 
 Each answer says how sure it is. Early estimates appear after 5 usable heating (or cooling) days; full results after 21.
 
@@ -143,7 +145,9 @@ With a power monitor, you see the energy actually used, what it cost, and how ha
 ## Privacy
 
 Your data stays in the project's `data` folder on your computer. The app contacts your thermostat or Home Assistant,
-Open-Meteo for weather (your location rounded to about 1 km), and, only when you press the button for it,
+Open-Meteo for weather (your location rounded to about 1 km), NOAA `aviationweather.gov` / NWS (`api.weather.gov`) for
+live airport temperature and dew point (plus IEM ASOS once for historical backfill; set `nws_station = off` to use
+Open-Meteo only), and, only when you press the button for it,
 OpenStreetMap (your address or location), the EU's PVGIS service (your location) and ENERGY STAR (a model number).
 Phone alerts go through ntfy if you turn them on.
 

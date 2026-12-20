@@ -77,21 +77,25 @@ One Python 3.13 code base, four processes/jobs sharing one SQLite database (WAL 
    renewal, device-record fetch every 5 minutes as a backstop. Every raw message is written to
    an append-only table *before* parsing, so parsing bugs can be fixed and replayed.
    Detects gaps (no message and no successful record fetch for > 10 minutes) and records cause.
-2. **Weather fetcher.** Open-Meteo (free, no key). Location from the ZIP via Open-Meteo
-   geocoding, overridable in settings.
-   - Every 15 min: recent observations-grade data at 15-min and hourly resolution, and the
-     **7-day forecast** (used for predictive alerts and the forecast view).
-   - Daily: re-fetch previous days from the historical archive (settled values).
+2. **Weather fetcher.** Hybrid **NOAA/NWS airport station + Open-Meteo** (both free, no key). Location from the ZIP via
+   Open-Meteo geocoding, overridable in settings.
+   - **Airport station (`source="station"`):** nearest NWS station discovered automatically (overridable via `nws_station`,
+     or `"off"`). Polled every 15 min via NOAA Aviation Weather Center (`aviationweather.gov` METAR JSON, with
+     `api.weather.gov` fallback), plus one-time historical backfill from IEM ASOS. Supplies measured **`temp`, `dew_point`,
+     and recomputed `rh` only** (over water via `psychro`); station wind/gust/direction are intentionally left `NULL`
+     because small AWOS airports report winds below 3 kt as 0 and disagree with reanalysis wind.
+   - **Open-Meteo (`archive` / `obs` / `forecast`):** polled every 15 min (15-min and hourly obs + **7-day forecast**) and
+     daily for settled archive rows. Supplies wind speed, gusts, direction, surface pressure, cloud cover, precipitation,
+     snowfall, snow depth, shortwave (global), direct, diffuse and direct-normal radiation, and sunshine duration.
+   - Psychrometric merging treats `(temp, dew_point, rh)` as one atomic group per row, clipping `dew_point ≤ temp` and
+     recomputing `rh` consistently via `psychro`. Pressure fallbacks use the barometric formula from `elevation_m`.
    - Once at setup, refreshed yearly: **1991–2020 hourly history** for the location, used to
      build a **typical year** (TMY-style: for each calendar month, pick the most typical month
-     by Finkelstein–Schafer statistics on temperature, sun, humidity and wind) and long-term
-     degree-day normals.
-   - Variables: temperature, relative humidity, dew point, surface pressure, wind speed, gusts
-     and direction, cloud cover, precipitation, snowfall, snow depth, shortwave (global),
-     direct, diffuse and direct-normal radiation, and sunshine duration. Sun on each wall
-     (vertical surfaces facing N/E/S/W) and sun elevation/azimuth are computed locally with pvlib
-     from direct-normal and diffuse radiation (isotropic sky, ground reflectance 0.2, 0.6 with
-     snow on the ground), so archive, observed and typical-year data are treated identically.
+     by Finkelstein–Schafer statistics on temperature, sun, humidity and wind) with month×hour
+     station-vs-archive bias correction when ≥ 200 overlap hours exist.
+   - Sun on each wall (vertical surfaces facing N/E/S/W) and sun elevation/azimuth are computed locally with pvlib
+     at each interval's midpoint from direct-normal and diffuse radiation (Perez transposition, ground reflectance 0.2,
+     0.6 with snow on the ground), so archive, observed and typical-year data are treated identically.
 3. **Analysis engine.** Nightly rebuild of cycles, daily summaries and all model fits; rolling
    refits; change detection; alert evaluation every 5 minutes. Results cached in tables with
    their fit window, data basis and quality grade.
@@ -130,8 +134,10 @@ the data folder). If renewal fails: collector logs a gap, dashboard red banner, 
 From `equipment_status` transitions timed by `equipment_status_timestamp`: start, end, length,
 off-time before, mode, stage, aux, indoor temperature and setpoint at start and end, outdoor
 conditions averaged over the cycle. **Duty cycle** = fraction of each hour (and day) the heat
-pump runs. Cycle statistics: length distribution, cycles/hour, short cycles (< 5 min, counted
-against the thermostat's own minimum on-time setting).
+pump runs. Cycle statistics: run-length percentiles (p10/p50/p90), cycles per run-hour,
+short off-times (< 5 min), share under 10 min, and short cycles (< 10 min, or
+`compressorMinimumOnTime + 1` when configured; compressor-wear push alerts remain at 5 min).
+Long mild runs are informational for variable-speed inverter units.
 
 ### 6.2 Daily summary
 Runtime (heat/cool), duty cycle, cycles, mean cycle length, mean indoor temperature and
@@ -142,10 +148,19 @@ tags.
 
 ### 6.3 Statistical baseline: change-point regression (daily)
 ASHRAE Guideline 14 / IPMVP-style models of daily runtime:
-- Heating 3-parameter change-point: runtime = β₁ · max(0, T_b − T_out) + β₀, with the balance
-  point T_b found by grid search; extended with terms for wind × ΔT, global sun, snow cover and
-  indoor setpoint (so a setpoint change does not look like a house change).
+- Heating 3-parameter change-point: runtime = β₁ · HDD(T_b) + β₀ using hourly degree-hours
+  `HDD = Σ max(0, T_b − T_eff) / 24` when hourly weather is available (avoiding Jensen's-inequality
+  bias near the balance point). Effective outdoor temperature `T_eff = T_out − (T_in − T_ref)`
+  constrains the setpoint effect to `+HLI` (never double-counted with `house_temp.out_eff`).
+  Extended with centered wind × HDD/24, centered south-wall irradiance (`wall_s_kwh`, falling back
+  to `sun_kwh`), and snow cover. Optional terms with `VIF > 10` are dropped.
+- Balance point T_b is found on a 0.5 °F grid requiring ≥ 3 days on both the load and flat sides;
+  when no candidate qualifies, the fit falls back to a 2-parameter linear model (`model_form="2P"`).
+  Uncertainty uses block-bootstrap draws (re-running the grid search) with outlier-guarded MAD SD
+  and Newey-West HAC bandwidth `⌊4(n/100)^(2/9)⌋`; lag-1 ρ respects calendar gaps.
 - Cooling mirror model; 5-parameter model across both seasons when data spans them.
+- Heating/cooling day classification uses thermostat mode and absence of opposite runtime (not `runtime > 0`),
+  excluding mode-off days.
 - Outputs: **heat-loss index** (minutes per °F-day), **balance point**, wind and sun
   coefficients, model grade. Fitted on rolling 60-day windows for trends and on any chosen period.
 
@@ -191,9 +206,14 @@ A 2-resistance / 2-capacitance (2R2C) state-space model fitted to 15-minute data
 
 ### 6.6 Can it keep up? (cold limit)
 Two independent estimates, both shown:
-- **Empirical:** hourly duty cycle vs outdoor temperature (sun-free hours), fitted with a
-  logistic/quantile model; the outdoor temperature where the 90th-percentile duty cycle reaches
-  100% = **cold limit**.
+- **Empirical:** hourly duty cycle vs outdoor temperature (sun-free hours) reports two distinct
+  metrics for variable-speed inverter heat pumps:
+  - **`continuous_run_f`:** 90th-percentile quantile regression (fitted on hours with duty > 0.3 or
+    `T_out < T_b − 15 °F`) reaching 100% — the temperature where the unit runs continuously, not
+    necessarily falling behind.
+  - **`cannot_hold_f`:** 50% crossing of a logistic model on hours with `run_frac ≥ 0.98` and indoor
+    missing setpoint by ≥ 1 °F outside recovery (steady setpoint ≥ 3 h) — the true limit when enough
+    cannot-hold hours exist. `limit_f` uses `cannot_hold_f` when available and tags `limit_kind`.
 - **Physical:** from 6.4, the outdoor temperature where heat loss at the setpoint
   (UA · ΔT − internal gains, no sun) equals *Q_hp* at max.
 - Plus **hold time**: if the heat pump stopped at the coldest forecast temperature, how many
@@ -209,10 +229,11 @@ Two independent estimates, both shown:
   including "will it keep up tonight?" (6.6).
 
 ### 6.8 Normal-year rating
-Simulate the fitted models over the typical year (5.2): **heating hours and cooling hours in a
-typical year** for this location, with interval. This is the year-to-year comparable rating
-("like a fuel-economy number for the house"). Also expressed as the share of the year the heat
-pump would run at full capacity.
+Simulate the fitted models over the typical year (5.2), capping all covariates to their fitted
+ranges and reporting per-covariate extrapolation shares: **heating hours and cooling hours in a
+typical year** for this location, with interval. Also expressed as **`runtime_share`** (share of
+8,760 h running; deprecated alias `full_capacity_share`). Downgraded to grade C if the balance
+point was unobserved.
 
 ### 6.9 Humidity: air leakage and moisture
 - Psychrometrics: convert indoor and outdoor temperature/RH (with pressure) to humidity ratio W.
@@ -230,17 +251,22 @@ pump would run at full capacity.
 - **Measured:** runtime during and after each setback vs matched non-setback days (weather-
   adjusted via 6.3).
 - **Simulated:** with the physical model, rerun the same days with a constant setpoint; the
-  difference is the setback's net effect, including recovery runtime. Reported per preset and
-  per outdoor-temperature band ("Sleep setback saves ~6% above 30 °F, costs ~2% below 15 °F").
+  difference is the setback's net effect, including recovery runtime and a terminal stored-energy
+  correction `ΔE/C_a = (T_i,hold − T_i,set) + r_m(T_m,hold − T_m,set)` converted to runtime via
+  `q(T_out,end)`. Reported explicitly as `runtime_min` (energy savings can differ when morning
+  recovery occurs at lower outdoor temperatures and COP) per preset and per outdoor-temperature band.
 
 ### 6.11 Equipment health
 - **Capacity index:** *Q_hp* at fixed outdoor temperatures (from 6.4), and recovery rate
   (°F gained per hour of running after a setback, adjusted for outdoor temperature and sun),
   tracked monthly; Bayesian online change-point detection and CUSUM flag step drops or slow
   decline. Filter changes and service visits from the log are marked on the chart.
-- **Defrost detection** (heating, outdoor 20–45 °F, high humidity): cycles where indoor
-  temperature stalls or dips mid-run, counted per day; trend over time.
-- **Short cycling** and very long continuous runs in mild weather flagged.
+- **Defrost detection (low confidence, informational):** complete heating calls ≥ 20 min where
+  strict in-run indoor readings dip ≥ 1 °F and recover during the call while estimated outdoor
+  coil temperature (`T_out − 12 °F`) is below 32 °F and below the outdoor dew point (`T_out` in
+  17–42 °F). Treated as a rough clue (`defrost_possible`), never a confirmed fault.
+- **Short cycling** (< 10 min default, or `compressorMinimumOnTime + 1`) and run-length percentiles;
+  long continuous runs in mild weather are informational for modulating inverter heat pumps.
 - **Configuration changes:** changes in `equipmentSettings`, `thresholdSettings` or calibration
   offsets are detected automatically, logged, and start a new baseline (no comparisons across).
 
