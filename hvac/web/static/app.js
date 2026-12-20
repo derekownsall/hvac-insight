@@ -331,6 +331,22 @@
           yeEl.textContent = 'Yesterday ran ' + num(ye.actual_min, 0) + ' min (' + sign + num(Math.abs(ye.diff_pct), 0) + '% vs. expected ' + num(ye.expected_min, 0) + ' min for that weather).';
         }
       }
+      const rc = document.getElementById('now-ratings'), rg = document.getElementById('now-ratings-grid');
+      if (rc && rg && j.ratings) {
+        const items = [...(j.ratings.equipment || []), ...(j.ratings.house || [])];
+        rg.replaceChildren(...items.map(it => {
+          const pillCls = it.status === 'ok' ? 'grade-A' : it.status === 'caution' ? 'grade-C' : it.status === 'problem' ? 'grade-D' : '';
+          return h('div', { class: 'score-tile' },
+            h('span', { class: 'score-title' }, it.title),
+            h('span', { class: 'grade ' + pillCls },
+              h('span', { class: 'g-plain' }, it.label_plain),
+              h('span', { class: 'g-tech' }, it.label_tech)),
+            h('p', { class: 'score-detail g-plain' }, it.detail_plain),
+            h('p', { class: 'score-detail g-tech' }, it.detail_tech));
+        }));
+        rc.hidden = items.length === 0;
+      }
+
       const unlock = j.unlocking || [];
       const unlockSec = document.getElementById('now-unlocking');
       if (unlockSec) {
@@ -811,6 +827,8 @@
   const FIELDS = [
     ['location_name', 'Place name', 'text', 'A label for the location'],
     ['nws_station', 'NWS airport station', 'text', 'e.g. KORD. Blank picks the nearest airport automatically; "off" uses Open-Meteo only.'],
+    ['elevation_m', 'Site elevation (m)', 'number', 'Elevation above sea level in metres, used for barometric pressure fallbacks.'],
+    ['floor_area_sqft', 'Conditioned floor area (sq ft)', 'number', 'Used to benchmark your house heat loss per sq ft against IECC Zone 4 homes.'],
     ['lat', 'Latitude', 'number', 'Decimal degrees, north positive. Needed for weather and sun position.'],
     ['lon', 'Longitude', 'number', 'Decimal degrees, east positive (west is negative).'],
     ['tz', 'Time zone', 'text', 'IANA name, for example America/New_York. Days and times are shown in this zone. Needs a restart; after a change run `python -m hvac rebuild` so stored days use the new zone.'],

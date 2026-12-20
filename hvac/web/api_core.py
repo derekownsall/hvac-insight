@@ -22,7 +22,7 @@ from fastapi.responses import Response, StreamingResponse
 
 from hvac import alerts, config, systems
 from hvac.analysis import changepoint, engine, humidity, rc_model, towt
-from hvac.analysis import coldlimit, hotlimit, power, solar
+from hvac.analysis import coldlimit, hotlimit, power, ratings, solar
 from hvac.analysis.daily import DAY_COLUMNS
 from hvac.analysis.frames import (
     SAMPLE_COLUMNS,
@@ -377,6 +377,7 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
     out["cool_progress"] = _cool_progress(out["heat_gain"]) if out["cooling_weather"] else None
     out["unlocking"] = _unlocking_soon(conn, {"cp_heat": cp_heat, "expected": expected_res})
     out["yesterday_expected"] = _yesterday_expected(conn, now.tz_convert(tz).date(), expected_res)
+    out["ratings"] = ratings.scorecard(conn)
     measured = power.now_summary(conn, now, tz.key)
     if measured is not None:   # only with a power monitor
         out["power"] = measured
@@ -387,6 +388,12 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
 def api_now(request: Request):
     with db_session(request) as conn:
         return build_now(conn, _collector(request), now_utc(request))
+
+
+@router.get("/api/ratings")
+def api_ratings(request: Request):
+    with db_session(request) as conn:
+        return ratings.scorecard(conn)
 
 
 @router.get("/api/status")
@@ -795,7 +802,7 @@ def api_analysis_job(request: Request, job_id: str):
 
 # ---- /api/settings ---------------------------------------------------------------------------------------------------
 _NUMBER_RANGES = {
-    "lat": (-90.0, 90.0), "lon": (-180.0, 180.0), "house_front_bearing": (0.0, 360.0),
+    "lat": (-90.0, 90.0), "lon": (-180.0, 180.0), "elevation_m": (-100.0, 9000.0), "floor_area_sqft": (100.0, 20000.0), "house_front_bearing": (0.0, 360.0),
     "rated_btuh_47": (1.0, 1e6), "rated_btuh_17": (1.0, 1e6), "rated_btuh_5": (1.0, 1e6),
     "rated_cooling_btuh": (1.0, 1e6), "seer2": (1.0, 60.0), "eer2": (1.0, 60.0), "hspf2": (1.0, 30.0), "cop_5f": (0.5, 10.0),
     "electricity_price": (0.001, 5.0),

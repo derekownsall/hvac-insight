@@ -40,6 +40,7 @@ DEFAULTS: dict[str, str] = {
     "lat": "",
     "lon": "",
     "elevation_m": "",
+    "floor_area_sqft": "",
     "location_name": "",
     "nws_station": "",
     "nws_station_name": "",
