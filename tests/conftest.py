@@ -1,8 +1,10 @@
 import os
+from pathlib import Path
 
 import pytest
 
 from hvac import db
+from hvac.web import auth
 
 # TestClient calls itself "testserver"; the dashboard answers only to names it knows
 os.environ["HVAC_ALLOWED_HOSTS"] = "testserver"
@@ -33,6 +35,14 @@ def _close_opened_connections(monkeypatch):
             connection.close()
         except Exception:
             pass
+
+
+@pytest.fixture(autouse=True)
+def _ignore_the_owners_password(monkeypatch):
+    """A test that names no data folder must not pick up the password set for the real one."""
+    real_path = auth._path
+    monkeypatch.setattr(auth, "_path", lambda: real_path() if os.environ.get("HVAC_DATA")
+                        else Path("no-such-folder") / auth.FILE_NAME)
 
 
 @pytest.fixture(autouse=True, scope="module")

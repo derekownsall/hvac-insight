@@ -1,7 +1,6 @@
 # HVAC Insight — design
 
-*2026-12-13. Status: draft for approval. Revision 3 (adds sun, cold limit, alerts, normal year,
-day tags, humidity, setbacks, equipment health, physical model).*
+*2026-12-19. Status: implemented (see [README.md](../README.md) for current setup and feature status). Revision 4 (adds optional password login, multi-vendor sources, multi-system support, electric bills, backup/restore, and mobile dashboard).*
 
 ## 1. Intent
 
@@ -97,8 +96,8 @@ One Python 3.13 code base, four processes/jobs sharing one SQLite database (WAL 
    refits; change detection; alert evaluation every 5 minutes. Results cached in tables with
    their fit window, data basis and quality grade.
 4. **Web app** (FastAPI): server pages with interactive charts (Apache ECharts), JSON API, CSV
-   export, file uploads for log attachments. No in-app login; reachable only on the home network
-   and through Tailscale.
+   export, file uploads for log attachments. Optional password login (scrypt + signed session cookie);
+   intended for the home network and Tailscale (not the open internet).
 
 **Notifications:** ntfy (phone push app). Initially the public ntfy.sh service with a long
 random topic name kept in settings; move to a self-hosted ntfy container on the home server

@@ -10,6 +10,7 @@ or ``total`` for their sum.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -34,10 +35,19 @@ class ShellyError(Exception):
 
 def clean_host(text: str) -> str:
     """An IP address or host name, optionally with a port; a pasted http:// in front is dropped."""
+    import ipaddress
+
     text = (text or "").strip()
     text = re.sub(r"^https?://", "", text, flags=re.IGNORECASE).rstrip("/")
     if not _HOST.match(text):
         raise ValueError("give the Shelly's address on your network, such as 192.168.1.50")
+    host_only = text.split(":", 1)[0]
+    try:
+        ip = ipaddress.ip_address(host_only)
+    except ValueError:
+        ip = None
+    if ip is not None and ip.is_link_local:
+        raise ValueError("link-local metadata addresses are not allowed")
     return text
 
 
@@ -95,7 +105,16 @@ class ShellyClient:
         try:
             async with self.http.get(self.base + path, allow_redirects=False) as response:
                 status = response.status
-                body = await response.json(content_type=None) if status == 200 else None
+                if status == 200:
+                    if hasattr(response, "content") and hasattr(response.content, "read"):
+                        raw = await response.content.read(512 * 1024 + 1)
+                        if len(raw) > 512 * 1024:
+                            raise ShellyError("the Shelly response was too large")
+                        body = json.loads(raw)
+                    else:
+                        body = await response.json(content_type=None)
+                else:
+                    body = None
         except ValueError:
             raise ShellyError("did not understand the answer; is this the address of a Shelly?") from None
         except Exception as exc:
@@ -114,14 +133,22 @@ class ShellyClient:
             info = await self._get("/shelly")
             generation = info.get("gen", 1)
             self._generation = generation if isinstance(generation, int) else 1
-        if self._generation >= 2:
-            status, pick = await self._get("/rpc/Shelly.GetStatus"), _gen2
-        else:
-            status, pick = await self._get("/status"), _gen1
+        try:
+            if self._generation >= 2:
+                status, pick = await self._get("/rpc/Shelly.GetStatus"), _gen2
+            else:
+                status, pick = await self._get("/status"), _gen1
+        except ShellyError:
+            self._generation = None  # device at this IP may have been replaced
+            raise
         out = {}
         for circuit, channel in channels.items():
             watts = pick(status, clean_channel(channel)) if channel else None
             if watts is not None:
+                if -5.0 <= watts < 0:
+                    watts = 0.0
+                elif not (0.0 <= watts <= 50000.0):
+                    continue
                 out[circuit] = watts
         return out
 

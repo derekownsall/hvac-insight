@@ -34,9 +34,14 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 MAX_JOBS = 16
+MAX_PENDING = 4
 FRESH_S = 6 * 3600
 FAILED_MESSAGE = "internal error; see the log"
 LOST_MESSAGE = "this result is no longer available (the app restarted, or newer runs replaced it); run it again"
+
+
+class QueueFullError(RuntimeError):
+    """Raised when too many background web jobs are already queued."""
 
 
 @dataclass
@@ -69,16 +74,19 @@ class Jobs:
         self._ids = itertools.count(1)
         self._max, self._fresh, self._clock = max_jobs, fresh_s, clock
 
-    def submit(self, key: tuple, fn: Callable[[], Any]) -> Job:
-        """The job for ``key``: an existing one that is running or finished less than ``FRESH_S`` ago, else a new
-        one that runs ``fn()`` on the worker. A failed job is never reused."""
+    def submit(self, key: tuple, fn: Callable[[], Any], *, reuse_done: bool = True) -> Job:
+        """The job for ``key``: an existing one that is running (or finished less than ``FRESH_S`` ago when
+        ``reuse_done`` is True), else a new one that runs ``fn()`` on the worker. A failed job is never reused."""
         with self._lock:
             now = self._clock()
             for job in reversed(self._jobs.values()):
                 if job.key != key:
                     continue
-                if job.status == "running" or (job.status == "done" and now - (job.finished or now) < self._fresh):
+                if job.status == "running" or (reuse_done and job.status == "done" and now - (job.finished or now) < self._fresh):
                     return job
+            pending = sum(1 for j in self._jobs.values() if j.status == "running")
+            if pending >= MAX_PENDING:
+                raise QueueFullError("too many background jobs are already running; try again in a moment")
             job = Job(id=f"{next(self._ids)}-{int(now * 1000) % 100000:05d}", key=key, started=now)
             self._jobs[job.id] = job
             self._evict()
@@ -112,18 +120,34 @@ class Jobs:
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
+_VERSION_SETTINGS = (
+    "tz", "rated_btuh_47", "rated_btuh_17", "rated_btuh_5", "rated_cooling_btuh",
+    "seer2", "eer2", "hspf2", "cop_5f", "unseen_heat", "house_wall_azimuths",
+    "house_horizon", "normals_json", "electricity_price", "backup_heat", "units",
+    "last_analysis_run",
+)
+
+
 def data_version(conn: sqlite3.Connection) -> tuple:
     """What a cached result depends on: when any of these move, the same request is computed again."""
     q = lambda sql: tuple(conn.execute(sql).fetchone())  # noqa: E731
+    placeholders = ",".join("?" * len(_VERSION_SETTINGS))
+    settings = tuple(sorted(
+        (r[0], r[1]) for r in conn.execute(
+            f"SELECT key, value FROM setting WHERE key IN ({placeholders})", _VERSION_SETTINGS
+        )
+    ))
     return (
         conn.execute("PRAGMA database_list").fetchone()[2],   # which heat pump's file
-        q("SELECT MAX(date), COUNT(*) FROM day"),
+        q("SELECT MAX(date), COUNT(*), COUNT(excluded_reason) FROM day"),
         q("SELECT MAX(id), MAX(created_at) FROM model_fit"),
         q("SELECT MAX(id), MAX(ts) FROM config_change"),
-        q("SELECT COUNT(*), SUM(accepted) FROM day_tag"),
+        q("SELECT COUNT(*), SUM(accepted), GROUP_CONCAT(date || ':' || tag || ':' || COALESCE(note, '') || ':' || COALESCE(accepted, -1)) FROM day_tag"),
         q("SELECT MAX(id), COUNT(*) FROM log_entry"),
         q("SELECT COUNT(*), MAX(ts) FROM typical_year"),
-        tuple(r[0] for r in conn.execute("SELECT value FROM setting WHERE key = 'tz'")),
+        q("SELECT COUNT(*), MAX(added_at), COALESCE(SUM(confirmed), 0) FROM bill"),
+        q("SELECT MAX(fetched_at) FROM weather"),
+        settings,
     )
 
 

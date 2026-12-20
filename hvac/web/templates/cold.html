@@ -8,7 +8,10 @@
   <div class="details">
     <p id="cold-scatter-note"></p>
     <div id="cold-cards"></div>
-    <p>Both limits are conservative: the heat the pump delivers is learned from its normal cycling, so its true full-speed limit may be colder. Days and times are in {{ tz }}.</p>
+    <div class="explain-pair">
+      <p class="explain-plain">On a variable-speed heat pump, running 100% of an hour is normal in cold weather—it slows down to match your house. The real limit is when the house starts losing temperature even while running continuously.</p>
+      <p class="explain-tech explain-note"><code>continuous_run_f</code> is the 90th-percentile quantile regression of hourly duty fraction (fitted on duty &gt; 0.3 or T<sub>out</sub> &lt; T<sub>b</sub> − 15 °F) reaching 1.0. <code>cannot_hold_f</code> is the 50% crossing of a logistic model on sun-free, non-recovery hours with run_frac ≥ 0.98 and T<sub>in</sub> ≤ T<sub>sp</sub> − 1 °F (steady setpoint ≥ 3 h). The physical limit solves k(T<sub>sp</sub> − T<sub>out</sub>) − g = q<sub>0</sub> + q<sub>1</sub>(T<sub>out</sub> − 32). Days and times are in {{ tz }}.</p>
+    </div>
   </div>
 </section>
 <section>

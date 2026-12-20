@@ -136,9 +136,12 @@ def _builtin_jobs() -> dict[str, JobFactory]:
     from hvac.weather.fetcher import WeatherJobs
 
     async def collector_job(ctx: AppContext) -> None:
-        # A fresh client on every (re)start: a crash-restart picks up a new `login` from session.json.
-        if hasattr(ctx.collector, "client"):  # the SmartHVAC collector; other sources have no sign-in file
-            ctx.collector.client = CieloClient(ctx.http, config.data_dir() / "session.json")
+        # A fresh client on every (re)start picks up a new `login` from session.json; also publish on ctx.cielo_client
+        # so secondary smarthvac readers always follow the active shared client.
+        if hasattr(ctx.collector, "client"):
+            shared = CieloClient(ctx.http, config.data_dir() / "session.json")
+            ctx.cielo_client = shared
+            ctx.collector.client = shared
         await ctx.collector.run(ctx.stop)
 
     async def power_job(ctx: AppContext) -> None:
@@ -162,11 +165,14 @@ def _builtin_jobs() -> dict[str, JobFactory]:
             try:
                 refresh_recent_cycles(conn, datetime.now(timezone.utc))
                 for s in systems.all_systems(conn)[1:]:
-                    other = systems.open_system(conn, s["id"])
                     try:
-                        refresh_recent_cycles(other, datetime.now(timezone.utc))
-                    finally:
-                        other.close()
+                        other = systems.open_system(conn, s["id"])
+                        try:
+                            refresh_recent_cycles(other, datetime.now(timezone.utc))
+                        finally:
+                            other.close()
+                    except Exception:
+                        log.warning("could not refresh cycles for heat pump %s", s["id"], exc_info=True)
             finally:
                 conn.close()
 
@@ -227,6 +233,13 @@ def acquire_instance_lock(folder: Path):
     except OSError:
         f.close()
         return None
+    try:
+        f.seek(0)
+        f.truncate()
+        f.write(f"{os.getpid()}\n".encode("ascii"))
+        f.flush()
+    except OSError:
+        pass
     return f
 
 
@@ -244,6 +257,17 @@ def release_instance_lock(f) -> None:
     except OSError:
         pass
     f.close()
+
+
+def _upgrade_stored_figures(conn) -> None:
+    """Before the jobs start: redo stored figures an upgrade made out of date. A failure never stops the app."""
+    from hvac.house import house
+
+    try:
+        house.upgrade_sun_figures(conn)
+    except Exception:
+        log.exception("could not recompute the stored sun figures; it is tried again at the next start")
+        conn.rollback()
 
 
 async def run_all(with_web: bool = True, install_signals: bool = True) -> int:
@@ -269,6 +293,7 @@ async def run_all(with_web: bool = True, install_signals: bool = True) -> int:
     previous = _install_signal_handlers(asyncio.get_running_loop(), stop) if install_signals else []
     collector_conn = db.connect()
     try:
+        _upgrade_stored_figures(collector_conn)
         timeout = aiohttp.ClientTimeout(total=30)
         async with aiohttp.ClientSession(timeout=timeout) as http:
             collector = factory.build_thermostat(collector_conn, http)

@@ -18,6 +18,7 @@ Nothing here talks to the thermostat cloud: the only network call is the POST to
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 from collections.abc import Callable
@@ -198,10 +199,12 @@ async def _deliver(conn: sqlite3.Connection, ctx: RuleContext, http, alert: Aler
     sent = await send_ntfy(http, s.get("ntfy_server", ""), s.get("ntfy_topic", ""), alert, s.get("dashboard_url", ""))
     if sent:
         _record(conn, alert, now_s, sent=True, muted=False)
+        config.set_setting(conn, "ntfy_last_error", "")
         return True
     if not s.get("ntfy_topic"):
         _record(conn, alert, now_s, sent=False, muted=False)  # nowhere to send it: do not retry every run
         return True
+    config.set_setting(conn, "ntfy_last_error", f"Could not deliver {alert.kind} alert via {s.get('ntfy_server') or 'ntfy'}")
     if not _recently_failed(conn, alert.kind, now_s):
         _record(conn, alert, now_s, sent=False, muted=False)
     return False  # try again at the next run
@@ -215,7 +218,7 @@ def _rule_outcome(ctx: RuleContext, rule, active: bool) -> tuple[list[Alert] | N
     except Exception:
         log.exception("alert rule %r failed", rule.kind)
         return None, None, False
-    if alerts or not active or not rule.resolve_fn:
+    if alerts is None or alerts or not active or not rule.resolve_fn:
         return alerts, None, False
     try:
         return alerts, rule.resolve_fn(ctx), False
@@ -630,12 +633,12 @@ def wont_keep_up(ctx: RuleContext) -> list[Alert]:
         outlook = coldlimit.outlook_cached(ctx.conn, ctx.now, tz)
     if outlook is None:
         if _is_active(ctx.conn, "wont_keep_up"):
-            return [Alert("wont_keep_up", "Heat may not keep up", "The forecast cannot be checked right now.", priority=4, click_path="/cold")]
+            return None  # keep active episode open without emitting a fake alert
         return []
     deficit = float(outlook.get("max_deficit_f") or 0.0)
     if deficit <= coldlimit.DEFICIT_ALERT_F:
         return []
-    when = pd.Timestamp(outlook["when"]).tz_convert(ZoneInfo(tz))
+    when = pd.Timestamp(outlook["when"]).tz_convert(_zone(ctx))
     return [Alert(
         "wont_keep_up", "Heat may not keep up",
         f"The forecast says the house will fall behind: around {when.strftime('%a %H:%M')} it would be about "
@@ -702,12 +705,12 @@ def wont_keep_up_cool(ctx: RuleContext) -> list[Alert]:
         outlook = hotlimit.outlook_cached(ctx.conn, ctx.now, tz)
     if outlook is None:
         if _is_active(ctx.conn, kind):
-            return [Alert(kind, "Cooling may not keep up", "The forecast cannot be checked right now.", priority=4, click_path="/cold")]
+            return None  # keep active episode open without emitting a fake alert
         return []
     over = float(outlook.get("max_over_f") or 0.0)
     if over <= hotlimit.DEFICIT_ALERT_F:
         return []
-    when = pd.Timestamp(outlook["when"]).tz_convert(ZoneInfo(tz))
+    when = pd.Timestamp(outlook["when"]).tz_convert(_zone(ctx))
     return [Alert(
         kind, "Cooling may not keep up",
         f"The forecast says the house will fall behind: around {when.strftime('%a %H:%M')} it would be about "
@@ -718,3 +721,243 @@ def wont_keep_up_cool(ctx: RuleContext) -> list[Alert]:
 
 
 register_rule("wont_keep_up_cool", wont_keep_up_cool, cooldown_s=6 * 3600)
+
+
+# ---- slow problems, judged on whole days: backup heat in mild weather, short cycling, rising idle power -----------
+#
+# All three thresholds are deliberately cautious STARTING POINTS, not validated values: tune them after a season of real
+# data. The ideas come from two MIT projects written for European water-based heat pumps, whose own numbers do not carry
+# over to a ducted US unit: waermewacht/integration (health.py ``aux_mild_weather``, health_extra.py ``standby_rise``) and
+# VB-Builds/heatpump-cop-doctor (detect.py: backup-heater and short-cycling rules, debounced over several days).
+# No code was copied.
+#
+# Each rule looks at complete local days before today, needs several bad ones to start an episode, and ends it only when
+# (almost) none are left. When there is not enough data to judge, an open episode stays open and nothing new is said.
+DAY_ALERT_FROM, DAY_ALERT_UNTIL = 9, 20    # local hours: none of these is worth waking someone for
+
+AUX_MILD_F = 40.0           # outdoor temperature at or above which backup heat should hardly be needed
+AUX_DAY_MIN = 30.0          # minutes of it in a day: defrosts and a setback recovery stay under this
+AUX_WINDOW_DAYS = 7
+AUX_BAD_DAYS = 3
+AUX_STRIP_W = 2500.0        # an air handler drawing this much is running its heat strips (a blower draws far less)
+
+SHORT_WINDOW_DAYS = 10
+SHORT_BAD_DAYS = 4
+SHORT_RUNS_PER_DAY = 6      # a bad day has this many short runs ...
+SHORT_SHARE = 0.5           # ... and they are at least this share of its runs
+SHORT_DATA_DAYS = 4         # days with runs needed before an open episode can be called over
+
+IDLE_RECENT_DAYS = 7
+IDLE_BAD_DAYS = 5
+IDLE_HISTORY_DAYS = 120
+IDLE_MIN_REFERENCE_DAYS = 14   # earlier days at a similar outdoor temperature (a crankcase heater runs only in the cold)
+IDLE_MATCH_F = 8.0
+IDLE_USUAL_PCT = 90         # "usual" is the top of the earlier range, so a heater that cycles with the weather is not news
+IDLE_MIN_H = 2.0            # a day's idle draw needs this much idle time
+IDLE_RISE_W = 15.0          # a day is high when it is this much over the usual idle draw ...
+IDLE_RISE_SHARE = 0.5       # ... and this share over it
+
+_TAGS.update(backup_heat_mild="warning,fire", short_cycling="warning,repeat", standby_rise="warning,electric_plug")
+
+
+def _zone(ctx: RuleContext) -> ZoneInfo:
+    try:
+        return ZoneInfo(ctx.settings.get("tz") or "America/New_York")
+    except Exception:
+        return ZoneInfo("America/New_York")
+
+
+def _day_bounds(today, days_ago: int, zone: ZoneInfo) -> tuple[int, int]:
+    """Epoch seconds of the start and end of the local day ``days_ago`` days before ``today``."""
+    day = today - timedelta(days=days_ago)
+    return tuple(int(datetime(d.year, d.month, d.day, tzinfo=zone).timestamp()) for d in (day, day + timedelta(days=1)))
+
+
+def _daytime_rule(ctx: RuleContext, kind: str, title: str, click_path: str, judge) -> list[Alert]:
+    """``judge(ctx, zone, today, active)`` returns the message while the problem is there, "" when it is not and None
+    when that cannot be told. Outside the daytime hours, and when it cannot be told, an open episode is left as it is."""
+    zone = _zone(ctx)
+    local = ctx.now.astimezone(zone)
+    active = _is_active(ctx.conn, kind)
+    text = judge(ctx, zone, local.date(), active) if DAY_ALERT_FROM <= local.hour < DAY_ALERT_UNTIL else None
+    if text is None:
+        return None if active else []  # unknown state: keep active episode open without emitting a fake alert
+    return [Alert(kind, title, text, priority=3, click_path=click_path)] if text else []
+
+
+def _held(times: np.ndarray, values: np.ndarray, at: np.ndarray, max_age: float) -> np.ndarray:
+    """The last value at or before each of ``at``; NaN before the first one or when it is older than ``max_age``."""
+    if len(times) == 0:
+        return np.full(len(at), np.nan)
+    i = np.searchsorted(times, at, side="right") - 1
+    j = np.clip(i, 0, None)
+    return np.where((i >= 0) & (at - times[j] <= max_age), values[j], np.nan)
+
+
+def _backup_heat(ctx: RuleContext, zone: ZoneInfo, today, active: bool) -> str | None:
+    """Minutes of backup heat per day while it was mild outside, from the thermostat's aux flag and (strips only) the
+    power drawn by the air handler; the larger of the two counts."""
+    from hvac.analysis.frames import load_gaps, merged_gaps, secs
+    from hvac.analysis.power import MAX_GAP_S, load_power
+    from hvac.weather.store import load_weather
+
+    start, end = _day_bounds(today, AUX_WINDOW_DAYS, zone)[0], _day_bounds(today, 1, zone)[1]
+    first, last = pd.Timestamp(start, unit="s", tz="UTC"), pd.Timestamp(end, unit="s", tz="UTC")
+    outdoor = load_weather(ctx.conn, first, last, "1h")["temp"].dropna()
+    if len(outdoor) == 0:
+        return None
+    grid = np.arange(start, end, 60, dtype="float64")  # one point a minute
+    hours = secs(outdoor.index)
+    temp = np.interp(grid, hours, outdoor.to_numpy(dtype="float64"))
+    near = np.abs(_held(hours, hours, grid, 7200) - grid) <= 7200
+    mild = near & (temp >= AUX_MILD_F)
+
+    by_thermostat = np.zeros(len(grid), dtype=bool)
+    told = np.zeros(len(grid), dtype=bool)
+    samples = load_samples(ctx.conn, first, last)
+    if len(samples):
+        known_until = samples.attrs.get("known_until")
+        stamps = secs(samples.index)
+        until = stamps[-1] if known_until is None else max(stamps[-1], known_until.timestamp())
+        aux = samples["aux_power"].astype("Float64").to_numpy(dtype="float64", na_value=np.nan)
+        running = (samples["equipment_status"] == 1).fillna(False).to_numpy(dtype=bool)
+        heating = running & (samples["mode_name"] != "cool").to_numpy(dtype=bool)
+        state = _held(stamps, np.where(np.isnan(aux), np.nan, (aux == 1) & heating), grid, np.inf)
+        state[grid > until] = np.nan
+        gs, ge = merged_gaps(load_gaps(ctx.conn, first, last), horizon=until)
+        for a, b in zip(gs, ge):
+            state[(grid > a) & (grid < b)] = np.nan
+        told = ~np.isnan(state)
+        by_thermostat = state == 1
+
+    by_power = np.zeros(len(grid), dtype=bool)
+    metered = np.zeros(len(grid), dtype=bool)
+    furnace = config.get_setting(ctx.conn, "backup_heat") == "furnace"   # its blower is not a heat strip
+    if not furnace:
+        ts, watts = load_power(ctx.conn, "air_handler", first, last)
+        drawn = _held(ts, watts, grid, MAX_GAP_S)
+        metered = ~np.isnan(drawn)
+        by_power = metered & (drawn >= AUX_STRIP_W)
+
+    bad, judged, used_power, used_thermostat = [], 0, False, False
+    for ago in range(1, AUX_WINDOW_DAYS + 1):
+        a, b = _day_bounds(today, ago, zone)
+        day = (grid >= a) & (grid < b)
+        if near[day].any() and (told[day].any() or metered[day].any()):
+            judged += 1
+        said, seen = int((by_thermostat & mild & day).sum()), int((by_power & mild & day).sum())
+        if max(said, seen) >= AUX_DAY_MIN:
+            bad.append(max(said, seen))
+            used_power = used_power or seen >= AUX_DAY_MIN
+            used_thermostat = used_thermostat or said >= AUX_DAY_MIN
+    if len(bad) < (1 if active else AUX_BAD_DAYS):
+        return "" if judged >= AUX_BAD_DAYS else None
+    source = " and ".join(n for n, on in (("the thermostat", used_thermostat), ("the power monitor", used_power)) if on)
+    return (
+        f"Backup heat ran for {AUX_DAY_MIN:.0f} minutes or more while it was {AUX_MILD_F:.0f} F or warmer outside on "
+        f"{len(bad)} of the last {AUX_WINDOW_DAYS} days ({_fmt_minutes(sum(bad))} in all, according to {source}). It costs far "
+        "more than the heat pump. Check for emergency heat being selected, large setpoint jumps and the outdoor unit."
+    )
+
+
+def backup_heat_mild(ctx: RuleContext) -> list[Alert]:
+    return _daytime_rule(ctx, "backup_heat_mild", "Backup heat in mild weather", "/days", _backup_heat)
+
+
+def _short_cycling(ctx: RuleContext, zone: ZoneInfo, today, active: bool) -> str | None:
+    """Days on which many of the complete heating or cooling runs were very short."""
+    from hvac.analysis.equipment import VERY_SHORT_MIN, compressor_min_on_minutes
+
+    min_on = compressor_min_on_minutes(ctx.conn)
+    limit = max(VERY_SHORT_MIN, min_on + 1.0) if min_on else float(VERY_SHORT_MIN)   # compressor wear alert threshold
+    bad, judged, short_total, runs_total = 0, 0, 0, 0
+    for ago in range(1, SHORT_WINDOW_DAYS + 1):
+        rows = ctx.conn.execute(
+            "SELECT end_ts - start_ts FROM cycle WHERE start_ts >= ? AND start_ts < ? AND complete = 1 AND end_ts IS NOT NULL"
+            " AND mode IN ('heat', 'cool')", _day_bounds(today, ago, zone)).fetchall()
+        short = sum(1 for r in rows if r[0] < limit * 60)
+        judged += bool(rows)
+        if short >= SHORT_RUNS_PER_DAY and short >= SHORT_SHARE * len(rows):
+            bad, short_total, runs_total = bad + 1, short_total + short, runs_total + len(rows)
+    if bad < (2 if active else SHORT_BAD_DAYS):
+        return "" if judged >= SHORT_DATA_DAYS else None
+    return (
+        f"The heat pump started and stopped in under {limit:.0f} minutes again and again on {bad} of the last "
+        f"{SHORT_WINDOW_DAYS} days ({short_total} of {runs_total} runs on those days). That wears the compressor. Check the "
+        "filter and vents first; if it keeps on, have it looked at."
+    )
+
+
+def short_cycling(ctx: RuleContext) -> list[Alert]:
+    return _daytime_rule(ctx, "short_cycling", "Heat pump is short cycling", "/equipment", _short_cycling)
+
+
+def _idle_figures(ctx: RuleContext, zone: ZoneInfo, today) -> list[dict]:
+    """Per circuit that can be judged: how many of the latest days idled high, against the unit's own earlier days at a
+    similar outdoor temperature."""
+    from hvac.analysis.power import AIR_IDLE_W, MAX_QUANTILE, load_power, observed_max, running_threshold, standby
+    from hvac.weather.store import load_weather
+
+    first = pd.Timestamp(_day_bounds(today, IDLE_HISTORY_DAYS, zone)[0], unit="s", tz="UTC")
+    last = pd.Timestamp(_day_bounds(today, 1, zone)[1], unit="s", tz="UTC")
+    temp = load_weather(ctx.conn, first, last, "1h")["temp"].dropna()
+    if len(temp) == 0:
+        return []
+    daily_temp = temp.groupby(temp.index.tz_convert(zone).date).agg(["mean", "count"])
+    daily_temp = daily_temp[daily_temp["count"] >= 18]["mean"].to_dict()
+    out = []
+    for circuit, name in (("heat_pump", "outdoor unit"), ("air_handler", "air handler")):
+        ts, watts = load_power(ctx.conn, circuit, first, last)
+        if len(ts) == 0:
+            continue
+        threshold = AIR_IDLE_W if circuit == "air_handler" else running_threshold(observed_max(ts, watts))
+        days = {}  # days ago -> (idle watts, outdoor mean)
+        for ago in range(1, IDLE_HISTORY_DAYS + 1):
+            a, b = _day_bounds(today, ago, zone)
+            lo, hi = np.searchsorted(ts, [a - 600, b + 600])
+            idle = standby(ts[lo:hi], watts[lo:hi], threshold, pd.Timestamp(a, unit="s", tz="UTC"), pd.Timestamp(b, unit="s", tz="UTC"))
+            outside = daily_temp.get(today - timedelta(days=ago))
+            if idle and idle["hours"] >= IDLE_MIN_H and outside is not None:
+                days[ago] = (idle["watts"], outside)
+        recent = [v for ago, v in days.items() if ago <= IDLE_RECENT_DAYS]
+        if len(recent) < IDLE_BAD_DAYS:
+            continue
+        outside = float(np.mean([t for _, t in recent]))
+        earlier = [w for ago, (w, t) in days.items() if ago > IDLE_RECENT_DAYS and abs(t - outside) <= IDLE_MATCH_F]
+        if len(earlier) < IDLE_MIN_REFERENCE_DAYS:
+            continue
+        usual = float(np.percentile(earlier, IDLE_USUAL_PCT))
+        high = [w for w, _ in recent if w - usual >= max(IDLE_RISE_W, IDLE_RISE_SHARE * usual)]
+        out.append({"name": name, "usual": usual, "now": float(np.median(high)) if high else None,
+                    "high": len(high), "days": len(recent)})
+    return out
+
+
+def _standby_rise(ctx: RuleContext, zone: ZoneInfo, today, active: bool) -> str | None:
+    try:
+        cached = json.loads(config.get_setting(ctx.conn, "idle_power_figures") or "null")
+    except ValueError:
+        cached = None
+    if cached and cached.get("date") == today.isoformat():
+        figures = cached["figures"]
+    else:   # months of power readings: worked out once a day, not every five minutes
+        figures = _idle_figures(ctx, zone, today)
+        config.set_setting(ctx.conn, "idle_power_figures", json.dumps({"date": today.isoformat(), "figures": figures}))
+    if not figures:
+        return None
+    high = [f for f in figures if f["high"] >= (2 if active else IDLE_BAD_DAYS)]
+    if not high:
+        return ""
+    parts = [f"the {f['name']} drew about {f['now']:.0f} W while idle on {f['high']} of the last {f['days']} days, against "
+             f"no more than about {f['usual']:.0f} W on nearly all earlier days at a similar outdoor temperature" for f in high]
+    return ("Idle power has gone up: " + "; ".join(parts) + ". Something may be staying on, such as a crankcase heater, "
+            "fan or relay. Worth mentioning at the next service visit.")
+
+
+def standby_rise(ctx: RuleContext) -> list[Alert]:
+    return _daytime_rule(ctx, "standby_rise", "Idle power has gone up", "/power", _standby_rise)
+
+
+register_rule("backup_heat_mild", backup_heat_mild, cooldown_s=7 * 24 * 3600)
+register_rule("short_cycling", short_cycling, cooldown_s=7 * 24 * 3600)
+register_rule("standby_rise", standby_rise, cooldown_s=7 * 24 * 3600)

@@ -5,6 +5,9 @@ when each row was fetched (``sun.add_sun_columns``). They depend on the ``lat``/
 ``house_horizon`` settings, so after any of those change every stored row is recomputed from its own radiation
 columns (``dni``, ``ghi``, ``diffuse``; ``snow_depth`` for the ground albedo). Nothing is fetched.
 
+A newer sun model (``sun.SUN_MODEL_VERSION``) makes them out of date too: ``house.upgrade_sun_figures`` rewrites
+them once at the next start and notes the version in the ``sun_model_version`` setting.
+
 15-minute rows carry no snow depth of their own: as when they were fetched, they borrow the latest hourly value.
 """
 from __future__ import annotations
@@ -20,6 +23,7 @@ from hvac.weather import sun
 SUN_COLUMNS = ("sun_elevation", "sun_azimuth", *sun.WALL_COLUMNS)
 _INPUTS = ("dni", "ghi", "diffuse", "snow_depth")
 _INTERVAL = {"1h": 60, "15m": 15}
+VERSION_KEY = "sun_model_version"   # setting: the sun model the stored columns were last brought up to
 
 
 def _frame(rows) -> pd.DataFrame:
@@ -42,6 +46,10 @@ def _hourly_snow(conn: sqlite3.Connection) -> pd.Series:
         return pd.Series(dtype="float64", index=pd.DatetimeIndex([], tz="UTC"))
     ts = pd.to_datetime(pd.Series([r[0] for r in rows], dtype="int64"), unit="s", utc=True)
     return pd.Series([float(r[1]) for r in rows], index=pd.DatetimeIndex(ts))
+
+
+def has_stored_rows(conn: sqlite3.Connection) -> bool:
+    return any(conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in ("weather", "typical_year"))
 
 
 def recompute_sun(conn: sqlite3.Connection) -> dict[str, int]:

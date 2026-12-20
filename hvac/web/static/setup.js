@@ -57,7 +57,70 @@
     for (const e of form.querySelectorAll('.su-need-power')) e.hidden = power !== 'home_assistant';
   }
 
+  function renderChecklist(cl) {
+    const sec = $('su-checklist-sec'), list = $('su-checklist');
+    if (!sec || !list || !cl) return;
+    const item = (done, label, detail, action) => {
+      const li = document.createElement('li');
+      li.className = done ? 'cl-item cl-done' : 'cl-item';
+      const badge = document.createElement('span');
+      badge.className = 'cl-mark';
+      badge.setAttribute('aria-hidden', 'true');
+      badge.textContent = done ? '✓' : '○';
+      const textWrap = document.createElement('span');
+      textWrap.className = 'cl-text';
+      const strong = document.createElement('strong');
+      strong.textContent = label;
+      textWrap.append(strong);
+      if (detail) {
+        const sub = document.createElement('span');
+        sub.className = 'cl-detail';
+        sub.textContent = detail;
+        textWrap.append(sub);
+      }
+      li.append(badge, textWrap);
+      if (action) li.append(action);
+      return li;
+    };
+    const link = (href, label) => {
+      const a = document.createElement('a');
+      a.className = 'btn small';
+      a.href = href;
+      a.textContent = label;
+      return a;
+    };
+    let ntfyAction;
+    if (cl.ntfy_set) {
+      ntfyAction = document.createElement('button');
+      ntfyAction.type = 'button';
+      ntfyAction.className = 'btn small';
+      ntfyAction.textContent = 'Send test alert';
+      ntfyAction.addEventListener('click', async () => {
+        ntfyAction.disabled = true;
+        say('su-ntfy-msg', 'Sending test alert…');
+        try {
+          const r = await post('/api/alerts/test', {});
+          say('su-ntfy-msg', r.message || (r.sent ? 'Test alert sent.' : 'Could not send test alert.'), !r.sent);
+        } catch (err) {
+          say('su-ntfy-msg', err.message + '.', true);
+        }
+        ntfyAction.disabled = false;
+      });
+    } else {
+      ntfyAction = link('/settings', 'Set up');
+    }
+    list.replaceChildren(
+      item(cl.thermostat_ok, 'Thermostat', cl.thermostat_ok ? 'Connected' : 'Not configured'),
+      item(cl.ntfy_set, 'Phone alerts (ntfy)', cl.ntfy_set ? 'Configured' : 'Optional', ntfyAction),
+      item(cl.power_configured, 'Power monitor', cl.power_configured ? 'Configured' : 'Optional'),
+      item(cl.bills_count > 0, 'Electric bills', cl.bills_count > 0 ? cl.bills_count + ' imported' : 'Optional', link('/bills', cl.bills_count > 0 ? 'Manage' : 'Upload')),
+      item(cl.rooms_count > 0, 'Room sensors', cl.rooms_count > 0 ? cl.rooms_count + ' added' : 'Optional', link('/rooms', cl.rooms_count > 0 ? 'Manage' : 'Add')),
+    );
+    sec.hidden = false;
+  }
+
   function show(view) {
+    renderChecklist(view.checklist);
     $('su-answer').textContent = view.answer;
     $('su-restart').hidden = !view.restart_needed;
     $('su-signed').textContent = view.smarthvac_signed_in ? 'A sign-in is saved.' : 'No sign-in is saved yet.';

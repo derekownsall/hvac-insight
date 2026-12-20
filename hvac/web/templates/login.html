@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#E4E9EE" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0E141B" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="Heat pump">
+<link rel="manifest" href="/static/manifest.json">
+<link rel="icon" href="/static/icon-192.png">
+<link rel="apple-touch-icon" href="/static/icon-180.png">
+<meta name="color-scheme" content="light dark">
+<title>Sign in - HVAC Insight</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<main class="signin">
+<section>
+  <h1 class="ask">HVAC Insight</h1>
+  {% if message %}<p class="waiting" role="alert">{{ message }}</p>{% endif %}
+  <form method="post" action="/login" class="form">
+    <label class="full">Password<input type="password" name="password" autocomplete="current-password" maxlength="1024" required autofocus></label>
+    <div class="form-actions full"><button type="submit" class="btn-primary">Sign in</button></div>
+  </form>
+  <p class="details">Forgotten it? On the computer running HVAC Insight, run <code>python -m hvac password</code> to set a new one.</p>
+</section>
+</main>
+</body>
+</html>

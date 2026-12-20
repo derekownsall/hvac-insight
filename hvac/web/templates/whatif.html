@@ -4,7 +4,10 @@
 <div class="tools">
 <section aria-labelledby="wi-ask">
   <h1 class="ask" id="wi-ask">What would a change to the house do?</h1>
-  <p class="lede">Try a change and see what it would do over a typical weather year. These are estimates from the fitted thermal model, not measurements, and nothing here is sent to the thermostat. Dates are in {{ tz }}.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Try a change and see what it would do over a typical weather year. These are estimates from your house's model, not changes sent to your thermostat. Dates are in {{ tz }}.</p>
+    <p class="explain-tech explain-note">Re-simulates the typical weather year (Open-Meteo TMY, month×hour station bias-corrected when ≥ 200 overlap hours exist) through the 2R2C model. Results report <code>runtime_hours</code> plus unmet degree-hours when the simulated unit saturates; capacity presets note that shorter runtime does not imply proportionally lower electrical energy.</p>
+  </div>
   <div id="wi-status"></div>
   <h2 class="tool-form-title" id="wi-presets-title">Try a common change</h2>
   <div id="wi-presets" class="tool-buttons" role="group" aria-labelledby="wi-presets-title"></div>

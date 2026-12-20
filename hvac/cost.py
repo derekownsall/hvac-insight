@@ -26,7 +26,7 @@ per(circuit, minute, watts) AS MATERIALIZED (
     SELECT p.circuit, CAST(p.ts AS INTEGER) / 60, AVG(p.watts)
     FROM run CROSS JOIN (SELECT 'heat_pump' AS name UNION ALL SELECT 'air_handler') AS c
     CROSS JOIN power AS p ON p.circuit = c.name AND p.ts >= MAX(run.a, ?) AND p.ts < run.b
-    WHERE p.watts IS NOT NULL GROUP BY 1, 2)
+    WHERE p.watts IS NOT NULL AND p.watts >= 0 GROUP BY 1, 2)
 SELECT COUNT(*), AVG(o.watts), AVG(i.watts) FROM per AS o
 LEFT JOIN per AS i ON i.circuit = 'air_handler' AND i.minute = o.minute
 WHERE o.circuit = 'heat_pump'

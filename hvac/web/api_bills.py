@@ -100,14 +100,30 @@ def api_bills_rate(request: Request):
         return {"rate": cost.per_running_hour(conn, today)} | ({"cooling_rate": cooling} if cooling else {})
 
 
+_PDF_SEM = __import__("threading").Semaphore(2)
+
+
 @router.post("/api/bills/read")
 async def api_bills_read(request: Request):
+    import asyncio
+
     # a PDF content type cannot be sent cross-site without a preflight, and the body stays in memory
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/pdf":
         raise HTTPException(415, "send the bill as a PDF (application/pdf)")
     data = await request.body()
+    if not _PDF_SEM.acquire(blocking=False):
+        raise HTTPException(429, "too many bills are being read at once; try again in a moment")
+
+    def _work():
+        try:
+            return bills.extract(data)
+        finally:
+            _PDF_SEM.release()
+
     try:
-        return await run_in_threadpool(bills.extract, data)
+        return await asyncio.wait_for(run_in_threadpool(_work), timeout=15.0)
+    except asyncio.TimeoutError:
+        raise HTTPException(422, f"This PDF took too long to read. {bills.TYPE_THEM}") from None
     except bills.BillError as exc:
         raise HTTPException(422, str(exc)) from None
 

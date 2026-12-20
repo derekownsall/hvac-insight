@@ -80,9 +80,11 @@
       const remove = el('button', { type: 'button', className: 'small', textContent: 'Remove' });
       remove.addEventListener('click', async () => {
         if (!window.confirm('Remove "' + s.name + '"? Its readings are kept in its file.')) return;
-        await call('/api/systems/remove', { id: s.id });
-        document.cookie = 'system=1; path=/; max-age=31536000; SameSite=Lax';
-        location.reload();
+        try {
+          await call('/api/systems/remove', { id: s.id });
+          document.cookie = 'system=1; path=/; max-age=31536000; SameSite=Lax';
+          location.reload();
+        } catch (e) { note.textContent = 'Not removed: ' + e.message + '.'; }
       });
       parts[parts.length - 1].append(field('File layout', preset), field('Date order', order),
         field('Temperatures are in °C (generic files)', celsius), field('Replace readings imported for the same times', replace),

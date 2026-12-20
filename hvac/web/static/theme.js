@@ -18,6 +18,17 @@
     splitLine: { show: true, lineStyle: { color: rule, width: 1 } },
     splitArea: { show: false },
   };
+  // Chart pop-ups print raw floats otherwise (37.668218337839015). A chart that sets its own format keeps it.
+  function shown(v) {
+    if (Array.isArray(v)) return v.map(shown).join(', ');
+    if (v === null || v === undefined || Number.isNaN(v)) return '-';
+    if (typeof v !== 'number' || Number.isInteger(v)) return String(v);
+    const size = Math.abs(v);
+    return String(size >= 10 ? Number(v.toFixed(1)) : size >= 1 ? Number(v.toFixed(2)) : Number(v.toPrecision(3)));
+  }
+  // A shaded band is two stacked series: an invisible "low" one and, on top of it, the band's width. In a pop-up the
+  // first is left out (tooltip: { show: false }) and the second says both real ends, with this.
+  window.rangeText = (lo, hi) => lo == null || hi == null ? '-' : shown(lo) + ' to ' + shown(hi);
   window.echarts.registerTheme('hvac', {
     color: [action, ink2, '#D9412B', '#7A1F7E', '#F6A21E'],
     backgroundColor: 'transparent',
@@ -25,9 +36,11 @@
     title: { textStyle: { color: ink, fontFamily: font }, subtextStyle: { color: ink2 } },
     legend: { textStyle: { color: ink, fontFamily: font, fontSize: 13 }, icon: 'roundRect', itemWidth: 14, itemHeight: 4 },
     tooltip: {
+      confine: true,
       backgroundColor: surface, borderColor: rule, borderWidth: 1,
       textStyle: { color: ink, fontFamily: font, fontSize: 13 },
       axisPointer: { lineStyle: { color: ink2 }, crossStyle: { color: ink2 } },
+      valueFormatter: shown,
     },
     categoryAxis: Object.assign({}, axis, { splitLine: { show: false } }),
     valueAxis: Object.assign({}, axis, { axisLine: { show: false }, axisTick: { show: false } }),

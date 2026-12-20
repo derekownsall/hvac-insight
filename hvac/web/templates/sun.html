@@ -10,7 +10,10 @@
   <div id="sun-pairs-summary" class="answer"></div>
   <div id="sun-profile" class="figure"></div>
   <p id="sun-profile-note" class="details"></p>
-  <p class="details">Each clear day (sunniest 30% of its month) is set next to the nearest overcast day (dullest 30%) that was within 3 °F outdoors.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Each clear day (sunniest 30% of its month) is compared with the nearest overcast day (dullest 30%) at about the same outdoor temperature.</p>
+    <p class="explain-tech explain-note">Baseline regression uses centered south-wall irradiance (<code>wall_s_kwh</code>) transposed from backward-averaged Open-Meteo radiation via Perez model with solar position at interval midpoint and snow albedo (0.6 when depth &gt; 1 cm). Day pairs are matched within 3 °F outdoor mean; reported runtime savings represent statistical association.</p>
+  </div>
   <div id="sun-pairs" class="scroll details"></div>
 </section>
 <section id="sun-summer" hidden>

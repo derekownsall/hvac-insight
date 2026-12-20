@@ -135,6 +135,44 @@ def _login(args: argparse.Namespace) -> int:
 register("login", "sign in to the thermostat cloud (read-only)", None, _login)
 
 
+def _password_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--off", action="store_true", help="remove the password")
+
+
+def _password(args: argparse.Namespace) -> int:
+    import getpass
+    import warnings
+
+    from hvac.web import auth
+
+    if args.off:
+        print("Password removed; the dashboard no longer asks for one." if auth.remove_password()
+              else "No password is set.")
+        return 0
+    print("Nothing will appear on screen while you type; press Enter when done.")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)   # never fall back to showing what is typed
+            first = getpass.getpass("New dashboard password: ")
+            second = getpass.getpass("The same again: ")
+    except (getpass.GetPassWarning, EOFError, KeyboardInterrupt):
+        print("\nNothing changed: the password could not be typed here without showing it, or typing was cancelled.")
+        return 1
+    if first != second:
+        print("Nothing changed: the two did not match.")
+        return 1
+    if not auth.MIN_LENGTH <= len(first) <= auth.MAX_LENGTH:
+        print(f"Nothing changed: use {auth.MIN_LENGTH} to {auth.MAX_LENGTH} characters.")
+        return 1
+    auth.set_password(first)
+    print("Password set. The dashboard asks for it from now on, and anyone signed in is signed out.")
+    return 0
+
+
+register("password", "set a password for the dashboard (typed at a hidden prompt); --off removes it",
+         _password_args, _password)
+
+
 def _collect(args: argparse.Namespace) -> int:
     import asyncio
     import logging
@@ -261,11 +299,12 @@ register("replay", "rebuild samples and config changes from raw events", None, e
 
 
 def _weather_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("action", choices=["fetch", "backfill", "normals", "recompute-sun"],
+    p.add_argument("action", choices=["fetch", "backfill", "normals", "recompute-sun", "station"],
                    help="fetch: last 3 days + forecast; backfill: archive START END; normals: 1991-2020 typical year; "
-                        "recompute-sun: rewrite the stored sun and wall columns for the current house settings")
-    p.add_argument("start", nargs="?", help="backfill start date (YYYY-MM-DD)")
-    p.add_argument("end", nargs="?", help="backfill end date (YYYY-MM-DD)")
+                        "recompute-sun: rewrite the stored sun and wall columns for the current house settings; "
+                        "station: discover nearest NWS airport station and backfill historical METAR observations")
+    p.add_argument("start", nargs="?", help="start date (YYYY-MM-DD)")
+    p.add_argument("end", nargs="?", help="end date (YYYY-MM-DD)")
 
 
 def _weather(args: argparse.Namespace) -> int:
@@ -310,6 +349,25 @@ def _weather(args: argparse.Namespace) -> int:
                     f"HDD65 {result['hdd65_annual']:.0f}, CDD65 {result['cdd65_annual']:.0f}, "
                     f"99% design temperature {result['design_temp_99']:.1f} F"
                 )
+            elif args.action == "station":
+                from datetime import datetime, timezone
+                from zoneinfo import ZoneInfo
+
+                tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
+                if args.start and args.end:
+                    s_start, s_end = date.fromisoformat(args.start), date.fromisoformat(args.end)
+                else:
+                    first = conn.execute("SELECT MIN(ts) FROM sample").fetchone()[0]
+                    s_end = datetime.now(timezone.utc).astimezone(tz).date()
+                    s_start = datetime.fromtimestamp(first, tz).date() if first is not None else s_end
+                hist_counts = await jobs.backfill_station(s_start, s_end)
+                rec_counts = await jobs.refresh_station()
+                sid = config.get_setting(conn, "nws_station")
+                sname = config.get_setting(conn, "nws_station_name")
+                if not sid or sid.lower() == "off":
+                    print("no NWS station available for this location")
+                else:
+                    print(f"station {sid} ({sname}): history {s_start}..{s_end} stored {hist_counts}, recent stored {rec_counts}")
             else:
                 print(f"stored {await jobs.refresh_archive(start, end)} archive rows")
 
@@ -324,7 +382,7 @@ def _weather(args: argparse.Namespace) -> int:
     return 0
 
 
-register("weather", "weather: `fetch`, `backfill START END`, `normals`, or `recompute-sun`", _weather_args, _weather)
+register("weather", "weather: `fetch`, `backfill START END`, `normals`, `recompute-sun`, or `station [START END]`", _weather_args, _weather)
 
 
 def _house_args(p: argparse.ArgumentParser) -> None:
@@ -495,6 +553,64 @@ def _specs(args: argparse.Namespace) -> int:
     if stored["_recompute"]:
         print("The rated capacities changed: the thermal model's past windows are recomputed on the next nightly run.")
     return 0
+
+
+def _backup_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("file", nargs="?", help="the zip to write (default: hvac-backup-DATE-TIME.zip in this folder)")
+
+
+def _backup(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from hvac import backup
+
+    out = Path(args.file or backup.default_name())
+    try:
+        made = backup.write_backup(config.data_dir(), out)
+    except backup.BackupError as exc:
+        print(f"backup failed: {exc}")
+        return 1
+    print(f"backup written: {out.resolve()} ({made['databases']} database(s), {made['attachments']} attachment(s))")
+    print("Sign-ins, tokens, passwords and the phone alert topic are not in it.")
+    return 0
+
+
+def _restore_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("file", help="a zip made by `backup`")
+    p.add_argument("--replace", action="store_true",
+                   help="restore over recorded data (which is kept in a before-restore-... folder)")
+
+
+def _restore(args: argparse.Namespace) -> int:
+    from hvac import backup
+
+    try:
+        done = backup.restore(args.file, config.data_dir(), replace=args.replace)
+    except backup.BackupError as exc:
+        print(f"nothing restored: {exc}")
+        return 1
+    print(f"restored {done['databases']} database(s) and {done['attachments']} attachment(s) into {config.data_dir()}")
+    if done["moved_to"] is not None:
+        print(f"the previous data is in {done['moved_to']}")
+    print("Sign-ins are not part of a backup: sign in again if needed, and set the ntfy topic for phone alerts.")
+    return 0
+
+
+register("backup", "write a zip of all recorded data, without sign-ins (the app may be running)", _backup_args, _backup)
+register("restore", "restore a backup zip (stop the app first)", _restore_args, exclusive(_restore))
+
+
+def _demo_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--port", type=int, default=8766)
+
+
+def _demo(args: argparse.Namespace) -> int:
+    from hvac import demo
+
+    return demo.run(args.port)
+
+
+register("demo", "show the dashboard on made-up example data (nothing is recorded or contacted)", _demo_args, _demo)
 
 
 register("specs", "the heat pump's certified ratings: `specs lookup MODEL`, `specs apply MODEL --indoor INDOOR`, `specs show`",

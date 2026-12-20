@@ -440,3 +440,105 @@ def test_nothing_outside_the_cloud_client_can_write_to_the_thermostat():
     assert offenders == []
     sends = re.findall(r"send_(?:str|json|bytes)\(([^)]*)\)", Path(client.__file__).read_text(encoding="utf-8"))
     assert sends == ['"ping"']
+
+
+# ---- HTTP 498 ("invalid or expired token") ------------------------------------------------------------------
+@pytest.mark.parametrize("still_498", [False, True])
+async def test_devices_498_refreshes_once_and_never_locks_out(monkeypatch, tmp_path, still_498):
+    calls = {"devices": 0, "refresh": 0}
+
+    async def devices(request):
+        calls["devices"] += 1
+        if still_498 or request.headers["authorization"] == "t":
+            return web.Response(status=498, text="invalid or expired token")
+        return web.json_response({"data": {"listDevices": []}})
+
+    async def refresh(request):
+        calls["refresh"] += 1
+        return web.json_response({"status": 200, "data": {"accessToken": "new"}})
+
+    server = await _serve(monkeypatch, [("GET", "/web/devices", devices), ("POST", "/user/token/refresh", refresh)])
+    path = await _signed_in(tmp_path)
+    try:
+        async with aiohttp.ClientSession() as http:
+            c = CieloClient(http, path)
+            if still_498:
+                with pytest.raises(client.CloudError) as info:
+                    await c.devices_raw()
+                assert type(info.value) is client.CloudError
+                c._check_usable()  # not blocked
+            else:
+                assert await c.devices_raw() == {"data": {"listDevices": []}}
+    finally:
+        await server.close()
+    assert calls == {"devices": 2, "refresh": 1}
+
+
+@pytest.mark.parametrize("still_498", [False, True])
+async def test_ws_498_refreshes_once_and_never_locks_out(monkeypatch, tmp_path, still_498):
+    calls = {"ws": 0, "refresh": 0}
+
+    async def ws(request):
+        calls["ws"] += 1
+        if still_498 or request.query["token"] == "t":
+            return web.Response(status=498)
+        sock = web.WebSocketResponse()
+        await sock.prepare(request)
+        await sock.close()
+        return sock
+
+    async def refresh(request):
+        calls["refresh"] += 1
+        return web.json_response({"status": 200, "data": {"accessToken": "new"}})
+
+    server = await _serve(monkeypatch, [("GET", "/websocket/", ws), ("POST", "/user/token/refresh", refresh)])
+    monkeypatch.setattr(client, "WSS", str(server.make_url("/websocket/")).replace("http", "ws"))
+    path = await _signed_in(tmp_path)
+    try:
+        async with aiohttp.ClientSession() as http:
+            c = CieloClient(http, path)
+            if still_498:
+                with pytest.raises(client.CloudError) as info:
+                    await c.ws_connect()
+                assert type(info.value) is client.CloudError
+                c._check_usable()
+            else:
+                await (await c.ws_connect()).close()
+    finally:
+        await server.close()
+    assert calls == {"ws": 2, "refresh": 1}
+
+
+# ---- tokens never reach logs or status messages ---------------------------------------------------------------
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJlMTIzNDU2"
+
+
+@pytest.mark.parametrize("body", [
+    '{"message": "expired", "accessToken": "abc123", "refreshToken":"def456"}',
+    "invalid token " + JWT,
+    "GET /websocket/?sessionId=abc123&token=def456 failed",
+    "Authorization: " + JWT,
+    "x" * 290 + " " + JWT,  # cut off by the length limit: no half token either
+])
+async def test_error_body_is_redacted(monkeypatch, tmp_path, body):
+    async def devices(request):
+        return web.Response(status=500, text=body)
+
+    server = await _serve(monkeypatch, [("GET", "/web/devices", devices)])
+    path = await _signed_in(tmp_path)
+    try:
+        async with aiohttp.ClientSession() as http:
+            with pytest.raises(client.CloudError) as info:
+                await CieloClient(http, path).devices_raw()
+    finally:
+        await server.close()
+    message = str(info.value)
+    for secret in ("abc123", "def456", JWT[:8]):
+        assert secret not in message
+    assert "HTTP 500" in message
+
+
+def test_redact_keeps_ordinary_error_text():
+    for text in ('{"message": "Internal server error"}', "invalid or expired token",
+                 "ClientConnectorCertificateError(ConnectionKey(host='wss.smartcielo.com', port=443))"):
+        assert client.redact(text) == text

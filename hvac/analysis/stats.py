@@ -110,13 +110,23 @@ class AnalysisResult:
 
 
 # --------------------------------------------------------------------------- regression
-def ols_hac(y, X: pd.DataFrame, maxlags: int = 7, use_t: bool = False):
+def newey_west_lag(n: int) -> int:
+    """Automatic Newey-West (HAC) lag bandwidth: ``floor(4 * (n / 100)^(2/9))`` (clamped to >= 0)."""
+    if n < 3:
+        return 0
+    return max(1, int(math.floor(4.0 * (n / 100.0) ** (2.0 / 9.0))))
+
+
+def ols_hac(y, X: pd.DataFrame, maxlags: int | None = None, use_t: bool = False):
     """OLS fit with Newey-West (HAC) covariance, so standard errors, t and p values and
-    confidence intervals are corrected for autocorrelated residuals. ``use_t`` takes the
-    intervals from Student t (n - k dof) instead of the normal, which is wider and more honest
-    for the 21-60 day samples of this app."""
-    return sm.OLS(np.asarray(y, dtype=float), X).fit(
-        cov_type="HAC", cov_kwds={"maxlags": maxlags}, use_t=use_t
+    confidence intervals are corrected for autocorrelated residuals. ``maxlags=None`` uses the
+    standard bandwidth ``floor(4 * (n / 100)^(2/9))`` (e.g. 2 for n=26, 3 for n=60). ``use_t``
+    takes the intervals from Student t (n - k dof) instead of the normal, which is wider and
+    more honest for the 21-60 day samples of this app."""
+    arr = np.asarray(y, dtype=float)
+    lags = newey_west_lag(len(arr)) if maxlags is None else int(maxlags)
+    return sm.OLS(arr, X).fit(
+        cov_type="HAC", cov_kwds={"maxlags": lags}, use_t=use_t
     )
 
 
@@ -225,7 +235,15 @@ def interval(samples, level: float = 0.90) -> tuple[float, float]:
     return float(lo), float(hi)
 
 
-def bootstrap_interval(samples, estimate: float, blocks: int, level: float = 0.90) -> tuple[float, float]:
+def bootstrap_interval(
+    samples,
+    estimate: float,
+    blocks: int,
+    level: float = 0.90,
+    *,
+    robust: bool = True,
+    bounds: tuple[float, float] | None = None,
+) -> tuple[float, float]:
     """Interval for a statistic from block-bootstrap ``samples`` drawn over ``blocks`` blocks, corrected for the
     small number of blocks. A plain percentile interval from k blocks is too narrow (the resampled spread is
     about (k-1)/k of the real one, and the normal tail is too thin for k-1 degrees of freedom): on synthetic
@@ -234,6 +252,10 @@ def bootstrap_interval(samples, estimate: float, blocks: int, level: float = 0.9
 
     * the percentile interval, its two halves stretched about the bootstrap median;
     * ``estimate`` +- t(k-1) * sqrt(k/(k-1)) * sd(samples).
+
+    With ``robust=True`` (default), ``sd`` uses ``1.4826 * MAD`` (falling back to ``std(ddof=1)`` when MAD is 0)
+    so a handful of degenerate bootstrap draws cannot explode the interval. When ``bounds=(lo, hi)`` is given
+    the returned interval is clipped to those bounds.
 
     Non-finite samples are ignored; raises ValueError without at least 2 finite samples or 2 blocks."""
     a = np.asarray(samples, dtype=float)
@@ -246,14 +268,28 @@ def bootstrap_interval(samples, estimate: float, blocks: int, level: float = 0.9
     stretch = widen * t / float(sps.norm.ppf(tail))
     lo, hi = np.quantile(a, [1 - tail, tail])
     mid = float(np.median(a))
-    sd = float(a.std(ddof=1)) * widen
-    return (float(min(mid - (mid - lo) * stretch, estimate - t * sd)),
-            float(max(mid + (hi - mid) * stretch, estimate + t * sd)))
+    if robust:
+        mad = float(np.median(np.abs(a - mid))) * _MAD_TO_SIGMA
+        std = float(a.std(ddof=1))
+        base_sd = mad if (mad > 0 and std > 2.5 * mad) else std
+    else:
+        base_sd = float(a.std(ddof=1))
+    sd = base_sd * widen
+    out_lo = float(min(mid - (mid - lo) * stretch, estimate - t * sd))
+    out_hi = float(max(mid + (hi - mid) * stretch, estimate + t * sd))
+    if bounds is not None:
+        out_lo = max(out_lo, float(bounds[0]))
+        out_hi = min(out_hi, float(bounds[1]))
+    return (out_lo, out_hi)
 
 
 # --------------------------------------------------------------------------- savings
-def lag1_autocorr(resid) -> float:
-    """Lag-1 autocorrelation of mean-removed residuals (0.0 if undefined)."""
+def lag1_autocorr(resid, dates=None) -> float:
+    """Lag-1 autocorrelation of mean-removed residuals (0.0 if undefined).
+
+    When ``dates`` is given (a date/timestamp sequence aligned with ``resid``), only consecutive
+    calendar days (gap == 1 day) contribute to the lag-1 numerator so missing days do not alias
+    multi-day lags into lag 1."""
     e = np.asarray(resid, dtype=float).ravel()
     if len(e) < 3:
         return 0.0
@@ -261,7 +297,16 @@ def lag1_autocorr(resid) -> float:
     denom = float(np.sum(e * e))
     if denom <= 0:
         return 0.0
-    return float(np.sum(e[1:] * e[:-1]) / denom)
+    if dates is None:
+        return float(np.sum(e[1:] * e[:-1]) / denom)
+    idx = pd.DatetimeIndex(dates).normalize()
+    if len(idx) != len(e):
+        raise ValueError("dates must have the same length as resid")
+    consecutive = np.asarray((idx[1:] - idx[:-1]) == pd.Timedelta(days=1), dtype=bool)
+    if not consecutive.any():
+        return 0.0
+    # scale numerator to match variance estimate of the full series when gaps exist
+    return float(np.sum(e[1:][consecutive] * e[:-1][consecutive]) / (denom * (consecutive.sum() / (len(e) - 1))))
 
 
 def fractional_savings_uncertainty(

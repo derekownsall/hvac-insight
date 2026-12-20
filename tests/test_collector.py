@@ -215,7 +215,8 @@ async def test_collector_survives_garbage(conn):
         conn, FakeClient(lambda: FakeWs(msgs, on_empty=stop.set)), MAC, now=lambda: T0
     )
     await asyncio.wait_for(col.run(stop), 10)
-    assert n(conn, "raw_event") == 6 + 0  # the record poll found no device and stored nothing
+    # the record poll found no device and stored nothing; three of the six were not thermostat updates
+    assert (n(conn, "raw_event"), n(conn, "unrecognized_message")) == (3, 3)
     assert n(conn, "sample") == 1
     assert conn.execute("SELECT equipment_status FROM sample").fetchone()[0] == 1
 
@@ -318,3 +319,77 @@ async def test_a_silent_websocket_is_replaced(conn):
     col = Collector(conn, FakeClient(connect), MAC, now=clock, sleep=clock.sleep)
     await asyncio.wait_for(col.run(stop), 10)
     assert len(made) >= 2 and made[0].closed  # reconnected after the silence, the old socket was closed
+
+
+# ---- connection handling --------------------------------------------------------------------------------------
+async def test_backoff_resets_only_after_a_connection_has_lasted(conn):
+    clock = Clock(T0)
+    stop = asyncio.Event()
+    waits = []
+    lasts = [0, 0, 0, collector.STABLE_S, 0]  # how long each connection stays up
+
+    def connect():
+        life = lasts.pop(0)
+        ws = FakeWs([])
+
+        async def receive(timeout=None):
+            clock.t += life
+            return CLOSE
+
+        ws.receive = receive
+        return ws
+
+    async def sleep(s):
+        if s != 10**6:  # the record poll is parked
+            waits.append(s)
+            if not lasts:
+                stop.set()
+        await asyncio.sleep(0)
+
+    col = Collector(conn, FakeClient(connect), MAC, record_every_s=10**6, now=clock, sleep=sleep)
+    await asyncio.wait_for(col._ws_loop(stop), 10)
+    assert waits == [10, 20, 40, 10, 20]
+
+
+@pytest.mark.parametrize("junk", ['{"message": "Internal server error"}', "pong", "[1]", "{}"])
+def test_a_reply_that_is_not_an_update_is_stored_but_not_heard(conn, junk):
+    clock = Clock(T0)
+    col = Collector(conn, FakeClient(lambda: None), MAC, now=clock)
+    col.handle("live", _live())
+    col._note_error(CloudError("503"))
+    clock.t = T0 + 900
+    try:
+        payload = json.loads(junk)
+    except ValueError:
+        payload = junk
+    col.handle("live", payload)
+    assert n(conn, "raw_event") == 1
+    kept = conn.execute("SELECT received_at, payload_json FROM unrecognized_message").fetchone()
+    assert (kept[0], json.loads(kept[1])) == (T0 + 900, payload)
+    assert col.status["last_event_ts"] == T0
+    assert col.status["last_error"] == "CloudError: 503"
+    clock.t = T0 + 1000
+    col.handle("live", _live())
+    gap = conn.execute("SELECT * FROM gap").fetchone()
+    assert (gap["start_ts"], gap["end_ts"], gap["cause"]) == (T0, T0 + 1000, "cloud")
+
+
+async def test_protocol_pings_are_answered(conn):
+    stop = asyncio.Event()
+    ws = FakeWs([aiohttp.WSMessage(aiohttp.WSMsgType.PING, b"abc", None)], on_empty=stop.set)
+    pongs = []
+
+    async def pong(data):
+        pongs.append(data)
+
+    ws.pong = pong
+    col = Collector(conn, FakeClient(lambda: ws), MAC, now=lambda: T0)
+    await asyncio.wait_for(col._ws_loop(stop), 10)
+    assert pongs == [b"abc"]
+    assert n(conn, "raw_event") == 0 and col.status["last_event_ts"] is None
+
+
+def test_status_message_carries_no_token(conn):
+    col = Collector(conn, FakeClient(lambda: None), MAC)
+    col._note_error(OSError("failed: wss://host/websocket/?sessionId=s1&token=secret99"))
+    assert "secret99" not in col.status["last_error"]

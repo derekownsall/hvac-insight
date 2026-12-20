@@ -263,6 +263,10 @@ def build_inputs(
     wind = (col(here, "wind") + col(ahead, "wind")) / 2
     sun = np.column_stack([col(ahead, f"wall_{w}") for w in WALLS] + [col(ahead, "ghi")]) if n else np.empty((0, 5))
     mode_ok = grid["mode_name"].isin([mode, "off"]).to_numpy()
+    if "aux_power" in grid.columns:
+        aux_col = grid["aux_power"]
+        aux_on = pd.to_numeric(aux_col.astype("object"), errors="coerce").fillna(0.0).to_numpy(dtype="float64") > 0
+        mode_ok = mode_ok & ~aux_on  # treat aux/strip steps as unknown run (segment break)
     run = np.where(mode_ok, grid["run_frac"].to_numpy(dtype="float64"), np.nan)
     y = pd.to_numeric(grid["indoor_temp"], errors="coerce").to_numpy(dtype="float64")
     sp = pd.to_numeric(grid["heat_sp" if mode == "heat" else "cool_sp"], errors="coerce").to_numpy(dtype="float64")
@@ -526,16 +530,12 @@ def _filter_run(theta: np.ndarray, structure: str, prep: _Prep):
 
 
 def _log_shift(theta: np.ndarray, structure: str, prep: _Prep) -> float:
-    """A constant that makes log S + shift positive for every innovation variance at ``theta`` (with margin)."""
-    with np.errstate(all="ignore"), warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        try:
-            cov = np.asarray(_kalman(theta, structure, prep).filter().forecasts_error_cov)
-            sd = np.stack([cov[0, 0], cov[1, 1]])[prep.mask]
-            lo = float(np.min(np.log(sd)))
-        except (np.linalg.LinAlgError, ValueError, FloatingPointError):
-            return 10.0
-    return 3.0 - lo if math.isfinite(lo) else 10.0
+    """A lower-bound-safe constant that keeps log S + shift strictly positive for every innovation variance S.
+    Since the Kalman innovation variance satisfies S = Z P Z' + R >= R, using min(meas_var, STEP_VAR) holds globally."""
+    r_min = min(float(getattr(prep, "meas_var", MEAS_VAR)), STEP_VAR)
+    if r_min > 0 and math.isfinite(r_min):
+        return 1.0 - math.log(r_min)
+    return 10.0
 
 
 def _residuals(theta: np.ndarray, structure: str, prep: _Prep, shift: float) -> np.ndarray:
@@ -589,8 +589,20 @@ class RCFit:
 
 
 def _tau(theta: np.ndarray, structure: str) -> float:
-    k = theta[P["k_ua"]]
-    return (1.0 + theta[P["r_m"]]) / k if STRUCTURES[structure]["mass"] else 1.0 / k
+    """Slow thermal time constant (hours): ``-1/λ_slow`` of the continuous 2x2 system matrix for 2R2C, else ``1/k_ua``."""
+    k = float(theta[P["k_ua"]])
+    if not STRUCTURES[structure]["mass"]:
+        return 1.0 / k
+    km, r = float(theta[P["k_m"]]), float(theta[P["r_m"]])
+    if not (km > 0 and r > 0 and k > 0):
+        return (1.0 + r) / k if k > 0 else float("nan")
+    a11, a12, a21, a22 = -(k + km), km, km / r, -km / r
+    tr = a11 + a22
+    disc = math.sqrt(max((a11 - a22) ** 2 + 4.0 * a12 * a21, 0.0))
+    l_slow = 0.5 * (tr + disc)  # less negative eigenvalue (closer to 0)
+    if l_slow < -1e-12 and math.isfinite(l_slow):
+        return -1.0 / l_slow
+    return (1.0 + r) / k
 
 
 def _theta_from(structure: str, theta: np.ndarray) -> dict[str, float]:
@@ -741,7 +753,8 @@ def _finish(x: RCInputs, structure: str, theta: np.ndarray, loglik: float, conve
     span = np.maximum(uhi - ulo, 1e-12)
     at_bound = free & (((u - ulo) / span < 1e-4) | ((uhi - u) / span < 1e-4))
     k = int(free.sum())
-    bic = -2 * loglik + k * math.log(max(prep.n_obs, 2))
+    n_eff = max(prep.n_obs / _hold_points(prep), 2.0)  # M10: account for held 1 F readings
+    bic = -2 * loglik + k * math.log(n_eff)
     cov = np.full((len(PARAM_NAMES),) * 2, np.nan)
     method, model_form, shift = "none", "none", None
     if compute_cov and converged:
@@ -1143,8 +1156,11 @@ def _runtime_metrics(fit_: RCFit, x: RCInputs, prep: _Prep, filt: np.ndarray, bl
     for b in blocks:
         sl = slice(b, b + nh * hour)
         x0 = (float(filt[0, b]), float(filt[-1, b]))
+        sp_slice = pd.Series(x.setpoint[prep.gidx[sl]]).ffill().bfill().to_numpy(dtype="float64")
+        if not np.isfinite(sp_slice).all():
+            continue
         r = simulate(
-            fit_, prep.to[sl], prep.wind[sl], prep.sun[sl], prep.period[sl], x.setpoint[prep.gidx[sl]], x0, fit_.mode,
+            fit_, prep.to[sl], prep.wind[sl], prep.sun[sl], prep.period[sl], sp_slice, x0, fit_.mode,
             deadband=DEFAULT_DEADBAND, out_w=None if prep.w is None else prep.w[sl],
         )
         sim_all.append(r.runtime_min_per_hour.to_numpy())
@@ -1199,6 +1215,8 @@ def select_structure(x: RCInputs, n_starts: int = 8, seed: int = 0, structures: 
                 chosen = nm
                 break
     final = fit(x, chosen, n_starts=1, start=fits[chosen].theta(), compute_cov=True)
+    if not final.converged:
+        final = fit(x, chosen, n_starts=max(3, n_starts // 2), seed=seed, start=fits[chosen].theta(), compute_cov=True)
     final.holdout_rmse_1step = fits[chosen].holdout_rmse_1step
     final.holdout_rmse_24h = fits[chosen].holdout_rmse_24h
     final.holdout_runtime = fits[chosen].holdout_runtime
@@ -1208,13 +1226,16 @@ def select_structure(x: RCInputs, n_starts: int = 8, seed: int = 0, structures: 
 
 # ---------------------------------------------------------------------------------- absolute anchoring
 def rated_capacity(rated: dict[float, float], to) -> np.ndarray:
-    """Rated heat output (BTU/h) at outdoor temperature(s) ``to``: piecewise-linear through the rated points,
-    extended beyond the end points with the slope of the nearest segment."""
+    """Rated heat output (BTU/h) at outdoor temperature(s) ``to``: monotone non-increasing vs falling ``To``,
+    piecewise-linear through the rated points, extended beyond the end points with the slope of the nearest segment."""
     pts = sorted((float(k), float(v)) for k, v in rated.items())
     t = np.asarray(to, dtype=float)
     if len(pts) == 1:
         return np.full(t.shape, pts[0][1])
     xs, ys = np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
+    # Enforce monotone non-increasing as To falls (walk down from highest To).
+    for i in range(len(ys) - 2, -1, -1):
+        ys[i] = min(ys[i], ys[i + 1])
     out = np.interp(t, xs, ys)
     lo_slope = (ys[1] - ys[0]) / (xs[1] - xs[0])
     hi_slope = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
@@ -1225,9 +1246,23 @@ def rated_capacity(rated: dict[float, float], to) -> np.ndarray:
 ANCHOR_MAX_TO_F = 25.0
 ANCHOR_MIN_RUN_STEPS = 12  # 60 minutes
 ANCHOR_TABLE_TO_F = (5, 17, 32, 47)
+DEFAULT_DUCT_EFFICIENCY = 0.85
+SYSTEMATIC_BAND_PCT = 25.0
 
 
-def anchor(fit_: RCFit, x: RCInputs, rated: dict[float, float]) -> tuple[dict | None, str | None]:
+def _duct_efficiency_from_settings(settings: dict[str, str]) -> float:
+    try:
+        v = float(settings.get("duct_efficiency", "") or "nan")
+    except (TypeError, ValueError):
+        return DEFAULT_DUCT_EFFICIENCY
+    if math.isfinite(v) and 0.5 <= v <= 1.0:
+        return v
+    return DEFAULT_DUCT_EFFICIENCY
+
+
+def anchor(
+    fit_: RCFit, x: RCInputs, rated: dict[float, float], *, duct_efficiency: float = DEFAULT_DUCT_EFFICIENCY
+) -> tuple[dict | None, str | None]:
     """``anchor_absolute`` plus the reason when it cannot be done."""
     if fit_.mode != "heat":
         return None, "absolute values are only anchored for heating: the rated capacities in Settings are heating capacities"
@@ -1254,32 +1289,44 @@ def anchor(fit_: RCFit, x: RCInputs, rated: dict[float, float]) -> tuple[dict | 
     q_model = float(np.mean(th["q0"] + th["q1"] * (to - 32.0)))
     if not q_model > 0:
         return None, "the fitted heat-pump delivery is not positive during the cold runs, so it cannot be scaled to the rating"
-    s = float(np.mean(rated_capacity(rated, to))) / q_model
+    eff = float(duct_efficiency) if math.isfinite(duct_efficiency) and 0.5 <= duct_efficiency <= 1.0 else DEFAULT_DUCT_EFFICIENCY
+    s = float(np.mean(rated_capacity(rated, to)) * eff) / q_model
+    ua = th["k_ua"] * s
+    frac = SYSTEMATIC_BAND_PCT / 100.0
     out = {
         "ca_btu_per_f": s,
-        "ua_btuh_per_f": th["k_ua"] * s,
+        "ca_btu_per_f_lo": s * (1.0 - frac),
+        "ca_btu_per_f_hi": s * (1.0 + frac),
+        "ua_btuh_per_f": ua,
+        "ua_btuh_per_f_lo": ua * (1.0 - frac),
+        "ua_btuh_per_f_hi": ua * (1.0 + frac),
         "ua_inf_btuh_per_f_mph": th["k_inf"] * s,
         "aperture_ft2": {w: th[f"a_{w}"] * s / BTUH_PER_FT2_PER_WM2 for w in (*WALLS, "roof")},
         "gains_btuh": {n[2:]: th[n] * s for n in GAIN_PARAMS},
         "q_hp_btuh": {float(t): (th["q0"] + th["q1"] * (t - 32.0)) * s for t in ANCHOR_TABLE_TO_F},
         "cold_run_hours": float(take.sum() * DT_H),
+        "duct_efficiency": eff,
+        "systematic_band_pct": SYSTEMATIC_BAND_PCT,
     }
     return out, None
 
 
-def anchor_absolute(fit_: RCFit, x: RCInputs, rated: dict[float, float]) -> dict | None:
-    """Scale the normalised parameters to BTU/h by assuming the heat pump delivers its rated capacity during
-    continuous runs of at least 60 minutes below 25 F: ``s = mean(rated(To)) / mean(q0 + q1 (To - 32))`` is the
-    air heat capacity Ca in BTU/F. Returns ``{"ca_btu_per_f", "ua_btuh_per_f", "ua_inf_btuh_per_f_mph",
-    "aperture_ft2", "gains_btuh", "q_hp_btuh"}`` or None (no such runs, no ratings, or cooling)."""
-    return anchor(fit_, x, rated)[0]
+def anchor_absolute(
+    fit_: RCFit, x: RCInputs, rated: dict[float, float], *, duct_efficiency: float = DEFAULT_DUCT_EFFICIENCY
+) -> dict | None:
+    """Scale the normalised parameters to BTU/h by assuming the heat pump delivers its rated capacity (times
+    ``duct_efficiency``, default 0.85) during continuous aux-free runs of at least 60 minutes below 25 F:
+    ``s = mean(rated(To)) * duct_efficiency / mean(q0 + q1 (To - 32))`` is the air heat capacity Ca in BTU/F.
+    Includes a ±25% systematic band on absolute UA and Ca. Returns dict or None (no such runs, no ratings, or cooling)."""
+    return anchor(fit_, x, rated, duct_efficiency=duct_efficiency)[0]
 
 
 # ---------------------------------------------------------------------------------- engine analysis
 MIN_DAYS = 10
 MIN_IDLE_STRETCHES = 3
 MIN_IDLE_STEPS = 24  # 2 hours
-CI_LEVEL = 1.645     # 90% two-sided
+CI_Z = 1.645         # 90% two-sided normal quantile
+CI_LEVEL = CI_Z      # compatibility alias (note: z-score, not probability 0.90)
 
 
 def rated_from_settings(settings: dict[str, str]) -> dict[float, float]:
@@ -1343,12 +1390,30 @@ def rc_analysis(inp: EngineInput, mode: str = "heat") -> AnalysisResult:
     if n_days < MIN_DAYS:
         return AnalysisResult.refuse(
             kind, f"not enough {season} data yet: {n_days} usable {season} day(s) in the window, at least {MIN_DAYS} are needed", n=n_days)
-    tz = inp.settings.get("tz") or "America/New_York"
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    raw_tz = inp.settings.get("tz") or "America/New_York"
+    try:
+        tz_obj = ZoneInfo(raw_tz)
+    except ZoneInfoNotFoundError:
+        tz_obj = ZoneInfo("America/New_York")
+    tz = tz_obj.key
     start, end = pd.Timestamp(inp.start), pd.Timestamp(inp.end)
     start = max(start, pd.Timestamp(inp.baseline_start))
     gaps = load_gaps(inp.conn, start, end)
     wx = load_weather(inp.conn, start - pd.Timedelta(hours=2), end + pd.Timedelta(hours=2), "5min")
     x = build_inputs(inp.samples, wx, start, end, tz, mode, gaps=gaps, known_until=inp.samples.attrs.get("known_until"))
+    if len(x.index):
+        has_y = np.isfinite(x.y) & np.isfinite(x.run)
+        n_indoor = int(len(set(x.index[has_y].tz_convert(tz_obj).date))) if has_y.any() else 0
+    else:
+        n_indoor = 0
+    if n_indoor < MIN_DAYS:
+        return AnalysisResult.refuse(
+            kind,
+            f"waiting for more indoor temperature history: only {n_indoor} day(s) have indoor temperature readings "
+            f"so far ({n_days} usable {season} day(s) in total); at least {MIN_DAYS} are needed",
+            n=n_indoor,
+        )
     return _analyse(kind, x, inp.settings, n_days)
 
 
@@ -1382,8 +1447,10 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
     if f.w_ref is not None:
         values["q_w"] = th["q_w"]
         sd = f.sd("q_w")
-        if math.isfinite(sd):
-            intervals["q_w"] = (th["q_w"] - CI_LEVEL * sd, th["q_w"] + CI_LEVEL * sd)
+        if math.isfinite(sd) and sd > NOT_IDENTIFIED_RANGE * (space.hi[P["q_w"]] - space.lo[P["q_w"]]):
+            not_identified.append("q_w")
+        elif math.isfinite(sd):
+            intervals["q_w"] = (th["q_w"] - CI_Z * sd, th["q_w"] + CI_Z * sd)
     r_m, k_ua = th["r_m"], th["k_ua"]
     grad = {"k_ua": -f.tau_h / k_ua}
     if STRUCTURES[f.structure]["mass"]:
@@ -1394,7 +1461,8 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
     if iv is not None:
         intervals["tau_h"] = iv
     rated = rated_from_settings(settings)
-    absolute, why = anchor(f, x, rated)
+    duct_eff = _duct_efficiency_from_settings(settings)
+    absolute, why = anchor(f, x, rated, duct_efficiency=duct_eff)
     details: dict = {
         "structure": f.structure, "selection": f.selection, "cov_method": f.cov_method, "at_bounds": list(f.at_bounds),
         "segments": int(prep.first.sum()), "idle_stretches": idle, "holdout_runtime": f.holdout_runtime,
@@ -1420,7 +1488,14 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
         values.update({f"aperture_ft2_{w}": v for w, v in absolute["aperture_ft2"].items()})
         values.update({f"gain_btuh_{k}": v for k, v in absolute["gains_btuh"].items()})
         values.update({f"q_hp_btuh_{int(t)}": v for t, v in absolute["q_hp_btuh"].items()})
-        details["absolute"] = "estimated: assumes the heat pump delivers its rated capacity during long runs in the cold"
+        details["duct_efficiency"] = absolute["duct_efficiency"]
+        details["systematic_band_pct"] = absolute["systematic_band_pct"]
+        details["ca_btu_per_f_band"] = [absolute["ca_btu_per_f_lo"], absolute["ca_btu_per_f_hi"]]
+        details["ua_btuh_per_f_band"] = [absolute["ua_btuh_per_f_lo"], absolute["ua_btuh_per_f_hi"]]
+        details["absolute"] = (
+            f"estimated (duct_efficiency={absolute['duct_efficiency']:.2f}, ±{absolute['systematic_band_pct']:.0f}% systematic band): "
+            "assumes the heat pump delivers its rated capacity during long aux-free runs in the cold"
+        )
     else:
         details["absolute"] = why
     rt = f.holdout_runtime

@@ -179,3 +179,43 @@ def test_normals_use_local_days_not_utc_days():
     assert local == pytest.approx(45 * 365 / 2, rel=0.01)  # 20 F local days give 45 HDD, 100 F days give 0
     assert abs(utc - local) > 0.1 * local
     assert ty.normals(hourly)["hdd65_annual"] == pytest.approx(local)  # default tz is New York
+
+
+def test_tmy_station_bias_correction_insufficient_and_sufficient_overlap():
+    from hvac.weather import psychro
+
+    # Insufficient overlap (< 200 h): no correction applied.
+    idx_short = pd.date_range("2026-01-01", periods=100, freq="1h", tz="UTC")
+    ar_short = pd.DataFrame({"temp": 40.0, "dew_point": 30.0}, index=idx_short)
+    st_short = pd.DataFrame({"temp": 42.0, "dew_point": 31.0}, index=idx_short)
+    bias_none, meta_none = ty.compute_station_bias(st_short, ar_short)
+    assert bias_none is None
+    assert meta_none["applied"] is False and meta_none["overlap_hours"] == 100
+
+    # Sufficient overlap (>= 200 h): month=1, station = archive + 2.0 F (temp), +1.0 F (dew_point).
+    idx_long = pd.date_range("2026-01-01", periods=480, freq="1h", tz="UTC")  # 20 samples per Jan hour
+    ar_long = pd.DataFrame({"temp": 40.0, "dew_point": 30.0}, index=idx_long)
+    st_long = pd.DataFrame({"temp": 42.0, "dew_point": 31.0}, index=idx_long)
+    bias_df, meta = ty.compute_station_bias(st_long, ar_long, min_overlap=200, shrinkage_n=12)
+    assert bias_df is not None and meta["applied"] is True
+    assert meta["overlap_hours"] == 480
+    assert meta["mean_temp_bias"] == pytest.approx(2.0)
+    # Shrinkage: 20 / (20 + 12) = 0.625 -> shrunk bias = 1.25 F
+    expected_t_bias = 2.0 * (20 / 32)
+    expected_d_bias = 1.0 * (20 / 32)
+    assert bias_df.loc[(1, 12), "temp_bias"] == pytest.approx(expected_t_bias)
+    assert bias_df.loc[(7, 12), "temp_bias"] == pytest.approx(0.0)  # no July overlap -> 0
+
+    tmy = pd.DataFrame({
+        "temp": [40.0, 70.0],
+        "dew_point": [30.0, 50.0],
+        "rh": [60.0, 50.0],
+    }, index=pd.DatetimeIndex(["2001-01-15T12:00:00Z", "2001-07-15T12:00:00Z"]))
+    adj = ty.apply_station_bias(tmy, bias_df)
+    assert adj.iloc[0]["temp"] == pytest.approx(40.0 + expected_t_bias)
+    assert adj.iloc[0]["dew_point"] == pytest.approx(30.0 + expected_d_bias)
+    assert adj.iloc[0]["rh"] == pytest.approx(
+        psychro.rh_from_dew_point(40.0 + expected_t_bias, 30.0 + expected_d_bias)
+    )
+    assert adj.iloc[1]["temp"] == pytest.approx(70.0)
+    assert adj.iloc[1]["dew_point"] == pytest.approx(50.0)

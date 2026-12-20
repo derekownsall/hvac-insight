@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 
 from hvac import config
-from hvac.cloud.client import AuthError, CieloClient, CloudError, ping
+from hvac.cloud.client import AuthError, CieloClient, CloudError, ping, pong, redact
 from hvac.cloud.parse import Sample, config_snapshot, is_offline, parse_live, parse_record, same_state
 
 log = logging.getLogger("hvac.collector")
@@ -30,6 +30,7 @@ SPIKE_TZ = "America/New_York"
 SPIKE_SOURCE = {"ws_in": "live", "rest_device": "record", "discover_device": "record"}
 THERMOSTAT_TYPE = "THERMOSTAT-ECO"
 WS_SILENT_S = 1800  # no websocket frame at all for this long: assume the connection is half-open and reconnect
+STABLE_S = 60  # a connection must last this long before the reconnect delay starts over
 STALE_WINDOW_S = 3600  # an update older than the stored one is dropped only if it arrives this soon
 _CAUSE_RANK = {"unknown": 0, "network": 1, "cloud": 2, "sign-in": 3}
 MIN_PLAUSIBLE_TS = 1735689600  # 2025-01-01 UTC: a PC clock before this is not set (the app did not exist)
@@ -196,6 +197,8 @@ def ingest(conn: sqlite3.Connection, raw_id: int, source: str, payload, received
         with conn:
             conn.execute("UPDATE gap SET end_ts = ? WHERE end_ts IS NULL AND cause = ? AND start_ts <= ?",
                          (received_at, OFFLINE_CAUSE, received_at))
+            conn.execute("DELETE FROM gap WHERE end_ts IS NULL AND cause = ? AND start_ts > ?",
+                         (OFFLINE_CAUSE, received_at))  # clock stepped back past the open gap's start
     if sample is not None:
         prev = _latest_sample(conn, received_at)
         stale = (
@@ -249,8 +252,9 @@ class Collector:
             cause = "network"
         if _CAUSE_RANK[cause] >= _CAUSE_RANK[self._cause]:
             self._cause = cause
-        self.status["last_error"] = f"{type(exc).__name__}: {exc}"
-        log.warning("collector error (%s): %s", cause, exc)
+        message = redact(str(exc))   # an error from below may quote the websocket address, which carries the token
+        self.status["last_error"] = f"{type(exc).__name__}: {message}"
+        log.warning("collector error (%s): %s", cause, message)
 
     def _note_event(self, ts: int, raw_id: int) -> None:
         self._last_event = note_heard(self.conn, self._last_event, ts, self._cause, self.gap_after_s, raw_id)
@@ -259,16 +263,34 @@ class Collector:
         self.status["auth_failed"] = False
         self.status["last_error"] = None
 
-    def handle(self, source: str, payload: dict | str) -> int:
-        """Store the raw event, then parse it. A parser failure never loses the raw event."""
+    def handle(self, source: str, payload: dict | str) -> int | None:
+        """Store the raw event, then parse it. A parser failure never loses the raw event.
+
+        A live message that is not a thermostat update (for example a reply to the keep-alive) says nothing about the
+        thermostat: it is kept apart, does not end a silence or clear the last error, and has no raw event id."""
         ts = int(self.now())
+        if source == "live" and not (isinstance(payload, dict) and payload.get("message_type") == "StateUpdate"):
+            raw_text = json.dumps(payload)
+            if len(raw_text) > 16384:
+                raw_text = raw_text[:16384]
+            with self.conn:
+                self.conn.execute("INSERT INTO unrecognized_message(received_at, payload_json) VALUES (?, ?)",
+                                  (ts, raw_text))
+                if not getattr(self, "_last_prune", 0) or ts - self._last_prune >= 3600:
+                    self._last_prune = ts
+                    self.conn.execute("DELETE FROM unrecognized_message WHERE received_at < ?", (ts - 30 * 86400,))
+                    self.conn.execute(
+                        "DELETE FROM unrecognized_message WHERE rowid NOT IN "
+                        "(SELECT rowid FROM unrecognized_message ORDER BY rowid DESC LIMIT 1000)"
+                    )
+            return None
         raw_id = store_raw(self.conn, source, payload, ts)
         self._note_event(ts, raw_id)
         try:
             ingest(self.conn, raw_id, source, payload, ts, self.mac)
         except Exception as exc:  # parser/db trouble: the raw row is already safe
             log.exception("could not parse raw event %s", raw_id)
-            self.status["last_error"] = f"parse: {exc!r}"
+            self.status["last_error"] = f"parse: {redact(repr(exc))}"
             recent = [t for t in self.status["parse_error_ts"] if t > ts - 3600]
             self.status["parse_error_ts"] = [*recent, ts]
         return raw_id
@@ -287,14 +309,14 @@ class Collector:
         """Read until closed, stopped, or a token refresh is due. True = planned reconnect."""
         last_ping = last_frame = self.now()
         while not stop.is_set():
+            if self.client.needs_refresh():
+                return True
             if self.now() - last_ping >= 240:
                 await ping(ws)
                 last_ping = self.now()
             try:
                 msg = await ws.receive(timeout=5)
             except asyncio.TimeoutError:
-                if self.client.needs_refresh():
-                    return True
                 if self.now() - last_frame >= WS_SILENT_S:
                     # after a NAT timeout or a sleep/resume the socket can look open for ever; a fresh one is cheap
                     log.info("no websocket frame for %d s; reconnecting", WS_SILENT_S)
@@ -307,11 +329,32 @@ class Collector:
                 except ValueError:
                     payload = msg.data
                 self.handle("live", payload)
+            elif msg.type == aiohttp.WSMsgType.PING:
+                await pong(ws, msg.data)
             elif msg.type in (
                 aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
                 aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR,
             ):
-                self._note_error(ConnectionError(f"websocket closed ({msg.type})"))
+                label = getattr(msg.type, "name", str(msg.type))
+                code = f" {msg.data}" if msg.type == aiohttp.WSMsgType.CLOSE and msg.data is not None else ""
+                if msg.type == aiohttp.WSMsgType.CLOSE:
+                    extra = f" {redact(str(msg.extra))}" if getattr(msg, "extra", None) else ""
+                    rapid = (self.now() - last_frame < STABLE_S) and (self.now() - getattr(self, "_ws_connected_at", 0) < STABLE_S)
+                    if rapid:
+                        self._rapid_closes = getattr(self, "_rapid_closes", 0) + 1
+                    else:
+                        self._rapid_closes = 0
+                    if self._rapid_closes >= 3:
+                        self._note_error(ConnectionError(f"websocket closed repeatedly ({label}{code}{extra})"))
+                    else:
+                        log.info("websocket closed by server (%s%s%s); reconnecting", label, code, extra)
+                    return False
+                exc_detail = ""
+                if msg.type == aiohttp.WSMsgType.ERROR and hasattr(ws, "exception"):
+                    ws_exc = ws.exception()
+                    if ws_exc:
+                        exc_detail = f": {redact(str(ws_exc))}"
+                self._note_error(ConnectionError(f"websocket closed ({label}{code}{exc_detail})"))
                 return False
         return False
 
@@ -320,10 +363,12 @@ class Collector:
         while not stop.is_set():
             ws = None
             planned = False
+            connected_at = None
             try:
                 ws = await self.client.ws_connect()
                 self.status["connected"] = True
-                backoff = 10
+                connected_at = self.now()
+                self._ws_connected_at = connected_at
                 planned = await self._ws_session(ws, stop)
             except Exception as exc:
                 self._note_error(exc)
@@ -336,6 +381,8 @@ class Collector:
                         pass
             if stop.is_set():
                 return
+            if connected_at is not None and self.now() - connected_at >= STABLE_S:
+                backoff = 10   # not on connect: a server that accepts and drops would be retried every 10 s for ever
             await self._wait(stop, 2 if planned else backoff)
             if not planned:
                 backoff = min(backoff * 2, 300)

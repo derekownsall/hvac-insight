@@ -12,7 +12,6 @@
 <section>
   <h2 class="ask">Is the weather coming in?</h2>
   <p id="h-weather" class="details"></p>
-  <script src="/static/health_weather.js" defer></script>
 </section>
 <section>
   <h2 class="ask">Are the days complete enough to analyse?</h2>
@@ -27,6 +26,10 @@
 <section>
   <h2 class="ask">Which analyses have enough data?</h2>
   <div id="h-models-answer" class="answer"></div>
+  <div class="controls">
+    <button type="button" id="h-run-analysis" class="btn">Run analyses now</button>
+    <span id="h-run-status" class="more" role="status"></span>
+  </div>
   <div class="scroll"><table id="h-models" class="table"></table></div>
   <p id="h-analysis" class="details"></p>
 </section>

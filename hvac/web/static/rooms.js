@@ -33,8 +33,7 @@
     const remove = el('button', { type: 'button', className: 'small', textContent: 'Remove' });
     remove.addEventListener('click', async () => {
       if (!window.confirm('Remove "' + s.name + '"? Its readings are kept.')) return;
-      await call('/api/sensors/remove', { id: s.id });
-      load();
+      try { await call('/api/sensors/remove', { id: s.id }); load(); } catch (e) { window.alert('Could not remove: ' + e.message); }
     });
     const settings = [];
     if (s.place === 'inside') {
@@ -55,8 +54,10 @@
         const pick = el('select', {}, ...units.map(u => el('option', { value: u.id, textContent: u.name })));
         pick.value = s.system;
         pick.addEventListener('change', async () => {
-          await call('/api/sensors/update', { id: s.id, zone: s.zone, target_heat: s.target_heat, target_cool: s.target_cool, system: pick.value });
-          load();
+          try {
+            await call('/api/sensors/update', { id: s.id, zone: s.zone, target_heat: s.target_heat, target_cool: s.target_cool, system: pick.value });
+            load();
+          } catch (e) { note.textContent = 'Not saved: ' + e.message + '.'; pick.value = s.system; }
         });
         settings.box.append(el('label', {}, 'Heat pump that serves it', pick));
       }
@@ -73,7 +74,7 @@
     const rooms = d.rooms.filter(r => r.ts.length);
     $('rm-chart-box').hidden = !list.length || !rooms.length;
     if ($('rm-chart-box').hidden) return;
-    chart = chart || echarts.init($('rm-chart'));
+    if (!chart) { chart = echarts.init($('rm-chart')); window.addEventListener('resize', () => chart && chart.resize()); }
     const zip = (t, v) => t.map((x, i) => [x, v[i]]);
     chart.setOption({
       animation: false, legend: { top: 0, type: 'scroll' }, tooltip: { trigger: 'axis' },

@@ -441,8 +441,13 @@ def _skip_backup_furnace(conn: sqlite3.Connection, days: pd.DataFrame) -> None:
     if row is None or row[0] != "furnace" or days.empty:
         return
     tz = _local_tz(conn)
-    used = {pd.Timestamp(r[0], unit="s", tz="UTC").tz_convert(tz).tz_localize(None).normalize()
-            for r in conn.execute("SELECT start_ts FROM cycle WHERE aux = 1")}
+    used = set()
+    for start_ts, end_ts in conn.execute("SELECT start_ts, end_ts FROM cycle WHERE aux = 1"):
+        a = pd.Timestamp(start_ts, unit="s", tz="UTC").tz_convert(tz).tz_localize(None).normalize()
+        b_ts = start_ts if end_ts is None else max(start_ts, end_ts - 1)
+        b = pd.Timestamp(b_ts, unit="s", tz="UTC").tz_convert(tz).tz_localize(None).normalize()
+        for d in pd.date_range(a, b, freq="D"):
+            used.add(d)
     hit = days.index.isin(list(used)) & days["excluded_reason"].isna().to_numpy()
     days.loc[hit, "excluded_reason"] = "backup furnace"
 

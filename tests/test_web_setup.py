@@ -51,8 +51,17 @@ def test_current_setup(path, tmp_path):
     assert j["saved"]["thermostat_source"] == "smarthvac" and j["saved"]["power_source"] == "none"
     assert j["token_saved"] is False and j["smarthvac_signed_in"] is False and j["restart_needed"] is False
     assert "SmartHVAC" in j["answer"]
+    assert j["checklist"] == {
+        "thermostat_ok": False,
+        "ntfy_set": False,
+        "power_configured": False,
+        "bills_count": 0,
+        "rooms_count": 0,
+    }
     (tmp_path / "session.json").write_text("{}", encoding="utf-8")
-    assert client(path).get("/api/setup").json()["smarthvac_signed_in"] is True
+    j2 = client(path).get("/api/setup").json()
+    assert j2["smarthvac_signed_in"] is True
+    assert j2["checklist"]["thermostat_ok"] is True
 
 
 def test_find_devices_lists_thermostats_and_power_sensors(path):

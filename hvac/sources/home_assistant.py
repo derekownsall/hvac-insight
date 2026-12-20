@@ -60,6 +60,8 @@ class AuthFailed(HomeAssistantError):
 # ---- the address and the token ------------------------------------------------------------------------------------------
 def clean_url(text: str) -> str:
     """An http(s) address without credentials, query or fragment; no trailing slash. ValueError otherwise."""
+    import ipaddress
+
     text = (text or "").strip()
     problem = "give the address as http://... or https://..., for example http://homeassistant.local:8123"
     if not text or any(c.isspace() or ord(c) < 32 for c in text) or "?" in text or "#" in text:
@@ -68,6 +70,12 @@ def clean_url(text: str) -> str:
     parts.port  # noqa: B018  (raises ValueError for a port that is not a number up to 65535)
     if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
         raise ValueError(problem)
+    try:
+        ip = ipaddress.ip_address(parts.hostname)
+    except ValueError:
+        ip = None
+    if ip is not None and ip.is_link_local:
+        raise ValueError("link-local metadata addresses are not allowed")
     return text.rstrip("/")
 
 
@@ -102,14 +110,25 @@ def save_token(token: str, url: str) -> None:
     token, origin = check_token(token), _origin(url)
     if origin is None:
         raise ValueError("the Home Assistant address is not valid")
+    import tempfile
+
     path = _token_path()
-    temp = path.with_name(TOKEN_FILE + ".tmp")
-    temp.write_text(f"{token}\n{origin}\n", encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=TOKEN_FILE + ".", suffix=".tmp")
     try:
-        os.chmod(temp, 0o600)
-    except OSError:
-        pass
-    os.replace(temp, path)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"{token}\n{origin}\n")
+        try:
+            os.chmod(temp_name, 0o600)
+        except OSError:
+            pass
+        os.replace(temp_name, path)
+    except BaseException:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
 
 
 def load_token(url: str, saved_url: str | None = None) -> str | None:
@@ -153,7 +172,16 @@ class HomeAssistantClient:
             async with self.http.get(self.url + path, headers={"Authorization": f"Bearer {self._token}"},
                                      allow_redirects=False) as response:
                 status = response.status
-                body = await response.json(content_type=None) if status == 200 else None
+                if status == 200:
+                    if hasattr(response, "content") and hasattr(response.content, "read"):
+                        raw = await response.content.read(10 * 1024 * 1024 + 1)
+                        if len(raw) > 10 * 1024 * 1024:
+                            raise HomeAssistantError("Home Assistant response was too large")
+                        body = json.loads(raw)
+                    else:
+                        body = await response.json(content_type=None)
+                else:
+                    body = None
         except ValueError:
             raise HomeAssistantError("did not understand the answer; is this the address of Home Assistant?") from None
         except Exception as exc:  # no detail from the exception: it could repeat what was sent

@@ -600,8 +600,25 @@ def _store(conn: sqlite3.Connection, rows: list[_Row], replace: bool, result: di
     imported, live = _existing(conn, rows[0].ts - LIVE_MARGIN_S, rows[-1].ts + interval + LIVE_MARGIN_S)
     added: set[int] = set()
     synchronous = conn.execute("PRAGMA synchronous").fetchone()[0]
-    conn.execute("PRAGMA synchronous=NORMAL")  # thousands of small commits; WAL stays consistent
+    conn.execute("PRAGMA synchronous=NORMAL")  # thousands of small rows; batch commits keep WAL contention low
+
+    class _Batched:
+        def __init__(self, real):
+            self._real = real
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    batched = _Batched(conn)
+    pending = 0
     try:
+        conn.execute("BEGIN")
         for row, samples in zip(rows, _events(rows, interval)):
             if _near(live, row.ts, LIVE_MARGIN_S):
                 result["overlap"] += 1
@@ -611,9 +628,18 @@ def _store(conn: sqlite3.Connection, rows: list[_Row], replace: bool, result: di
                 result["already"] += 1
                 continue
             for sample in new:
-                base.store_sample(conn, PROVIDER, sample, sample.ts)
+                base.store_sample(batched, PROVIDER, sample, sample.ts)
                 added.add(sample.ts)
+                pending += 1
             result["added"] += 1
+            if pending >= 500:
+                conn.commit()
+                conn.execute("BEGIN")
+                pending = 0
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.execute(f"PRAGMA synchronous={int(synchronous)}")
     if added:

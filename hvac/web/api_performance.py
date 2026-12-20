@@ -62,7 +62,7 @@ _SPEC: dict[str, tuple[str, list[tuple[str, str, str, int]]]] = {
     "normal_year": ("Normal year", [
         ("heating_hours", "Heating run time in a typical year", "hours", 0),
         ("cooling_hours", "Cooling run time in a typical year", "hours", 0),
-        ("full_capacity_share", "Share of the year at full capacity", "of 8760 h", 3),
+        ("runtime_share", "Share of the year running", "of 8760 h", 3),
         ("heating_hours_rc", "Heating run time, thermal model", "hours", 0),
         ("cooling_hours_rc", "Cooling run time, thermal model", "hours", 0),
     ]),
@@ -85,7 +85,10 @@ _LABELS = {
     "b0_per_hour": "Run time that does not depend on the weather", "limit_f": "Outdoor limit", "intercept": "Line at 0 °F",
     "slope_per_f": "Change in running share per °F", "n_hours": "Hours used", "cool_short_cycles_per_day": "Short cooling runs a day",
     "short_cycles_per_day": "Short heating runs a day", "cool_long_mild_runs": "Long cooling runs in mild weather",
-    "long_mild_runs": "Long heating runs in mild weather", "defrost_cycles": "Defrosts", "defrost_share_pct": "Share of run time defrosting",
+    "long_mild_runs": "Long heating runs in mild weather", "defrost_cycles": "Possible defrosts (low confidence)",
+    "defrost_share_pct": "Share of run time possibly defrosting", "cycles_per_hour": "Heat cycles per run-hour",
+    "share_under_10min": "Share of cycles under 10 min", "runtime_share": "Share of the year running",
+    "continuous_run_f": "Continuous-run temperature", "cannot_hold_f": "Cannot-hold limit",
     "alarms_recent": "Recent warnings", "train_days": "Days learned from", "band_lo_min": "Usual range, low",
     "band_hi_min": "Usual range, high", "flagged_days": "Unusual days", "indoor_w": "Indoor moisture",
     "outdoor_w": "Outdoor moisture", "w_difference": "Indoor minus outdoor moisture", "indoor_rh_mean": "Indoor humidity",
@@ -300,17 +303,26 @@ def _fit_line(kind: str, result: AnalysisResult | None, days: pd.DataFrame) -> d
     out = _col(df, "out_mean").dropna()
     v = result.values
     tb, b0, slope = v.get("balance_point"), v.get("b0"), v.get("heat_loss_index" if heat else "heat_gain_index")
-    if len(out) < 2 or None in (tb, b0, slope) or out.max() <= out.min():
+    model_form = (result.details or {}).get("model_form")
+    if len(out) < 2 or None in (b0, slope) or out.max() <= out.min():
+        return None
+    if tb is None and model_form != "2P":
         return None
     xs = np.linspace(float(out.min()), float(out.max()), FIT_LINE_POINTS)
-    dd = np.maximum(0.0, (tb - xs) if heat else (xs - tb))
+    if tb is None:
+        tb_eff = float((result.details or {}).get("balance_point_prior") or (60.0 if heat else 65.0))
+        dd = (tb_eff - xs) if heat else (xs - tb_eff)
+    else:
+        dd = np.maximum(0.0, (tb - xs) if heat else (xs - tb))
     ys = b0 + slope * dd
     terms = result.details.get("terms") or []
     mean = lambda c: float(_col(df, c).mean())  # noqa: E731
     if "wind" in terms and v.get("wind_coef") is not None:
-        ys = ys + v["wind_coef"] * mean("wind_mean") * dd / 24.0
+        ys = ys + v["wind_coef"] * (mean("wind_mean") - float(result.details.get("wind_ref", 0.0))) * dd / 24.0
     if "sun" in terms and v.get("sun_coef") is not None:
-        ys = ys + v["sun_coef"] * mean("sun_kwh")
+        sun_col = str(result.details.get("sun_col") or "sun_kwh")
+        sun_ref = float(result.details.get("sun_ref", 0.0))
+        ys = ys + v["sun_coef"] * (mean(sun_col) - sun_ref)
     if "snow" in terms and v.get("snow_coef") is not None:
         snow = _col(df, "snow_depth_mean").dropna()
         ys = ys + v["snow_coef"] * (float((snow > _SNOW_DEPTH_M).mean()) if len(snow) else 0.0)
@@ -363,15 +375,80 @@ def _trend(conn: sqlite3.Connection, kind: str, key: str, tz) -> list[dict]:
     return list(by_month.values())
 
 
+def _model_warnings(kind: str, result: AnalysisResult | None) -> list[str]:
+    """Plain-language cautions for fitted models (physically odd signs, wide bands, extrapolated balance points)."""
+    if result is None or not result.ok or (result.details or {}).get("rolling"):
+        return []
+    out: list[str] = []
+    v = result.values
+    iv = result.intervals
+    det = result.details or {}
+    if kind in ("cp_heat", "cp_cool"):
+        heat = kind == "cp_heat"
+        sp = v.get("setpoint_coef")
+        if sp is not None and math.isfinite(sp) and ((heat and sp < 0) or (not heat and sp > 0)):
+            word = "heating" if heat else "cooling"
+            dir_word = "less" if heat else "more"
+            out.append(
+                f"The setpoint adjustment has an unexpected sign ({sp:+.1f} min/°F): "
+                f"raising the {word} setpoint currently predicts {dir_word} runtime. "
+                "This usually reflects a short window or setpoint changes lining up with weather."
+            )
+        sun_iv = iv.get("sun_coef")
+        if (sun_iv is not None and len(sun_iv) == 2
+                and all(isinstance(x, (int, float)) and math.isfinite(x) for x in sun_iv)
+                and sun_iv[0] < 0 < sun_iv[1]):
+            out.append(
+                f"The sun effect's 90% range still crosses zero ({sun_iv[0]:.0f} to {sun_iv[1]:.0f} min per kWh/m²), "
+                "so more sunny and cloudy days are needed to pin it down."
+            )
+    if kind in ("cp_heat", "cp_cool", "cp_heat_night", "cp_cool_night") and det.get("balance_point_observed") is False:
+        tb = v.get("balance_point")
+        if det.get("model_form") == "2P" or tb is None:
+            out.append("No balance-point bend was seen in this temperature range yet, so the model uses a straight-line (2P) fit until milder days arrive.")
+        elif math.isfinite(tb):
+            out.append(f"The fitted balance point ({tb:.1f} °F) is outside the temperatures seen in this window.")
+    return out
+
+
+def _day_night_note(by_kind: dict[str, AnalysisResult], heat: bool = True) -> dict | None:
+    """Compare daytime and nighttime change-point baselines when both are available."""
+    day_k, night_k = ("cp_heat", "cp_heat_night") if heat else ("cp_cool", "cp_cool_night")
+    idx_k = "heat_loss_index" if heat else "heat_gain_index"
+    day_r, night_r = by_kind.get(day_k), by_kind.get(night_k)
+    if not (day_r and day_r.ok and night_r and night_r.ok):
+        return None
+    d_val, n_val = day_r.values.get(idx_k), night_r.values.get(idx_k)
+    d_tb, n_tb = day_r.values.get("balance_point"), night_r.values.get("balance_point")
+    if not (d_val and n_val and math.isfinite(d_val) and math.isfinite(n_val) and d_val > 0 and n_val > 0):
+        return None
+    ratio = max(d_val, n_val) / min(d_val, n_val)
+    wide = ratio >= 1.25
+    label = "heat-loss" if heat else "heat-gain"
+    season = "heating" if heat else "cooling"
+    text = (
+        f"Day vs. night {season} baseline: the daily model puts the {label} index at {d_val:.1f} min/°F-day"
+        + (f" (balance point {d_tb:.1f} °F)" if d_tb is not None and math.isfinite(d_tb) else "")
+        + f", while the night-only model puts it at {n_val:.1f} min/°F-day"
+        + (f" (balance point {n_tb:.1f} °F)" if n_tb is not None and math.isfinite(n_tb) else "")
+        + ". The daily model adjusts for wind, sun, and setpoint; the night-only model drops those terms and excludes daytime solar gains"
+        + (" — a wide gap like this is common on a short window and should narrow as more mild and cold days arrive." if wide else ", so the two agree closely.")
+    )
+    return {"season": season, "wide": wide, "day_value": _clean(d_val), "night_value": _clean(n_val), "text": text}
+
+
 # ---- the endpoint -------------------------------------------------------------------------------------
 def build_performance(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
     tz = get_tz(conn)
     days = load_days(conn, now - pd.Timedelta(days=SCATTER_DAYS), now)
     cards, trends, trend_info, fit_lines = [], {}, {}, []
+    by_kind: dict[str, AnalysisResult] = {}
     for kind in _kinds():
         result = engine.latest(conn, kind)
+        by_kind[kind] = result
         fields = _fields(kind, result)
-        card = {"kind": kind, "title": title(kind), "fields": fields, "result": render_result(result)}
+        card = {"kind": kind, "title": title(kind), "fields": fields, "result": render_result(result),
+                "warnings": _model_warnings(kind, result)}
         if kind in _RC_KINDS:
             card["rc"] = _rc_block(result)
         cards.append(card)
@@ -383,8 +460,9 @@ def build_performance(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
             fit_lines.append(line)
     per_gkg = cooling.humidity_cost([r for _start, _end, r in engine.history(conn, "cp_cool")])
     summers = cooling.monthly(load_days(conn, now - pd.Timedelta(days=COOLING_DAYS), now), per_gkg)
+    day_night_notes = [n for n in (_day_night_note(by_kind, True), _day_night_note(by_kind, False)) if n is not None]
     return {"tz": tz.key, "cards": cards, "cooling": summers, "scatter": {"days": _scatter_days(days), "fit_lines": fit_lines}, "trends": trends,
-            "trend_info": trend_info}
+            "trend_info": trend_info, "day_night_notes": day_night_notes}
 
 
 @router.get("/api/performance")

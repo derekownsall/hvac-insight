@@ -77,7 +77,9 @@ def _expected(df, surface_azimuth):
     pos = pvlib.solarposition.get_solarposition(mid, LAT, LON)
     poa = pvlib.irradiance.get_total_irradiance(
         90, surface_azimuth, pos["zenith"].to_numpy(), pos["azimuth"].to_numpy(), df["dni"].to_numpy(),
-        df["ghi"].to_numpy(), df["diffuse"].to_numpy(), albedo=0.2, model="isotropic")
+        df["ghi"].to_numpy(), df["diffuse"].to_numpy(), albedo=0.2, model="perez",
+        dni_extra=np.asarray(pvlib.irradiance.get_extra_radiation(mid.day_of_year.to_numpy())),
+        airmass=np.asarray(pvlib.atmosphere.get_relative_airmass(pos["zenith"].to_numpy())))
     return float(poa["poa_global"][0])
 
 
@@ -106,17 +108,16 @@ def test_wall_columns_mean_the_wall_nearest_each_compass_point():
     assert sun.parse_walls("") is None and sun.parse_walls("[1,2]") is None and sun.parse_walls("nonsense") is None
 
 
-def test_the_hills_block_the_beam_of_a_low_sun_but_not_the_sky():
+def test_the_hills_block_the_beam_of_a_low_sun_and_part_of_the_sky():
     # 13:15 UTC on Jan 15 at 38N is about an hour after sunrise: the sun is low in the southeast
     df = pd.concat([_noon_row("2026-01-15 14:15", dni=400, ghi=150, diffuse=60), _noon_row()])
     hills = np.array([[0, 15.0], [90, 15.0], [180, 15.0], [270, 15.0]])
     flat = sun.add_sun_columns(df, LAT, LON, 60)
     behind = sun.add_sun_columns(df, LAT, LON, 60, horizon=hills)
-    no_beam = sun.add_sun_columns(df.assign(dni=0.0), LAT, LON, 60)
     assert 0 < flat["sun_elevation"].iloc[0] < 15 and flat["sun_elevation"].iloc[1] > 20
     for col in sun.WALL_COLUMNS:
-        assert behind[col].iloc[0] == pytest.approx(no_beam[col].iloc[0])   # diffuse and ground stay
-        assert behind[col].iloc[1] == pytest.approx(flat[col].iloc[1])     # a high sun clears the hills
+        assert 0 < behind[col].iloc[0] < flat[col].iloc[0]   # ground reflection and part of the sky stay
+        assert behind[col].iloc[1] < flat[col].iloc[1]       # a high sun clears the hills; they still hide some sky
     assert behind["wall_e"].iloc[0] < flat["wall_e"].iloc[0] - 50
     assert sun.horizon_height(np.array([[0, 2.0], [90, 4.0], [180, 6.0], [270, 4.0]]), [45, 315, 360]).tolist() == [3.0, 3.0, 2.0]
 

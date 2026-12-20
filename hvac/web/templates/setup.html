@@ -1,6 +1,11 @@
 {% extends "base.html" %}
 {% block head %}<link rel="stylesheet" href="/static/setup.css">{% endblock %}
 {% block content %}
+<section id="su-checklist-sec" class="su-section" hidden>
+  <h2 class="ask">Setup checklist</h2>
+  <ul id="su-checklist" class="checklist"></ul>
+  <p id="su-ntfy-msg" class="more" role="status"></p>
+</section>
 <p class="details">Optional extras: <a href="/rooms">room and outdoor thermometers</a>, a power monitor (below), <a href="/bills">electric bills</a>.</p>
 <section class="su-section">
   <h1 class="ask">How is the thermostat connected?</h1>
@@ -97,6 +102,15 @@
   <p><button type="button" id="su-remove" class="btn">Remove imported readings</button></p>
   <p id="su-remove-msg" role="status"></p>
 </section>
+<section class="su-section">
+  <h2 class="ask">Keep a copy of your history</h2>
+  <p class="details">One zip file with every heat pump's readings and the files you attached to the house log. Sign-ins,
+    access tokens, passwords and the phone alert topic are left out. It still shows where the house is, so choose who you
+    give it to. To restore it, stop HVAC Insight and run <code>python -m hvac restore</code> with the file.</p>
+  <p><button type="button" id="backup-download" class="btn">Download a backup</button></p>
+  <p id="backup-msg" role="status"></p>
+</section>
 <script src="/static/setup.js"></script>
 <script src="/static/imports.js"></script>
+<script src="/static/backup.js"></script>
 {% endblock %}

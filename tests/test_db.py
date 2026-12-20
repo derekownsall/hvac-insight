@@ -74,3 +74,37 @@ def test_checks_and_cascade(conn):
     )
     conn.execute("DELETE FROM log_entry WHERE id = 1")
     assert conn.execute("SELECT COUNT(*) FROM attachment").fetchone()[0] == 0
+
+
+def test_station_wind_cleared_migration_is_idempotent(tmp_path):
+    # Pre-seed a DB with a station row that has wind/gust/wind_dir and remove the guard flag.
+    conn = db.connect(tmp_path / "m.sqlite3")
+    conn.execute(
+        "INSERT INTO weather(ts, resolution, source, temp, dew_point, rh, wind, gust, wind_dir) "
+        "VALUES (1797163200, '1h', 'station', 41.0, 26.6, 56.0, 0.0, 12.0, 270.0)"
+    )
+    conn.execute(
+        "INSERT INTO weather(ts, resolution, source, temp, wind, gust, wind_dir) "
+        "VALUES (1797163200, '1h', 'obs', 39.0, 8.5, 14.0, 260.0)"
+    )
+    conn.execute("DELETE FROM setting WHERE key = 'station_wind_cleared'")
+    conn.commit()
+
+    db.migrate(conn)
+    st = conn.execute(
+        "SELECT temp, dew_point, rh, wind, gust, wind_dir FROM weather WHERE source = 'station'"
+    ).fetchone()
+    assert st["temp"] == 41.0 and st["dew_point"] == 26.6 and st["rh"] == 56.0
+    assert st["wind"] is None and st["gust"] is None and st["wind_dir"] is None
+    ob = conn.execute(
+        "SELECT wind, gust, wind_dir FROM weather WHERE source = 'obs'"
+    ).fetchone()
+    assert ob["wind"] == 8.5 and ob["gust"] == 14.0 and ob["wind_dir"] == 260.0
+    assert conn.execute("SELECT value FROM setting WHERE key = 'station_wind_cleared'").fetchone()[0] == "1"
+
+    # Re-running migrate is a no-op once the flag is set (never deletes rows).
+    conn.execute("UPDATE weather SET wind = 5.0 WHERE source = 'station'")
+    conn.commit()
+    db.migrate(conn)
+    assert conn.execute("SELECT wind FROM weather WHERE source = 'station'").fetchone()[0] == 5.0
+    assert conn.execute("SELECT COUNT(*) FROM weather WHERE source = 'station'").fetchone()[0] == 1

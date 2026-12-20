@@ -8,7 +8,8 @@ page code and the API share one set of numbers. Rules every response follows:
   shows its human-readable reason (`render_result`).
 * Read-only toward the thermostat: nothing in this package talks to the cloud.
 * No CDN at runtime (ECharts is vendored), no interactive docs, a strict Content-Security-Policy.
-* The dashboard has no login, so it listens on 127.0.0.1 unless the `web_host` setting (or the
+* The dashboard has no login unless the owner sets a password (`hvac.web.auth`), and it listens on
+  127.0.0.1 unless the `web_host` setting (or the
   `HVAC_WEB_HOST` environment variable, used by Docker) says otherwise; writes from another
   site's page (a browser `Origin` that is not this host) are refused.
 * Every request, reads included, must ask for a name the app knows in its `Host` header, so that a
@@ -48,6 +49,7 @@ from starlette.exceptions import HTTPException
 from hvac import bills, config, db, systems
 from hvac.analysis.frames import as_utc_ts, local_day_bounds
 from hvac.analysis.stats import AnalysisResult, _clean
+from hvac.web import auth
 
 log = logging.getLogger(__name__)
 
@@ -302,7 +304,8 @@ def render_page(request: Request, template: str, title: str, **extra) -> HTMLRes
     context = {
         "systems": listed, "picked": picked if any(s["id"] == picked for s in listed) else 1, "unseen": unseen,
         "nav": nav_groups(request.url.path), "title": title, "tz": tz, "path": request.url.path,
-        "page": template.removesuffix(".html"), **extra,
+        "page": template.removesuffix(".html"), "password_set": auth.load() is not None,
+        "demo": getattr(request.app.state, "demo", False), **extra,
     }
     return request.app.state.templates.TemplateResponse(request, template, context)
 
@@ -428,6 +431,9 @@ class _Guard:
             await refuse(403, _refused_host(asked[0] if asked else ""))
             return
         if scope["method"] not in _SAFE_METHODS:
+            if headers.get("sec-fetch-site", "").lower() == "cross-site":
+                await refuse(403, "cross-site request refused")
+                return
             origin = headers.get("origin")
             if origin is not None and urlparse(origin).netloc.lower() != headers.get("host", "").lower():
                 await refuse(403, "cross-site request refused")
@@ -497,6 +503,7 @@ def create_app(ctx=None, now: Callable[[], datetime] | None = None) -> FastAPI:
     from hvac.web import api_setup  # noqa: F401  (connections)
     from hvac.web import api_bills  # noqa: F401  (the Electric bills page)
     from hvac.web import api_power  # noqa: F401  (the Power and cost page)
+    from hvac.web import api_backup  # noqa: F401  (Setup: download a backup)
 
     app = FastAPI(
         title="HVAC Insight", docs_url=None, redoc_url=None, openapi_url=None, default_response_class=SafeJSONResponse
@@ -508,6 +515,8 @@ def create_app(ctx=None, now: Callable[[], datetime] | None = None) -> FastAPI:
     app.state.jobs = Jobs()   # one background worker for the slow pages (compare, what-if)
     for router in _ROUTERS:
         app.include_router(router)
+    app.include_router(auth.router)
+    app.state.throttle = auth.Throttle()
     app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="static")
 
     @app.exception_handler(HTTPException)
@@ -534,6 +543,7 @@ def create_app(ctx=None, now: Callable[[], datetime] | None = None) -> FastAPI:
         log.info("unusable value on %s %s: %s", request.method, request.url.path, type(exc).__name__)
         return SafeJSONResponse({"detail": "a number is too large, or a text is not valid Unicode"}, status_code=422)
 
+    app.add_middleware(auth.RequireLogin)   # added first, so `_Guard` runs before it
     app.add_middleware(_Guard, hosts=lambda: _configured_hosts(ctx))
     return app
 
@@ -592,8 +602,9 @@ async def web_job(ctx) -> None:
         log.error("web_host %r is not an address of this computer; serving on 127.0.0.1 only. Fix it on the Settings "
                   "page or with: python -m hvac settings set web_host 127.0.0.1", host)
         wanted, host = host, "127.0.0.1"
+    app_instance = create_app(ctx)
     cfg = uvicorn.Config(
-        create_app(ctx), host=host, port=port, log_config=None, access_log=False, lifespan="off", ws="none",
+        app_instance, host=host, port=port, log_config=None, access_log=False, lifespan="off", ws="none",
         timeout_graceful_shutdown=3,
     )
     server = _Server(cfg)
@@ -619,9 +630,11 @@ async def web_job(ctx) -> None:
     except asyncio.CancelledError:
         server.should_exit = True
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         raise
     finally:
         waiter.cancel()
+        app_instance.state.jobs.shutdown()
     server.should_exit = True
     await task
     if appeared:

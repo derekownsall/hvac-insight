@@ -100,8 +100,11 @@ def _with_attachments(conn: sqlite3.Connection, rows) -> list[dict]:
 
 
 @router.get("/api/log")
-def list_log(request: Request, start: str | None = None, end: str | None = None, category: str | None = None):
+def list_log(request: Request, start: str | None = None, end: str | None = None, category: str | None = None,
+             limit: int = 200, offset: int = 0):
     """Entries newest first. ``start``/``end`` are local dates (YYYY-MM-DD, inclusive), all optional."""
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
     sql, args = "SELECT id, date, category, title, details, auto FROM log_entry WHERE 1=1", []
     for name, op, value in (("start", ">=", start), ("end", "<=", end)):
         if value:
@@ -111,7 +114,7 @@ def list_log(request: Request, start: str | None = None, end: str | None = None,
         sql += " AND category = ?"
         args.append(category)
     with db_session(request) as conn:
-        rows = conn.execute(sql + " ORDER BY date DESC, id DESC", args).fetchall()
+        rows = conn.execute(sql + " ORDER BY date DESC, id DESC LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
         return {"categories": list(LOG_CATEGORIES), "entries": _with_attachments(conn, rows)}
 
 
@@ -159,10 +162,27 @@ def _safe_name(raw: str | None) -> str:
     return name[:150] or "file"
 
 
+MAX_ATTACHMENTS_PER_ENTRY = 20
+MAX_TOTAL_ATTACHMENT_BYTES = 500 * 1024 * 1024
+_MAGIC_HEADERS = {
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".pdf": (b"%PDF-",),
+}
+
+
 @router.post("/api/log/{entry_id}/attachments", status_code=201)
 def upload_attachment(entry_id: int, request: Request, file: UploadFile):
     with db_session(request) as conn:
         _entry(conn, entry_id)
+        cnt = int(conn.execute("SELECT COUNT(*) FROM attachment WHERE log_entry_id = ?", (entry_id,)).fetchone()[0])
+        if cnt >= MAX_ATTACHMENTS_PER_ENTRY:
+            raise HTTPException(400, f"this entry already has {MAX_ATTACHMENTS_PER_ENTRY} attachments")
+        total = int(conn.execute("SELECT COALESCE(SUM(size), 0) FROM attachment").fetchone()[0])
+        if total >= MAX_TOTAL_ATTACHMENT_BYTES:
+            raise HTTPException(507, "attachment storage quota reached (500 MB)")
         display = _safe_name(file.filename)
         ext = PurePosixPath(display).suffix.lower()
         ext = ext if ext in ALLOWED_EXTENSIONS else ".bin"
@@ -170,13 +190,25 @@ def upload_attachment(entry_id: int, request: Request, file: UploadFile):
         folder.mkdir(parents=True, exist_ok=True)
         stored = folder / f"{uuid.uuid4()}{ext}"
         size = 0
+        head = b""
         try:
             with stored.open("xb") as out:
                 while chunk := file.file.read(_CHUNK):
+                    if not head:
+                        head = chunk[:16]
                     size += len(chunk)
                     if size > MAX_UPLOAD_BYTES:
                         raise HTTPException(413, f"file is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+                    if total + size > MAX_TOTAL_ATTACHMENT_BYTES:
+                        raise HTTPException(507, "attachment storage quota reached (500 MB)")
                     out.write(chunk)
+            expected = _MAGIC_HEADERS.get(ext)
+            if expected and not any(head.startswith(m) for m in expected):
+                # Downgrade mismatched extension to generic binary rather than serving misleading type
+                new_stored = stored.with_suffix(".bin")
+                stored.rename(new_stored)
+                stored = new_stored
+                ext = ".bin"
             kind = _TYPES.get(ext, "application/octet-stream")
             with conn:
                 cur = conn.execute(

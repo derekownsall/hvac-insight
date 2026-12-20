@@ -1,4 +1,4 @@
 /* Power and cost page: only what tools.css does not already cover. */
-.tools #pw-totals .table, .tools #pw-months .table, .tools #pw-temp .table { display: block; overflow-x: auto; max-width: 100%; }
+.tools #pw-totals .table, .tools #pw-months .table, .tools #pw-temp .table, .tools #pw-expected .table { display: block; overflow-x: auto; max-width: 100%; }
 .tools #pw-temp details { margin: .2rem 0 .6rem; }
 .tools #pw-temp summary { cursor: pointer; color: var(--ink-2, #5B6878); }

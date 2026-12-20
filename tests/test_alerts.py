@@ -199,11 +199,11 @@ def test_collector_records_parse_errors(conn, monkeypatch):
     c = col.Collector(conn, client=None, mac="aa:bb", now=lambda: 5000.0)
     assert c.status["parse_error_ts"] == []
     monkeypatch.setattr(col, "ingest", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
-    c.handle("live", {"x": 1})
+    c.handle("live", {"message_type": "StateUpdate", "x": 1})
     c.now = lambda: 5100.0
-    c.handle("live", {"x": 2})
+    c.handle("live", {"message_type": "StateUpdate", "x": 2})
     c.now = lambda: 9000.0  # more than an hour later: the old ones drop out
-    c.handle("live", {"x": 3})
+    c.handle("live", {"message_type": "StateUpdate", "x": 3})
     assert c.status["parse_error_ts"] == [9000] and "parse" in c.status["last_error"]
     assert conn.execute("SELECT COUNT(*) FROM raw_event").fetchone()[0] == 3  # the raw events are kept
 
@@ -465,3 +465,17 @@ def test_unusual_day_pushes_only_days_that_ran_more_than_expected(conn, monkeypa
     monkeypatch.setattr(engine, "latest", lambda c, kind: result)
     ctx = make_ctx(conn, state_rows([(int(morning.timestamp()) - 600, 68.0, 40.0, 1, 68.0, 0)]), now=morning)
     assert len(alerts.unusual_day(ctx)) == expect
+
+
+def test_idle_power_is_worked_out_once_a_day_even_when_it_cannot_be_judged(conn, monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from hvac import alerts
+
+    calls = []
+    monkeypatch.setattr(alerts, "_idle_figures", lambda *a: calls.append(1) or [])
+    for _ in range(2):
+        assert alerts._standby_rise(SimpleNamespace(conn=conn), ZoneInfo("UTC"), date(2026, 1, 5), False) is None
+    assert len(calls) == 1

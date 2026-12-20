@@ -12,11 +12,18 @@
     <div class="reads">
       <div><span class="label">Inside</span><span id="now-indoor" class="answer"></span><p id="now-setpoint" class="more"></p></div>
       <div><span class="label">Outside</span><span id="now-outdoor" class="answer"></span><p id="now-outdoor-sub" class="more"></p></div>
-      <div><span class="label">Run time today</span><p id="now-today" class="answer"></p><p id="now-today-sub" class="more"></p></div>
+      <div><span class="label">Run time today</span><p id="now-today" class="answer"></p><p id="now-today-sub" class="more"></p><p id="now-expected" class="more" hidden></p></div>
     </div>
   </div>
   <div id="day">
-    <div id="day-chart" role="img" aria-label="The last 24 hours: outside and inside temperature, and when the heat pump ran"></div>
+    <div class="day-bar">
+      <div class="seg" role="group" aria-label="Chart range">
+        <button type="button" class="day-range" data-hours="24" aria-pressed="true">24h</button>
+        <button type="button" class="day-range" data-hours="48" aria-pressed="false">48h</button>
+        <button type="button" class="day-range" data-hours="168" aria-pressed="false">7d</button>
+      </div>
+    </div>
+    <div id="day-chart" role="img" aria-label="Recent outside and inside temperature, and when the heat pump ran"></div>
     <p class="day-key"><span class="k-out">Outside, coloured by temperature</span><span class="k-in">Inside</span><span class="k-set">Set to</span><span class="k-run">Running</span><span id="key-aux" class="k-aux" hidden>Backup heat</span><span id="key-cool" class="k-cool" hidden>Cooling</span><em id="key-rooms"></em></p>
   </div>
 </section>
@@ -36,7 +43,10 @@
       <div id="meter-bar" class="meter-bar" role="progressbar" aria-label="Cold days recorded" aria-valuemin="0"><i id="meter-fill"></i><b id="meter-mark"></b></div>
       <div class="meter-key"><span>0</span><span id="meter-early"></span><span id="meter-full"></span></div>
     </div>
-    <p class="details">Minutes of heating it takes for each degree-day colder than the point where heating starts. Lower is a tighter house. More on the <a href="/performance">Performance</a> page.</p>
+    <div class="explain-pair">
+      <p class="explain-plain">Minutes of heating it takes for each degree colder it gets outside. Lower means a tighter, better-insulated house. More on the <a href="/performance">Performance</a> page.</p>
+      <p class="explain-tech explain-note">Change-point baseline (ASHRAE 3P/2P) using hourly degree-hours HDD = Σ max(0, T<sub>b</sub> − T<sub>eff</sub>)/24, where T<sub>eff</sub> = T<sub>out</sub> − (T<sub>in</sub> − T<sub>ref</sub>) constrains setpoint slope = +HLI. Wind uses Open-Meteo (interaction × HDD/24); solar uses centered south-wall irradiance (<code>wall_s_kwh</code>); outdoor temperature comes from KIOB METAR. <a href="/performance">Full model details</a>.</p>
+    </div>
     <div id="now-cooling" hidden>
       <h2 class="ask second">How much heat gets in during summer?</h2>
       <div id="now-heatgain" class="answer"></div>
@@ -58,11 +68,18 @@
     <section>
       <h2 id="now-cold-ask" class="ask">Will tonight be a problem?</h2>
       <div class="answer"><p id="now-cold"></p><p id="now-cold-sub" class="more"></p></div>
-      <p class="details">Details on the <a href="/cold">Hot and cold weather</a> page.</p>
+      <div class="explain-pair">
+        <p class="explain-plain">Shows the coldest temperature your heat pump handles comfortably before running nonstop. Details on the <a href="/cold">Hot and cold weather</a> page.</p>
+        <p class="explain-tech explain-note">For variable-speed inverter heat pumps, 100% duty indicates <em>continuous running</em> rather than capacity exhaustion. When enough unrecovered hours exist, a logistic fit P(run ≥ 0.98 &amp; T<sub>in</sub> ≤ T<sub>sp</sub> − 1 °F | T<sub>out</sub>) = 0.5 estimates the true cannot-hold limit. <a href="/cold">Cold/hot limit details</a>.</p>
+      </div>
     </section>
     <section id="now-sun-card" hidden>
       <h2 id="now-sun-ask" class="ask">How much did the sun help today?</h2>
       <div class="details"><p id="now-sun"></p><p id="now-sun-sub"></p></div>
+    </section>
+    <section id="now-unlocking" hidden>
+      <h2 class="ask">Unlocking soon</h2>
+      <div id="now-unlock-list" class="unlock-list"></div>
     </section>
     <section class="linkline">
       <h2 class="ask">Is data coming in?</h2>

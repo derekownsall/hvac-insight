@@ -28,6 +28,12 @@ CREATE TABLE IF NOT EXISTS raw_event (
 CREATE INDEX IF NOT EXISTS idx_raw_event_received ON raw_event(received_at);
 CREATE INDEX IF NOT EXISTS idx_raw_event_device ON raw_event(id) WHERE source IN ('record', 'import');
 
+-- websocket messages that are not thermostat updates: kept, but apart, so nothing counts them as news from it
+CREATE TABLE IF NOT EXISTS unrecognized_message (
+    received_at INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sample (
     ts INTEGER NOT NULL,
     indoor_temp REAL,
@@ -67,7 +73,7 @@ CREATE INDEX IF NOT EXISTS idx_cycle_start ON cycle(start_ts);
 CREATE TABLE IF NOT EXISTS weather (
     ts INTEGER NOT NULL,
     resolution TEXT NOT NULL CHECK (resolution IN ('15m', '1h')),
-    source TEXT NOT NULL CHECK (source IN ('obs', 'archive', 'forecast')),
+    source TEXT NOT NULL CHECK (source IN ('obs', 'archive', 'forecast', 'station')),
     @W@,
     fetched_at INTEGER,
     PRIMARY KEY (ts, resolution, source)
@@ -209,6 +215,8 @@ CREATE TABLE IF NOT EXISTS power (
     watts REAL
 );
 CREATE INDEX IF NOT EXISTS idx_power_circuit_ts ON power(circuit, ts);
+CREATE INDEX IF NOT EXISTS idx_gap_start ON gap(start_ts);
+CREATE INDEX IF NOT EXISTS idx_model_fit_kind_id ON model_fit(kind, id);
 """.replace("@W@", _WEATHER_SQL)
 
 
@@ -226,21 +234,64 @@ def migrate(conn: sqlite3.Connection) -> None:
         for column, definition in _ADDED_SENSOR_COLUMNS:
             if column not in have:   # a table made before this column existed
                 conn.execute(f"ALTER TABLE room_sensor ADD COLUMN {column} {definition}")
+        w_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'weather'").fetchone()
+        if w_row is not None and "'station'" not in (w_row[0] or ""):
+            cols = ", ".join(["ts", "resolution", "source", *WEATHER_COLUMNS, "fetched_at"])
+            conn.execute(
+                f"CREATE TABLE weather_new ("
+                f"ts INTEGER NOT NULL, "
+                f"resolution TEXT NOT NULL CHECK (resolution IN ('15m', '1h')), "
+                f"source TEXT NOT NULL CHECK (source IN ('obs', 'archive', 'forecast', 'station')), "
+                f"{_WEATHER_SQL}, fetched_at INTEGER, PRIMARY KEY (ts, resolution, source))"
+            )
+            conn.execute(f"INSERT INTO weather_new({cols}) SELECT {cols} FROM weather")
+            conn.execute("DROP TABLE weather")
+            conn.execute("ALTER TABLE weather_new RENAME TO weather")
         if conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 0:
             conn.execute("INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
+        # One-time migration (C1): clear wind/gust/wind_dir from existing station rows so Open-Meteo
+        # supplies wind consistently across fits, TMY, and forecasts. Rows are never deleted.
+        cleared = conn.execute("SELECT value FROM setting WHERE key = 'station_wind_cleared'").fetchone()
+        if cleared is None or cleared[0] != "1":
+            conn.execute(
+                "UPDATE weather SET wind = NULL, gust = NULL, wind_dir = NULL WHERE source = 'station'"
+            )
+            conn.execute(
+                "INSERT INTO setting(key, value) VALUES ('station_wind_cleared', '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = '1'"
+            )
 
 
 def _split(script: str) -> list[str]:
     return [s.strip() for s in script.split(";") if s.strip()]
 
 
+import os
+_MIGRATED_PATHS: set[tuple[str, int, int, int]] = set()
+
+
 def connect(path: Path | None = None) -> sqlite3.Connection:
     """Open the database (WAL, foreign keys on, Row factory) and migrate it."""
     if path is None:
         path = config.data_dir() / "hvac.sqlite3"
+    is_mem = str(path) == ":memory:"
+    resolved = ":memory:" if is_mem else str(Path(path).resolve())
     conn = sqlite3.connect(str(path), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    migrate(conn)
+    if is_mem:
+        migrate(conn)
+    else:
+        st = os.stat(resolved)
+        key = (resolved, SCHEMA_VERSION, st.st_dev, st.st_ino)
+        has_indexes = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN "
+            "('idx_raw_event_received', 'idx_raw_event_device', 'idx_gap_start', 'idx_model_fit_kind_id')"
+        ).fetchone()[0] == 4
+        w_ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'weather'").fetchone()
+        has_station = w_ddl is not None and "'station'" in (w_ddl[0] or "")
+        if key not in _MIGRATED_PATHS or not has_indexes or not has_station:
+            migrate(conn)
+            _MIGRATED_PATHS.add(key)
     return conn

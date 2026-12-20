@@ -49,10 +49,31 @@ def test_normal_year_from_known_model():
     r = ny.rate(hinge("cp_heat", 10.0, 60.0), None, typical_frame(50.0), TZ)
     assert r.ok and r.kind == "normal_year"
     assert r.values["heating_hours"] == pytest.approx(10 * 10 * 365 / 60, abs=0.1)  # 608.3
+    assert r.values["runtime_share"] == pytest.approx(r.values["heating_hours"] / 8760)
     assert r.values["full_capacity_share"] == pytest.approx(r.values["heating_hours"] / 8760)
     assert r.values["cooling_hours"] is None and r.values["heating_hours_rc"] is None
     assert r.details["typical_days"] == 365
     json.loads(r.to_json())
+
+
+def test_unobserved_balance_point_downgrades_grade_to_c():
+    heat = hinge("cp_heat", 10.0, None, b0=0.0)
+    heat.details.update(model_form="2P", balance_point_observed=False, balance_point_held=True, balance_point_prior=60.0)
+    r = ny.rate(heat, None, typical_frame(50.0), TZ)
+    assert r.ok and r.grade == "C"
+    assert "balance_point_note" in r.details
+
+
+def test_covariates_capped_to_fitted_range_and_extrapolation_reported():
+    heat = hinge("cp_heat", 10.0, 60.0, b0=0.0, sun_coef=-50.0)
+    heat.details.update(terms=["sun"], sun_col="sun_kwh", sun_ref=2.0, cov_ranges={"sun_kwh": [1.0, 3.0]})
+    year_hi = typical_frame(50.0, ghi=300.0)  # 7.2 kWh/m2/day >> fitted max 3.0
+    year_cap = typical_frame(50.0, ghi=135.0)  # >= 3.0 kWh/m2/day even on the 23h DST day
+    r_hi = ny.rate(heat, None, year_hi, TZ)
+    r_cap = ny.rate(heat, None, year_cap, TZ)
+    assert r_hi.ok and r_cap.ok
+    assert r_hi.values["heating_hours"] == pytest.approx(r_cap.values["heating_hours"])
+    assert r_hi.details["heating"]["covariate_extrapolation"]["sun_kwh"] == pytest.approx(1.0)
 
 
 def test_normal_year_cooling_and_season_rule():

@@ -244,15 +244,17 @@ def summary(conn: sqlite3.Connection, now: int) -> list[dict]:
     for s in sensors(conn):
         last = latest(conn, s["id"])
         readings = conn if s["system"] == 1 or s["place"] != "inside" else systems.open_system(conn, s["system"])
-        out.append(s | {
-            "ts": None if last is None else last["ts"] * 1000,
-            "temp": None if last is None else last["temp"],
-            "rh": None if last is None else last["rh"],
-            "difference": _difference(conn, s, now, readings),
-            "compared_with": "the thermostat" if s["place"] == "inside" else "the weather service",
-        })
-        if readings is not conn:
-            readings.close()
+        try:
+            out.append(s | {
+                "ts": None if last is None else last["ts"] * 1000,
+                "temp": None if last is None else last["temp"],
+                "rh": None if last is None else last["rh"],
+                "difference": _difference(conn, s, now, readings),
+                "compared_with": "the thermostat" if s["place"] == "inside" else "the weather service",
+            })
+        finally:
+            if readings is not conn:
+                readings.close()
     return out
 
 

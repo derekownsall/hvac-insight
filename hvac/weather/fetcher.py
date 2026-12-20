@@ -9,15 +9,19 @@ import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import aiohttp
 import numpy as np
 import pandas as pd
 
-from hvac import config
-from hvac.weather import openmeteo, sun
+from hvac import config, db
+from hvac.weather import openmeteo, station, sun
 from hvac.weather.store import upsert_weather
+
+STATION_OK_KEY = "station_last_ok"
+STATION_ERROR_KEY = "station_last_error"
 
 log = logging.getLogger(__name__)
 
@@ -128,25 +132,111 @@ class WeatherJobs:
             else np.nan
         )
         walls, horizon = sun.house_geometry(self.conn)
-        walls_15m = sun.add_sun_columns(with_snow, lat, lon, 15, walls, horizon).drop(columns="snow_depth")
-        counts = {
-            "obs_15m": upsert_weather(self.conn, walls_15m, "15m", "obs"),
-            "obs_1h": upsert_weather(self.conn, sun.add_sun_columns(obs_1h, lat, lon, 60, walls, horizon), "1h", "obs"),
-            "forecast_1h": upsert_weather(
-                self.conn, sun.add_sun_columns(forecast, lat, lon, 60, walls, horizon), "1h", "forecast"
-            ),
-        }
-        with self.conn:
-            self.conn.execute(
-                "DELETE FROM weather WHERE source = 'forecast' AND ts < ?", (int(now) - 3600,)
-            )
-        return counts
+        db_file = self.conn.execute("PRAGMA database_list").fetchone()[2]
+
+        def _compute_and_store() -> dict[str, int]:
+            w15 = sun.add_sun_columns(with_snow, lat, lon, 15, walls, horizon).drop(columns="snow_depth")
+            w1h = sun.add_sun_columns(obs_1h, lat, lon, 60, walls, horizon)
+            wf = sun.add_sun_columns(forecast, lat, lon, 60, walls, horizon)
+            target = db.connect(Path(db_file)) if db_file else self.conn
+            try:
+                out = {
+                    "obs_15m": upsert_weather(target, w15, "15m", "obs"),
+                    "obs_1h": upsert_weather(target, w1h, "1h", "obs"),
+                    "forecast_1h": upsert_weather(target, wf, "1h", "forecast"),
+                }
+                with target:
+                    target.execute("DELETE FROM weather WHERE source = 'forecast' AND ts < ?", (int(now) - 3600,))
+                return out
+            finally:
+                if target is not self.conn:
+                    target.close()
+
+        return await asyncio.to_thread(_compute_and_store) if db_file else _compute_and_store()
 
     async def refresh_archive(self, start: date, end: date) -> int:
         lat, lon = await self._location()
         frame = await openmeteo.fetch_archive(self.http, *weather_point(lat, lon), start, end)
         walls, horizon = sun.house_geometry(self.conn)
-        return upsert_weather(self.conn, sun.add_sun_columns(frame, lat, lon, 60, walls, horizon), "1h", "archive")
+        db_file = self.conn.execute("PRAGMA database_list").fetchone()[2]
+
+        def _compute_and_store() -> int:
+            wf = sun.add_sun_columns(frame, lat, lon, 60, walls, horizon)
+            target = db.connect(Path(db_file)) if db_file else self.conn
+            try:
+                return upsert_weather(target, wf, "1h", "archive")
+            finally:
+                if target is not self.conn:
+                    target.close()
+
+        return await asyncio.to_thread(_compute_and_store) if db_file else _compute_and_store()
+
+    async def _ensure_station(self) -> str | None:
+        raw = config.get_setting(self.conn, "nws_station")
+        if raw.lower() == "off":
+            return None
+        if raw:
+            return station.clean_station(raw)
+        lat, lon = await self._location()
+        found = await station.discover_station(self.http, *weather_point(lat, lon))
+        if found is None:
+            config.set_setting(self.conn, "nws_station", "off")
+            return None
+        sid, name = found
+        config.set_setting(self.conn, "nws_station", sid)
+        config.set_setting(self.conn, "nws_station_name", name)
+        log.info("discovered nearest NWS station %s (%s)", sid, name)
+        return sid
+
+    async def _store_station(self, df_15m, df_1h) -> dict[str, int]:
+        db_file = self.conn.execute("PRAGMA database_list").fetchone()[2]
+
+        def _write() -> dict[str, int]:
+            target = db.connect(Path(db_file)) if db_file else self.conn
+            try:
+                return {
+                    "15m": upsert_weather(target, df_15m, "15m", "station"),
+                    "1h": upsert_weather(target, df_1h, "1h", "station"),
+                }
+            finally:
+                if target is not self.conn:
+                    target.close()
+
+        return await asyncio.to_thread(_write) if db_file else _write()
+
+    async def refresh_station(self) -> dict[str, int] | None:
+        sid = await self._ensure_station()
+        if not sid:
+            return None
+        df_15m, df_1h = await station.fetch_recent(self.http, sid)
+        counts = await self._store_station(df_15m, df_1h)
+        config.set_setting(self.conn, STATION_OK_KEY, str(int(self.now_fn())))
+        config.set_setting(self.conn, STATION_ERROR_KEY, "")
+        return counts
+
+    async def backfill_station(self, start: date, end: date) -> dict[str, int] | None:
+        sid = await self._ensure_station()
+        if not sid:
+            return None
+        df_15m, df_1h = await station.fetch_history(self.http, sid, start, end)
+        counts = await self._store_station(df_15m, df_1h)
+        config.set_setting(self.conn, STATION_OK_KEY, str(int(self.now_fn())))
+        config.set_setting(self.conn, STATION_ERROR_KEY, "")
+        return counts
+
+    async def _guarded_station(self, job) -> bool:
+        try:
+            await job()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("weather station fetch failed: %s", exc)
+            try:
+                config.set_setting(self.conn, STATION_ERROR_KEY, f"{type(exc).__name__}")
+            except Exception:
+                pass
+            return False
+        return True
 
     def _backfill_range(self) -> tuple[date, date] | None:
         """First run only (no archive rows yet): first sample day (or today-30) .. today-5."""
@@ -178,10 +268,14 @@ class WeatherJobs:
             if wait is not None:
                 self._hold[service] = self.now_fn() + wait
             status = getattr(exc, "status", None)   # no message text: it can hold the location
-            config.set_setting(self.conn, LAST_ERROR_KEY, f"{name}: {type(exc).__name__}" + (f" {status}" if status else ""))
+            err_text = f"{name}: {type(exc).__name__}" + (f" {status}" if status else "")
+            config.set_setting(self.conn, f"{LAST_ERROR_KEY}_{service}", err_text)
+            config.set_setting(self.conn, LAST_ERROR_KEY, err_text)
             return False
         config.set_setting(self.conn, LAST_OK_KEY, str(int(self.now_fn())))
-        config.set_setting(self.conn, LAST_ERROR_KEY, "")
+        config.set_setting(self.conn, f"{LAST_ERROR_KEY}_{service}", "")
+        other_err = config.get_setting(self.conn, f"{LAST_ERROR_KEY}_{'archive' if service == 'forecast' else 'forecast'}")
+        config.set_setting(self.conn, LAST_ERROR_KEY, other_err or "")
         return True
 
     def _last_archive_day(self) -> date | None:
@@ -201,6 +295,7 @@ class WeatherJobs:
         if last is not None and last < self._today() - timedelta(days=ARCHIVE_WINDOW_DAYS):
             next_archive = self.now_fn()   # behind: do not wait for the night (the app may be restarted before it)
         backfilled = False
+        station_backfilled = False
         while not stop.is_set():
             if not backfilled:
                 window = self._backfill_range()
@@ -210,10 +305,25 @@ class WeatherJobs:
                     await self._guarded("backfill", lambda: self.refresh_archive(*window))
                     backfilled = self._backfill_range() is None
             await self._guarded("recent", self.refresh_recent)
+            if config.get_setting(self.conn, "nws_station").lower() != "off":
+                if not station_backfilled:
+                    has_station = self.conn.execute("SELECT 1 FROM weather WHERE source = 'station' LIMIT 1").fetchone()
+                    if has_station is not None:
+                        station_backfilled = True
+                    else:
+                        first = self.conn.execute("SELECT MIN(ts) FROM sample").fetchone()[0]
+                        if first is not None:
+                            s_start = datetime.fromtimestamp(first, self._tz()).date()
+                            station_backfilled = await self._guarded_station(
+                                lambda: self.backfill_station(s_start, self._today())
+                            )
+                        else:
+                            station_backfilled = True
+                await self._guarded_station(self.refresh_station)
             if self.now_fn() >= next_archive and not self._held("archive"):
                 window = self._archive_window()
-                await self._guarded("archive", lambda: self.refresh_archive(*window))
-                next_archive = self.next_archive_run()
+                ok = await self._guarded("archive", lambda: self.refresh_archive(*window))
+                next_archive = self.next_archive_run() if ok else self.now_fn() + 3600
             try:
                 await asyncio.wait_for(stop.wait(), timeout=RECENT_EVERY_S)
             except asyncio.TimeoutError:

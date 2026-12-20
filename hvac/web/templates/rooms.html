@@ -60,6 +60,7 @@
   <p class="details">Send a POST request with JSON to <code id="rm-url"></code>. Use the id shown under the thermometer's name. <code>unit</code>, <code>humidity</code> and <code>time</code> may be left out.</p>
   <pre class="raw">{"sensor": "den", "temperature": 66.5, "unit": "F", "humidity": 40}</pre>
   <p class="details">HVAC Insight answers only this computer unless you have shared it, so a thermometer elsewhere on your home network cannot reach it directly.</p>
+  {% if password_set %}<p class="details">A password is set, so the program must first sign in (POST the form field <code>password</code> to <code>/login</code>) and send back the cookie it gets.</p>{% endif %}
 </section>
 <script src="/static/rooms.js" defer></script>
 {% endblock %}

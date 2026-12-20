@@ -3,15 +3,46 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
-DEFAULT_DATA_DIR = str(Path(__file__).resolve().parent.parent / "data")   # <project folder>/data
+
+def _user_data_dir() -> Path:
+    """This user's own data folder for the app (what platformdirs would pick)."""
+    try:
+        import platformdirs
+
+        return Path(platformdirs.user_data_dir("hvac-insight", appauthor=False))
+    except ImportError:
+        pass
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / "hvac-insight"
+
+
+def default_data_dir(module_file: str | Path = __file__) -> Path:
+    """<project folder>/data for a checkout. An installed package (in site-packages, which a reinstall may wipe) uses a
+    per-user folder instead, unless an earlier install already recorded data beside the package."""
+    root = Path(module_file).resolve().parent.parent
+    if root.name not in ("site-packages", "dist-packages") or (root / "data" / "hvac.sqlite3").exists():
+        return root / "data"
+    return _user_data_dir()
+
+
+DEFAULT_DATA_DIR = str(default_data_dir())
 
 DEFAULTS: dict[str, str] = {
     "tz": "America/New_York",
     "lat": "",
     "lon": "",
+    "elevation_m": "",
     "location_name": "",
+    "nws_station": "",
+    "nws_station_name": "",
     "house_front_bearing": "",
     "rated_btuh_47": "",
     "rated_btuh_17": "",
@@ -28,6 +59,7 @@ DEFAULTS: dict[str, str] = {
     "heat_pump_name": "",
     "refrigerant": "",
     "specs_source": "",
+    "compressor_staging": "",
     "ntfy_server": "https://ntfy.sh",
     "ntfy_topic": "",
     "dashboard_url": "http://localhost:8765",

@@ -154,7 +154,8 @@ def test_tag_endpoints_change_excluded_reason_at_once_and_mark_windows_stale(tag
     assert _reason(conn, "2027-01-20") is None
     assert c.post("/api/tags/2027-01-20/cooking/accept").status_code == 200
     assert _reason(conn, "2027-01-20") == "tag:cooking"
-    assert config_value(conn, engine.DIRTY_KEY) == "2027-01-20"  # the earliest changed day
+    assert engine._dirty_from(conn) == "2027-01-20"  # the earliest changed day
+    assert engine._dirty_dates(conn) == ["2027-01-20", "2027-01-25"]  # both changed days stay marked
     assert c.post("/api/tags/2027-01-20/cooking/dismiss").status_code == 200
     assert _reason(conn, "2027-01-20") is None
     assert c.delete(f"/api/tags/{day}/guests").status_code == 200

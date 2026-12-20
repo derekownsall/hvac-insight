@@ -85,11 +85,15 @@ SD_FLOOR_REL = 0.01            # baseline spread is never taken below 1% of the 
 RECENT_ALARM_DAYS = 14
 
 DEFROST_MIN_RUN_MIN = 20.0
-DEFROST_TO_F = (20.0, 45.0)
-DEFROST_MIN_RH = 70.0
+DEFROST_TO_F = (17.0, 42.0)
+DEFROST_COIL_DELTA_F = 12.0    # rough outdoor-to-coil temperature drop during heating
+DEFROST_MIN_RH = 70.0          # kept for backward compat; coil-based gate uses dew_point
 DEFROST_MIN_DROP_F = 1.0
+DEFROST_SAMPLE_TOL_S = 10.0    # tolerance around status_changed_ts for in-run indexing
 
-SHORT_MIN = 5.0
+SHORT_MIN = 10.0               # heat-pump efficiency / oil-return threshold (when compressorMinimumOnTime unknown)
+VERY_SHORT_MIN = 5.0
+SHORT_OFF_S = 300.0            # anti-short-cycle off-time threshold (5 min)
 LONG_MIN = 120.0
 MILD_F = 45.0
 MAX_PLAUSIBLE_MIN_ON = 30.0
@@ -308,7 +312,19 @@ def recovery_index(events: pd.DataFrame, weather: pd.DataFrame, *, tz: str = DEF
                                + " was followed by a recovery that reached its setpoint within 12 hours")
     a, b = _epoch(ev["end"]), _epoch(ev["recovery_end"])
     to = _window_mean(weather, "temp", a, b)
-    sun = _window_mean(weather, "ghi", a, b) * (b - a) / 3600.0 / 1000.0
+    # Hourly GHI at timestamp H is the backward average over [H - interval, H], so centre it at H - interval/2 (M8).
+    wx_ghi = weather
+    if "ghi" in weather.columns:
+        ghi_s = weather["ghi"].dropna()
+        if len(ghi_s) >= 2:
+            diffs = np.diff(secs(ghi_s.index))
+            pos = diffs[diffs > 0]
+            interval_s = float(np.median(pos)) if len(pos) else 3600.0
+        else:
+            interval_s = 3600.0
+        wx_ghi = weather[["ghi"]].copy()
+        wx_ghi.index = pd.DatetimeIndex(wx_ghi.index) - pd.Timedelta(seconds=interval_s / 2.0)
+    sun = _window_mean(wx_ghi, "ghi", a, b) * (b - a) / 3600.0 / 1000.0
     rate = ev["recovery_rate_f_per_h"].to_numpy(dtype="float64")
     ok = np.isfinite(to) & np.isfinite(sun) & np.isfinite(rate)
     if ok.sum() == 0:
@@ -459,40 +475,114 @@ def trend_alarms(series: pd.Series, *, baseline: int = BASELINE_WEEKS, hazard: f
 
 
 # ---------------------------------------------------------------------------------- defrost
-def defrost_flags(cycles: pd.DataFrame, samples: pd.DataFrame, weather: pd.DataFrame) -> pd.Series:
-    """True for cycles that look like a frosted outdoor coil.
+def _outdoor_dew_point(weather: pd.DataFrame, a: np.ndarray, b: np.ndarray, to: np.ndarray) -> np.ndarray:
+    """Mean outdoor dew point (degF) over each [a, b], using ``dew_point`` if present, else Buck approximation from ``rh``."""
+    if "dew_point" in weather.columns:
+        td = _window_mean(weather, "dew_point", a, b)
+    else:
+        td = np.full(len(a), np.nan)
+    need_rh = ~np.isfinite(td) & np.isfinite(to)
+    if need_rh.any() and "rh" in weather.columns:
+        rh = _window_mean(weather, "rh", a, b)
+        ok = need_rh & np.isfinite(rh) & (rh > 0)
+        if ok.any():
+            from hvac.weather.psychro import dew_point_f
+            td = td.copy()
+            td[ok] = [float(dew_point_f(float(t_), float(r_))) for t_, r_ in zip(to[ok], rh[ok])]
+    return td
 
-    A complete heating cycle of at least 20 minutes, mean outdoor temperature 20 to 45 degF, mean outdoor humidity at least
-    70%, and an indoor reading that fell by at least 1 degF between its start and its end (the house loses heat while the
-    unit defrosts, instead of gaining). Unknown outdoor humidity or temperature means not flagged. Same index as ``cycles``."""
+
+def defrost_flags(cycles: pd.DataFrame, samples: pd.DataFrame, weather: pd.DataFrame) -> pd.Series:
+    """True for complete heating cycles showing a *possible* defrost event (low confidence at 1 F resolution).
+
+    Detector (mid-run stall/dip):
+    * Complete heating cycle lasting at least ``DEFROST_MIN_RUN_MIN`` (20 min).
+    * Coil-based frost gate: outdoor temperature in ``DEFROST_TO_F`` (17 to 42 F), estimated coil temperature
+      ``To - DEFROST_COIL_DELTA_F`` (12 F) below 32 F and below the outdoor dew point.
+    * Strict in-run indexing (``side="left"`` with ``DEFROST_SAMPLE_TOL_S`` tolerance around ``status_changed_ts``
+      so stale idle readings before a call starts are never picked).
+    * Within the continuing heat call, the indoor reading falls by at least ``DEFROST_MIN_DROP_F`` (1.0 F) below
+      the running maximum (or start reading) and subsequently recovers by at least ``DEFROST_MIN_DROP_F`` (1.0 F)
+      before or at the end of the call.
+
+    Informational only — do not treat as a hard fault. Same index as ``cycles``."""
     flags = pd.Series(False, index=cycles.index, dtype=bool, name="defrost_suspected")
     if len(cycles) == 0 or len(samples) == 0:
         return flags
     a, b = _epoch(cycles["start"]), _epoch(cycles["end"])
     minutes = (b - a) / 60.0
-    eligible = ((cycles["mode"] == "heat") & cycles["complete"].astype(bool)).to_numpy() & np.isfinite(minutes) & (minutes >= DEFROST_MIN_RUN_MIN)
+    eligible = (
+        (cycles["mode"] == "heat") & cycles["complete"].astype(bool)
+    ).to_numpy() & np.isfinite(minutes) & (minutes >= DEFROST_MIN_RUN_MIN)
     if not eligible.any():
         return flags
     to = _window_mean(weather, "temp", a, b)
     if "out_temp" in cycles.columns:
         recorded = cycles["out_temp"].to_numpy(dtype="float64")
         to = np.where(np.isfinite(to), to, recorded)
-    rh = _window_mean(weather, "rh", a, b)
+    td = _outdoor_dew_point(weather, a, b, to)
+    t_coil = to - DEFROST_COIL_DELTA_F
+    frost_prone = (
+        np.isfinite(to) & np.isfinite(td)
+        & (to >= DEFROST_TO_F[0]) & (to <= DEFROST_TO_F[1])
+        & (t_coil < 32.0) & (t_coil < td)
+    )
+    cand_idx = np.flatnonzero(eligible & frost_prone)
+    if len(cand_idx) == 0:
+        return flags
     indoor = samples["indoor_temp"].astype("float64").dropna()
     if len(indoor) == 0:
         return flags
     t = secs(indoor.index)
-    v = indoor.to_numpy()
-    i0 = np.searchsorted(t, a[eligible], side="right") - 1  # the reading standing at the start / end
-    i1 = np.searchsorted(t, b[eligible], side="right") - 1
-    have = (i0 >= 0) & (i1 >= 0)
-    drop = np.full(eligible.sum(), np.nan)
-    drop[have] = v[i0[have]] - v[i1[have]]
-    hit = (
-        (to[eligible] >= DEFROST_TO_F[0]) & (to[eligible] <= DEFROST_TO_F[1]) & (rh[eligible] >= DEFROST_MIN_RH)
-        & (drop >= DEFROST_MIN_DROP_F)
-    )
-    flags.iloc[np.flatnonzero(eligible)[hit]] = True
+    v = indoor.to_numpy(dtype="float64")
+    has_in_start = "indoor_start" in cycles.columns
+    has_in_end = "indoor_end" in cycles.columns
+    tol = DEFROST_SAMPLE_TOL_S
+    for idx in cand_idx:
+        start_s, end_s = a[idx], b[idx]
+        # Strict in-run slice using side="left" (never picking stale idle samples before the call)
+        i_lo = int(np.searchsorted(t, start_s - tol, side="left"))
+        i_hi = int(np.searchsorted(t, end_s + tol, side="right"))
+        run_v = v[i_lo:i_hi]
+        # If the first sample is slightly before start_s but another exists at/after start_s within tol, keep in-run
+        if len(run_v) == 0:
+            continue
+        run_t = t[i_lo:i_hi]
+        # Drop any sample strictly before start_s if it's more than 0 s before and there is a sample at/after start_s
+        if run_t[0] < start_s and len(run_t) > 1 and run_t[1] <= start_s + tol:
+            run_v = run_v[1:]
+            run_t = run_t[1:]
+        seq = list(run_v)
+        if has_in_start:
+            sv = cycles["indoor_start"].iloc[idx]
+            if _finite(sv) and (len(seq) == 0 or abs(seq[0] - float(sv)) > 1e-6):
+                seq = [float(sv)] + seq
+        if has_in_end:
+            ev = cycles["indoor_end"].iloc[idx]
+            if _finite(ev) and (len(seq) == 0 or abs(seq[-1] - float(ev)) > 1e-6):
+                seq = seq + [float(ev)]
+        if len(seq) < 3:
+            continue
+        # Detect a mid-run dip of >= DEFROST_MIN_DROP_F followed by a recovery of >= DEFROST_MIN_DROP_F
+        peak = seq[0]
+        dipped = False
+        dip_low = seq[0]
+        recovered = False
+        for val in seq[1:]:
+            if not dipped:
+                if val > peak:
+                    peak = val
+                elif peak - val >= DEFROST_MIN_DROP_F:
+                    dipped = True
+                    dip_low = val
+            else:
+                if val < dip_low:
+                    dip_low = val
+                elif val - dip_low >= DEFROST_MIN_DROP_F:
+                    recovered = True
+                    break
+        if dipped and recovered:
+            flags.iloc[idx] = True
     return flags
 
 
@@ -556,10 +646,15 @@ def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict, 
     labels_of_mode = tuple(b[0] for b in COOL_BANDS) if cool else setbacks.BAND_LABELS
     band_of = _cool_band_of if cool else setbacks.band_of
     min_on = thresholds.get("compressor_min_on_min")
-    threshold = max(short_min, float(min_on) + 1.0) if min_on else short_min
+    threshold = max(VERY_SHORT_MIN, float(min_on) + 1.0) if min_on else short_min
     empty = {
         "cycles": 0, "days": 0, "short_cycles": 0, "short_per_day": None, "short_by_day": {}, "short_threshold_min": threshold,
+        "cycles_per_hour": None, "short_off_count": 0,
+        "run_length_p10_min": None, "run_length_p50_min": None, "run_length_p90_min": None,
+        "share_under_10min": None,
         "long_mild_runs": 0, "long_mild": [],
+        "long_mild_severity": "info",
+        "long_mild_note": "For a variable-speed/inverter unit, long runs in mild weather are normal and efficient.",
         "length_by_band": [{"band": b, "n": 0, "mean_min": None, "median_min": None, "p10_min": None, "p90_min": None} for b in labels_of_mode],
     }
     if len(cycles) == 0:
@@ -574,6 +669,19 @@ def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict, 
     day = _local_date(pd.DatetimeIndex(pd.to_datetime(done["start"], utc=True)), tz)
     is_short = minutes < threshold
     by_day = pd.Series(is_short.astype(int), index=day).groupby(level=0).sum()
+    span_h = float((np.nanmax(b) - np.nanmin(a)) / 3600.0) if len(a) and np.isfinite(a).any() and np.isfinite(b).any() else 0.0
+    cycles_per_hour = float(len(done) / span_h) if span_h > 0 else None
+    if "off_before_s" in done.columns:
+        off_s = pd.to_numeric(done["off_before_s"], errors="coerce").to_numpy(dtype="float64")
+        short_off_count = int(np.sum(np.isfinite(off_s) & (off_s >= 0) & (off_s < SHORT_OFF_S)))
+    else:
+        order = np.argsort(a)
+        gaps_s = a[order[1:]] - b[order[:-1]]
+        short_off_count = int(np.sum(np.isfinite(gaps_s) & (gaps_s >= 0) & (gaps_s < SHORT_OFF_S)))
+    p10 = float(np.percentile(minutes, 10))
+    p50 = float(np.percentile(minutes, 50))
+    p90 = float(np.percentile(minutes, 90))
+    share_under_10 = float(np.mean(minutes < 10.0))
     long_mild = (minutes > long_min) & np.isfinite(to) & ((to < mild_f) if cool else (to > mild_f))
     listed = [
         {"start": pd.Timestamp(done["start"].iloc[i]).isoformat(), "minutes": float(minutes[i]), "out_temp": float(to[i])}
@@ -591,7 +699,15 @@ def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict, 
     return {
         "cycles": int(len(done)), "days": int(len(by_day)), "short_cycles": int(is_short.sum()),
         "short_per_day": float(is_short.sum() / len(by_day)), "short_by_day": {d.date().isoformat(): int(n) for d, n in by_day.items()},
-        "short_threshold_min": threshold, "long_mild_runs": int(long_mild.sum()), "long_mild": listed, "length_by_band": bands,
+        "short_threshold_min": threshold,
+        "cycles_per_hour": cycles_per_hour,
+        "short_off_count": short_off_count,
+        "run_length_p10_min": p10, "run_length_p50_min": p50, "run_length_p90_min": p90,
+        "share_under_10min": share_under_10,
+        "long_mild_runs": int(long_mild.sum()), "long_mild": listed,
+        "long_mild_severity": "info",
+        "long_mild_note": "For a variable-speed/inverter unit, long runs in mild weather are normal and efficient.",
+        "length_by_band": bands,
     }
 
 
@@ -797,11 +913,14 @@ def equipment(inp: EngineInput) -> AnalysisResult:
 
     # capacity: every stored rolling thermal-model window that ended by now (not the nightly trailing ones, which
     # overlap by all but a day and would make the trend series strongly autocorrelated)
-    hist = [h for h in rolling_history(inp.conn, "rc_heat") if pd.Timestamp(h[1]) <= end]
+    unseen = engine.unseen_refusal(inp.conn, "rc_heat")
+    hist = [] if unseen is not None else [h for h in rolling_history(inp.conn, "rc_heat") if pd.Timestamp(h[1]) <= end]
     cap = capacity_index(hist)
     alarms: list[dict] = []
     cap_rows: list[dict] = []
-    if len(cap) == 0:
+    if unseen is not None:
+        refusals["capacity"] = unseen
+    elif len(cap) == 0:
         refusals["capacity"] = "the heating thermal model has no fitted window yet"
     else:
         for col in ("q_at_17", "q_at_47"):
@@ -822,7 +941,7 @@ def equipment(inp: EngineInput) -> AnalysisResult:
         alarms += _alarm_rows("capacity", ca, pd.Timedelta(0), _iso)
 
     # recovery after setbacks
-    events = setbacks.detect_events(inp.samples)
+    events = setbacks.detect_events(inp.samples, load_gaps(inp.conn, inp.start, inp.end))
     rec = recovery_index(events, inp.weather_1h, tz=tz)
     rec = _whole_weeks(rec, end, tz)
     rec_rows: list[dict] = []
@@ -843,7 +962,13 @@ def equipment(inp: EngineInput) -> AnalysisResult:
     cyc = inp.cycles
     thresholds = {"tz": tz, "compressor_min_on_min": compressor_min_on_minutes(inp.conn)}
     health = cycle_health(cyc, inp.weather_1h, thresholds)
-    defrost: dict = {"cycles": 0, "heating_cycles": 0, "share_pct": None, "recent": []}
+    defrost: dict = {
+        "cycles": 0, "heating_cycles": 0, "share_pct": None, "recent": [],
+        "defrost_possible": False, "confidence": "low", "method": "mid_run_dip_coil_gate",
+        "coil_delta_f": DEFROST_COIL_DELTA_F,
+        "note": "Low-confidence estimate from 1 F indoor readings: mid-run dip and recovery while estimated coil temp "
+                "(To - 12 F) < 32 F and below outdoor dew point. Informational only, not a fault.",
+    }
     if health["cycles"] == 0:
         refusals["cycles"] = "no complete heating cycles in the window yet"
     elif health["days"] < MIN_CYCLE_DAYS:
@@ -857,9 +982,19 @@ def equipment(inp: EngineInput) -> AnalysisResult:
         defrost = {
             "cycles": n_flag, "heating_cycles": int(heat.sum()), "share_pct": float(100.0 * n_flag / max(int(heat.sum()), 1)),
             "recent": [pd.Timestamp(t).isoformat() for t in cyc.loc[flags, "start"].tail(10)],
+            "defrost_possible": bool(n_flag > 0), "confidence": "low", "method": "mid_run_dip_coil_gate",
+            "coil_delta_f": DEFROST_COIL_DELTA_F,
+            "note": "Low-confidence estimate from 1 F indoor readings: mid-run dip and recovery while estimated coil temp "
+                    "(To - 12 F) < 32 F and below outdoor dew point. Informational only, not a fault.",
         }
-        values.update(short_cycles_per_day=health["short_per_day"], long_mild_runs=float(health["long_mild_runs"]),
-                      defrost_cycles=float(n_flag), defrost_share_pct=defrost["share_pct"])
+        values.update(
+            short_cycles_per_day=health["short_per_day"],
+            cycles_per_hour=health["cycles_per_hour"],
+            share_under_10min=health["share_under_10min"],
+            long_mild_runs=float(health["long_mild_runs"]),
+            defrost_cycles=float(n_flag),
+            defrost_share_pct=defrost["share_pct"],
+        )
 
     cool_values, cool_intervals, cooling, cool_alarms, cool_refusals = _cooling(inp, end, tz, thresholds["compressor_min_on_min"])
     values.update(cool_values)

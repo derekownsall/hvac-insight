@@ -46,6 +46,9 @@ Folder from the environment variable `HVAC_DATA` (default: `data` in the project
 
 ## Backup and restore
 
+The easy way is `python -m hvac backup` or the Setup page's download button, and `python -m hvac restore` (see the
+README). To copy the files by hand instead:
+
 With more than one heat pump there is also a `system-2.sqlite3` (and so on) beside it: back these up the same way.
 
 Stop the app, then copy the whole data folder somewhere safe. To restore, stop the app, **first delete any
@@ -210,7 +213,7 @@ With a power monitor (chosen on the Setup page) readings land in the `power` tab
 2. `docker compose up -d` builds the image and starts it. `./data` on the host is mounted at `/data`.
 3. If the sign-in is not in the copied data, sign in once:
    `docker compose run --rm hvac python -m hvac login`.
-4. The dashboard has no login, so it must not be reachable from the internet. `docker-compose.yml` publishes the port on
+4. The dashboard must not be reachable from the internet, even with a password (it is not encrypted). `docker-compose.yml` publishes the port on
    `127.0.0.1` only. To reach it from your phone and other computers, use Tailscale: install Tailscale on the server and
    the devices, then publish the port on the server's Tailscale address only, for example
    `"100.x.y.z:8765:8765"` in the `ports:` entry (use the address `tailscale ip -4` prints). Do not publish it on
@@ -249,6 +252,16 @@ With a power monitor (chosen on the Setup page) readings land in the `power` tab
   if the forecast cannot be read while an alert is open.
 - **Cooling may not keep up** (`wont_keep_up_cool`): the same for hot weather: the house would end up more than 2
   degrees above its cool setting.
+- **Backup heat in mild weather** (`backup_heat_mild`): backup heat ran 30 minutes or more while it was 40 F or warmer
+  outside, on 3 of the last 7 days. Needs a thermostat that reports backup heat, or a power monitor on the air handler.
+- **Heat pump is short cycling** (`short_cycling`): 6 or more runs under 5 minutes (longer if the thermostat's minimum on
+  time says so), making up at least half of the day's runs, on 4 of the last 10 days.
+- **Idle power has gone up** (`standby_rise`): on 5 of the last 7 days the outdoor unit or air handler idled at least 15 W
+  and half as much again above what it drew on nearly all earlier days (the 90th percentile) at a similar outdoor temperature. Needs a power monitor and at least two
+  weeks of earlier days at that temperature.
+
+The last three are only raised between 09:00 and 20:00, at most once a week, and stay silent when data is missing. Their
+thresholds are cautious starting points that have not been tried on real equipment; mute any that does not suit yours.
 
 ## Known limits
 

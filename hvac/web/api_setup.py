@@ -42,15 +42,35 @@ def _view(request: Request, conn: sqlite3.Connection) -> dict:
     if collector is not None:
         status = {k: collector.status.get(k) for k in ("connected", "last_error", "auth_failed")}
     url = saved["ha_url"]
+    token_saved = bool(url) and ha.load_token(url, saved_url=url) is not None
+    signed_in = (config.data_dir() / "session.json").exists()
+    has_samples = conn.execute("SELECT 1 FROM sample LIMIT 1").fetchone() is not None
+    src = saved["thermostat_source"]
+    if src == "smarthvac":
+        thermostat_ok = has_samples or signed_in
+    elif src == "home_assistant":
+        thermostat_ok = bool(saved.get("ha_climate_entity")) and token_saved
+    elif src == "csv":
+        thermostat_ok = has_samples
+    else:
+        thermostat_ok = has_samples
+    checklist = {
+        "thermostat_ok": thermostat_ok,
+        "ntfy_set": bool(config.get_setting(conn, "ntfy_topic")),
+        "power_configured": (saved.get("power_source") or "none") != "none",
+        "bills_count": int(conn.execute("SELECT COUNT(*) FROM bill").fetchone()[0]),
+        "rooms_count": int(conn.execute("SELECT COUNT(*) FROM room_sensor").fetchone()[0]),
+    }
     return {
         "saved": saved,
         "answer": f"HVAC Insight is set to read the thermostat {_THERMOSTAT_NAMES.get(saved['thermostat_source'], '')} "
                   f"and {_POWER_NAMES.get(saved['power_source'], '')}.",
         "restart_needed": running is not None and running != saved,
-        "token_saved": bool(url) and ha.load_token(url, saved_url=url) is not None,
-        "smarthvac_signed_in": (config.data_dir() / "session.json").exists(),
+        "token_saved": token_saved,
+        "smarthvac_signed_in": signed_in,
         "status": status,
         "power_status": base.power_status(conn, int(now_utc(request).timestamp())),
+        "checklist": checklist,
     }
 
 

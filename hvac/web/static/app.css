@@ -5,7 +5,7 @@
   --ground: #E4E9EE; --surface: #F6F8FA; --raise: #FFFFFF;
   --lift: 0 1px 2px rgba(20,32,48,.10), 0 18px 40px -24px rgba(20,32,48,.45);
   --ink: #1E2A36; --ink-2: #5B6878; --rule: #CBD3DC; --action: #2F6FA6;
-  --t0: #1B1446; --t1: #7A1F7E; --t2: #D9412B; --t3: #F6A21E; --t4: #FDF1B0;
+  --t0: #1B1446; --t1: #7A1F7E; --t2: #D9412B; --t3: #F6A21E; --t4: #E8C84A;
   --ok: #2E7D4F; --caution: #A36A00; --problem: #B3261E;
   --muted: var(--ink-2); --line: var(--rule); --warn: var(--caution);   /* aliases used by older stylesheets */
   --font: "Bahnschrift", "DIN Alternate", "Arial Narrow", system-ui, sans-serif;
@@ -254,6 +254,10 @@ table.table, table.grid { border-collapse: collapse; width: 100%; font-variant-n
 .raw { background: var(--surface); border: 1px solid var(--rule); padding: 10px; overflow: auto; max-height: 260px; white-space: pre-wrap; word-break: break-all; font-size: var(--s1); }
 main.error { margin: 64px 32px; }
 
+/* ---- the optional password -------------------------------------------------------------------- */
+main.signin { max-width: 440px; margin: 48px auto; padding: 0 16px; }
+.signout { margin: 0 0 0 auto; }
+
 /* ---- older markup still used by some page scripts ------------------------------------------- */
 .sub { color: var(--ink-2); font-size: var(--s2); }
 .refusal { color: var(--ink); padding-left: 12px; border-left: 3px solid var(--rule); font-weight: 400; display: block; margin: 4px 0; }
@@ -317,11 +321,113 @@ select[multiple] { min-height: 6.5em; }
   .top nav a { flex: 1 1 0; text-align: center; padding: 11px 2px; font-size: var(--s2); }
   .top nav a.active { box-shadow: none; }
   .pick { font-size: var(--s1); }
-  body { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
+  .pick select, select, input, textarea { font-size: 16px; min-height: 44px; }
+  .chip button.small { min-height: 28px; padding: 0 8px; }
   .subnav { position: relative; -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent); mask-image: linear-gradient(90deg, #000 88%, transparent); padding-right: 48px; }
   .side { display: flex; flex-direction: column; }
   .cols > .side { order: -1; }
   .side .linkline { order: 2; }
   .seg { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
   .seg button { white-space: nowrap; min-height: 40px; }
+}
+
+/* python -m hvac demo */
+.demo-banner { border: 2px solid currentColor; border-radius: 6px; padding: .5rem .75rem; margin: 0 0 1rem; }
+
+/* ---- header status pill ----------------------------------------------------------------------- */
+.status-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+  border-radius: 999px; border: 1px solid var(--rule); background: var(--raise);
+  font-size: var(--s1); font-weight: 600; color: var(--ink-2); text-decoration: none;
+  line-height: 1.2; white-space: nowrap; flex-shrink: 0;
+}
+.status-pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-2); flex-shrink: 0; }
+.status-pill.is-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--rule)); }
+.status-pill.is-ok .dot { background: var(--ok); }
+.status-pill.is-caution { color: var(--caution); border-color: color-mix(in srgb, var(--caution) 45%, var(--rule)); }
+.status-pill.is-caution .dot { background: var(--caution); }
+.status-pill.is-problem { color: var(--problem); border-color: color-mix(in srgb, var(--problem) 45%, var(--rule)); }
+.status-pill.is-problem .dot { background: var(--problem); }
+.status-pill.is-files { color: var(--ink-2); }
+
+/* ---- Plain / Technical explanation toggle ---------------------------------------------------- */
+.explain-toggle {
+  display: inline-flex; align-items: center; border: 1px solid var(--rule); border-radius: 999px;
+  background: var(--ground); padding: 2px; gap: 2px; flex-shrink: 0;
+}
+.explain-toggle button {
+  appearance: none; border: 0; background: transparent; color: var(--ink-2);
+  font: inherit; font-size: var(--s1); font-weight: 600; line-height: 1;
+  padding: 5px 10px; border-radius: 999px; cursor: pointer; white-space: nowrap;
+}
+.explain-toggle button[aria-pressed="true"] {
+  background: var(--surface); color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+}
+.explain-pair { margin-top: 6px; }
+.explain-tech {
+  display: none; font-size: var(--s1); color: var(--ink-2);
+  border-left: 2px solid var(--action); padding-left: 10px; margin: 4px 0;
+}
+.explain-plain { font-size: var(--s1); color: var(--ink-2); margin: 4px 0; }
+html[data-explain="tech"] .explain-plain { display: none; }
+html[data-explain="tech"] .explain-tech { display: block; }
+html[data-explain="tech"] .explain-note::before { content: "Technical: "; font-weight: 600; color: var(--ink); }
+
+/* ---- Now chart range bar & unlocking soon ----------------------------------------------------- */
+.day-bar { display: flex; justify-content: flex-end; margin: 10px 0 2px; }
+.day-bar .seg button { font-size: var(--s1); padding: 4px 12px; }
+.unlock-list { display: flex; flex-direction: column; gap: 12px; margin: 4px 0 8px; }
+.unlock-row { display: flex; flex-direction: column; gap: 5px; }
+.unlock-top { display: flex; justify-content: space-between; gap: 10px; font-size: var(--s1); align-items: baseline; }
+.unlock-title { color: var(--ink); font-weight: 600; }
+.unlock-count { color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.unlock-bar { height: 8px; border-radius: 4px; background: var(--ground); overflow: hidden; }
+.unlock-bar i { display: block; height: 100%; background: var(--action); border-radius: 4px; }
+
+/* ---- collapsible waiting models group on Performance ----------------------------------------- */
+.waiting-group { margin-top: 16px; border-top: 1px solid var(--rule); padding-top: 6px; }
+.waiting-group summary {
+  cursor: pointer; color: var(--action); font-weight: 600; padding: 8px 0;
+  list-style-position: inside; user-select: none;
+}
+
+/* ---- Setup checklist ------------------------------------------------------------------------- */
+.checklist { list-style: none; padding: 0; margin: 4px 0 8px; }
+.cl-item {
+  display: flex; align-items: center; gap: 12px; padding: 10px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.cl-item:last-child { border-bottom: 0; }
+.cl-mark {
+  width: 24px; height: 24px; border-radius: 50%; display: inline-flex; align-items: center;
+  justify-content: center; font-size: var(--s1); font-weight: 600; flex-shrink: 0;
+  color: var(--ink-2); border: 1px solid var(--rule);
+}
+.cl-done .cl-mark { color: var(--ok); border-color: var(--ok); }
+.cl-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.cl-detail { font-size: var(--s1); color: var(--ink-2); }
+
+/* ---- mobile-first polish (90% phone usage) --------------------------------------------------- */
+@media (max-width: 760px) {
+  .top {
+    position: sticky; top: 0; z-index: 25; background: var(--surface);
+    border-bottom: 1px solid var(--rule);
+  }
+  .status-pill { font-size: var(--s1); padding: 6px 10px; min-height: 36px; }
+  .explain-toggle button { min-height: 32px; padding: 6px 10px; }
+  button, .btn, .seg button, .subnav a, .waiting-group summary {
+    min-height: 44px; display: inline-flex; align-items: center;
+  }
+  .chip button.small { min-height: 28px; padding: 0 8px; }
+  .waiting-group summary { display: flex; width: 100%; }
+  .day-bar { justify-content: flex-start; }
+  .day-bar .seg { width: 100%; }
+  .day-bar .seg button { flex: 1 1 0; justify-content: center; }
+  body { padding-bottom: calc(74px + env(safe-area-inset-bottom)); }
+  .cl-item { flex-wrap: wrap; gap: 8px 12px; }
+  .cl-item > .btn { margin-left: 36px; }
+}
+@media (max-width: 420px) {
+  .top { flex-wrap: wrap; gap: 6px 10px; }
 }

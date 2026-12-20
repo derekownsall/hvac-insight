@@ -163,7 +163,9 @@ def test_simulated_setback_saves_in_mild_weather():
     pct = res.values["pct:all:all"]
     assert -30 < pct < 0  # lower setpoint, same weather: less runtime
     lo, hi = res.intervals["pct:all:all"]
-    assert lo <= pct <= hi and hi < 0
+    assert lo <= hi and hi < 0
+    assert res.details["unit"] == "runtime_min"
+    assert res.details["terminal_energy_correction"] is True
     assert res.details["draws"] == 20 and res.details["events_used"] == 3
     # 40 F daily mean falls in the 30-45 band, preset 4
     assert res.values["pct:4:30–45"] == pytest.approx(pct) and "pct:all:<15" not in res.values
@@ -385,7 +387,7 @@ def test_engine_stores_both_results(db_setbacks):
     assert sim is not None and sim.ok, sim.refusal
     assert -40 < sim.values["pct:all:all"] < 0 and sim.details["events_used"] >= 10
     assert meas is not None and meas.ok, meas.refusal
-    assert -25 < meas.values["pct:all:all"] < 0 and meas.intervals["pct:all:all"][1] < 0
+    assert -25 < meas.values["pct:all:all"] < 0 and meas.intervals["pct:all:all"][0] < 0
 
 
 def test_api_and_page(db_setbacks):

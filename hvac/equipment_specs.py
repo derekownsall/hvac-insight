@@ -33,7 +33,8 @@ TIMEOUT_S = 20
 RATED_KINDS = ("rc_heat",)
 RATED_KEYS = ("rated_btuh_47", "rated_btuh_17", "rated_btuh_5")
 NUMBER_KEYS = (*RATED_KEYS, "rated_cooling_btuh", "seer2", "eer2", "hspf2", "cop_5f")
-TEXT_KEYS = ("outdoor_model", "indoor_model", "ahri_ref", "heat_pump_name", "refrigerant", "specs_source")
+TEXT_KEYS = ("outdoor_model", "indoor_model", "ahri_ref", "heat_pump_name", "refrigerant", "specs_source",
+             "compressor_staging")
 # federal minimums for split-system heat pumps since 2023 (10 CFR 430.32), for the plain-language notes
 MIN_SEER2, MIN_HSPF2 = 14.3, 7.5
 
@@ -207,7 +208,7 @@ def apply(conn: sqlite3.Connection, row: dict, today: date | None = None) -> dic
     texts = {
         "outdoor_model": row.get("outdoor_model", ""), "indoor_model": row.get("indoor_model", ""),
         "ahri_ref": row.get("ahri_ref", ""), "heat_pump_name": heat_pump_name(row),
-        "refrigerant": row.get("refrigerant", ""),
+        "refrigerant": row.get("refrigerant", ""), "compressor_staging": row.get("compressor_staging", ""),
         "specs_source": f"ENERGY STAR certified record, AHRI {row.get('ahri_ref') or 'unknown'}, retrieved {when}",
     }
     before = {k: config.get_float(conn, k) for k in RATED_KEYS}

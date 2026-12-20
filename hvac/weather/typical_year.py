@@ -19,8 +19,11 @@ import pandas as pd
 
 from hvac import config
 from hvac.db import WEATHER_COLUMNS
-from hvac.weather import openmeteo, sun
+from hvac.weather import openmeteo, psychro, sun
 from hvac.weather.fetcher import ensure_location, latest_device_record, weather_point
+
+BIAS_MIN_OVERLAP_HOURS = 200
+BIAS_SHRINKAGE_N = 12
 
 # daily statistic -> weight in the Finkelstein-Schafer sum (weights add up to 1)
 FS_WEIGHTS = {
@@ -180,6 +183,130 @@ def load_typical_year(conn: sqlite3.Connection) -> pd.DataFrame:
     return frame
 
 
+def compute_station_bias(
+    station_hourly: pd.DataFrame,
+    archive_hourly: pd.DataFrame,
+    min_overlap: int = BIAS_MIN_OVERLAP_HOURS,
+    shrinkage_n: float = BIAS_SHRINKAGE_N,
+) -> tuple[pd.DataFrame | None, dict]:
+    """Compute month x hour-of-day mean bias (station minus archive) over overlap hours.
+
+    When fewer than ``min_overlap`` UTC hours have finite temperature in both frames, returns
+    ``(None, {"applied": False, "reason": "insufficient_overlap", ...})``.
+    Cell means are shrunk toward 0 via ``n / (n + shrinkage_n)`` so sparse cells do not overfit.
+    """
+    if station_hourly.empty or archive_hourly.empty:
+        return None, {"applied": False, "reason": "insufficient_overlap", "overlap_hours": 0, "min_overlap": min_overlap}
+    st = station_hourly.tz_convert("UTC") if station_hourly.index.tz is not None else station_hourly.tz_localize("UTC")
+    ar = archive_hourly.tz_convert("UTC") if archive_hourly.index.tz is not None else archive_hourly.tz_localize("UTC")
+    common = st.index.intersection(ar.index)
+    if len(common) == 0 or "temp" not in st.columns or "temp" not in ar.columns:
+        return None, {"applied": False, "reason": "insufficient_overlap", "overlap_hours": 0, "min_overlap": min_overlap}
+
+    t_st = pd.to_numeric(st.loc[common, "temp"], errors="coerce")
+    t_ar = pd.to_numeric(ar.loc[common, "temp"], errors="coerce")
+    valid = t_st.notna() & t_ar.notna()
+    n_overlap = int(valid.sum())
+    if n_overlap < min_overlap:
+        return None, {
+            "applied": False,
+            "reason": "insufficient_overlap",
+            "overlap_hours": n_overlap,
+            "min_overlap": min_overlap,
+        }
+
+    idx = common[valid.to_numpy()]
+    diff_t = (t_st.loc[idx] - t_ar.loc[idx]).astype("float64")
+    has_dew = "dew_point" in st.columns and "dew_point" in ar.columns
+    if has_dew:
+        d_st = pd.to_numeric(st.loc[idx, "dew_point"], errors="coerce")
+        d_ar = pd.to_numeric(ar.loc[idx, "dew_point"], errors="coerce")
+        diff_d = (d_st - d_ar).astype("float64")
+    else:
+        diff_d = pd.Series(np.nan, index=idx, dtype="float64")
+
+    work = pd.DataFrame(
+        {"month": idx.month, "hour": idx.hour, "dt": diff_t.to_numpy(), "dd": diff_d.to_numpy()}
+    )
+    grid = pd.MultiIndex.from_product([range(1, 13), range(24)], names=["month", "hour"])
+    g = work.groupby(["month", "hour"])
+    n_t = g["dt"].count().reindex(grid, fill_value=0).astype("int64")
+    mean_t = g["dt"].mean().reindex(grid).fillna(0.0)
+    shrink_t = n_t / (n_t + float(shrinkage_n))
+    bias_t = mean_t * shrink_t
+
+    n_d = g["dd"].count().reindex(grid, fill_value=0).astype("int64")
+    mean_d = g["dd"].mean().reindex(grid).fillna(0.0)
+    shrink_d = n_d / (n_d + float(shrinkage_n))
+    bias_d = mean_d * shrink_d
+
+    bias_df = pd.DataFrame(
+        {"temp_bias": bias_t, "dew_point_bias": bias_d, "n": n_t, "n_dew": n_d},
+        index=grid,
+    )
+    meta = {
+        "applied": True,
+        "overlap_hours": n_overlap,
+        "min_overlap": min_overlap,
+        "shrinkage_n": float(shrinkage_n),
+        "mean_temp_bias": float(diff_t.mean()),
+        "mean_dew_point_bias": float(diff_d.mean()) if diff_d.notna().any() else None,
+        "months_covered": sorted(int(m) for m in work["month"].unique()),
+    }
+    return bias_df, meta
+
+
+def apply_station_bias(tmy: pd.DataFrame, bias_df: pd.DataFrame | None) -> pd.DataFrame:
+    """Apply month x hour-of-day station-minus-archive bias to a typical-year frame.
+
+    Adjusts ``temp`` (and ``dew_point`` where bias samples exist), clips ``dew_point <= temp``,
+    and recomputes ``rh`` consistently when both ``temp`` and ``dew_point`` are finite.
+    """
+    if bias_df is None or tmy.empty:
+        return tmy.copy()
+    out = tmy.copy()
+    idx = out.index.tz_convert("UTC") if out.index.tz is not None else out.index.tz_localize("UTC")
+    keys = pd.MultiIndex.from_arrays([idx.month, idx.hour], names=["month", "hour"])
+    aligned = bias_df.reindex(keys)
+    if "temp" in out.columns:
+        out["temp"] = pd.to_numeric(out["temp"], errors="coerce") + aligned["temp_bias"].fillna(0.0).to_numpy()
+    if "dew_point" in out.columns and "dew_point_bias" in aligned.columns:
+        out["dew_point"] = pd.to_numeric(out["dew_point"], errors="coerce") + aligned["dew_point_bias"].fillna(0.0).to_numpy()
+        both = out["temp"].notna() & out["dew_point"].notna()
+        out.loc[both, "dew_point"] = np.minimum(out.loc[both, "dew_point"], out.loc[both, "temp"])
+        if "rh" in out.columns:
+            out.loc[both, "rh"] = np.asarray(
+                psychro.rh_from_dew_point(out.loc[both, "temp"].to_numpy(), out.loc[both, "dew_point"].to_numpy()),
+                dtype="float64",
+            )
+    return out
+
+
+def _load_overlap_frames(conn: sqlite3.Connection) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load 1h station and archive temp/dew_point frames for overlapping timestamps."""
+    empty = pd.DataFrame(columns=["temp", "dew_point"], index=pd.DatetimeIndex([], tz="UTC", name="ts"), dtype="float64")
+    st_rows = conn.execute(
+        "SELECT ts, temp, dew_point FROM weather WHERE resolution = '1h' AND source = 'station' AND temp IS NOT NULL ORDER BY ts"
+    ).fetchall()
+    if not st_rows:
+        return empty, empty
+    lo, hi = int(st_rows[0][0]), int(st_rows[-1][0])
+    ar_rows = conn.execute(
+        "SELECT ts, temp, dew_point FROM weather WHERE resolution = '1h' AND source = 'archive' "
+        "AND ts BETWEEN ? AND ? AND temp IS NOT NULL ORDER BY ts",
+        (lo, hi),
+    ).fetchall()
+    if not ar_rows:
+        return empty, empty
+
+    def _to_df(rows) -> pd.DataFrame:
+        df = pd.DataFrame([tuple(r) for r in rows], columns=["ts", "temp", "dew_point"]).astype("float64")
+        df.index = pd.DatetimeIndex(pd.to_datetime(df.pop("ts").astype("int64"), unit="s", utc=True), name="ts")
+        return df
+
+    return _to_df(st_rows), _to_df(ar_rows)
+
+
 async def refresh_normals(conn: sqlite3.Connection, http, first_year: int = 1991, last_year: int = 2020) -> dict:
     """Fetch the archive for first_year..last_year, build and store the typical year and normals.
 
@@ -191,6 +318,11 @@ async def refresh_normals(conn: sqlite3.Connection, http, first_year: int = 1991
     hourly = sun.add_sun_columns(hourly, lat, lon, 60, *sun.house_geometry(conn))
     tz = config.get_setting(conn, "tz") or DEFAULT_TZ
     frame, chosen = build_typical_year(hourly, tz)
+    st_ov, ar_ov = _load_overlap_frames(conn)
+    bias_df, bias_meta = compute_station_bias(st_ov, ar_ov)
+    if bias_df is not None:
+        frame = apply_station_bias(frame, bias_df)
     result = normals(hourly, tz)
+    result["station_bias"] = bias_meta
     store_typical_year(conn, frame, chosen, result)
     return result

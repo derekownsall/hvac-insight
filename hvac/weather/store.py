@@ -9,8 +9,10 @@ import numpy as np
 import pandas as pd
 
 from hvac.db import WEATHER_COLUMNS
+from hvac.weather import psychro
 
-SOURCE_RANK = {"archive": 0, "obs": 1, "forecast": 2}  # lower wins
+SOURCE_RANK = {"station": -1, "archive": 0, "obs": 1, "forecast": 2}  # lower wins
+_PSYCHRO_COLS = ("temp", "dew_point", "rh")
 
 # Interpolated linearly between hourly rows; every other column repeats the value of
 # the hour ending at the next hourly row (radiation, wall and sun columns describe the
@@ -53,9 +55,15 @@ def upsert_weather(conn: sqlite3.Connection, df: pd.DataFrame, resolution: str, 
 
 
 def _read(conn: sqlite3.Connection, resolution: str, start_s: int, end_s: int) -> pd.DataFrame:
-    """Rows of one resolution merged across sources by precedence, filling NaNs from lower sources."""
+    """Rows of one resolution merged across sources by precedence, filling NaNs from lower sources.
+
+    ``(temp, dew_point, rh)`` are merged as one psychrometric group per row: the winning source
+    with ``temp`` supplies the group; if it lacks ``dew_point`` (and/or ``rh``), the highest-ranked
+    lower source's ``dew_point`` is borrowed, clipped to ``<= temp``, and ``rh`` is recomputed from
+    ``(temp, dew_point)``. After merging, ``dew_point <= temp`` is enforced everywhere.
+    """
     cols = ", ".join(WEATHER_COLUMNS)
-    merged: pd.DataFrame | None = None
+    frames: list[pd.DataFrame] = []
     for source in sorted(SOURCE_RANK, key=SOURCE_RANK.get):
         rows = conn.execute(
             f"SELECT ts, {cols} FROM weather WHERE resolution = ? AND source = ? AND ts BETWEEN ? AND ? ORDER BY ts",
@@ -65,9 +73,55 @@ def _read(conn: sqlite3.Connection, resolution: str, start_s: int, end_s: int) -
             continue
         frame = pd.DataFrame([tuple(r) for r in rows], columns=["ts", *WEATHER_COLUMNS]).astype("float64")
         frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("ts").astype("int64"), unit="s", utc=True), name="ts")
-        merged = frame if merged is None else merged.combine_first(frame)
-    if merged is None:
+        frames.append(frame)
+    if not frames:
         return pd.DataFrame(columns=WEATHER_COLUMNS, index=pd.DatetimeIndex([], tz="UTC", name="ts"), dtype="float64")
+
+    merged = frames[0]
+    for frame in frames[1:]:
+        merged = merged.combine_first(frame)
+
+    # Atomic psychrometric merge for (temp, dew_point, rh) per timestamp.
+    union_idx = merged.index
+    temp = pd.Series(np.nan, index=union_idx, dtype="float64")
+    dew = pd.Series(np.nan, index=union_idx, dtype="float64")
+    rh = pd.Series(np.nan, index=union_idx, dtype="float64")
+    has_owner = pd.Series(False, index=union_idx)
+    borrowed_dew = pd.Series(False, index=union_idx)
+    for frame in frames:
+        f = frame.reindex(union_idx)
+        take_owner = ~has_owner & f["temp"].notna()
+        if take_owner.any():
+            temp.loc[take_owner] = f.loc[take_owner, "temp"]
+            dew.loc[take_owner] = f.loc[take_owner, "dew_point"]
+            rh.loc[take_owner] = f.loc[take_owner, "rh"]
+            has_owner.loc[take_owner] = True
+        # If an owner row has temp but lacked dew_point, borrow lower source's dew_point (absolute humidity
+        # is spatially smoother than RH) and mark RH for recomputation.
+        fill_dew = has_owner & dew.isna() & f["dew_point"].notna()
+        if fill_dew.any():
+            dew.loc[fill_dew] = f.loc[fill_dew, "dew_point"]
+            borrowed_dew.loc[fill_dew] = True
+
+    if has_owner.any():
+        # For owned rows where dew_point is known: clip Td <= T; recompute RH when borrowed or missing.
+        has_td = has_owner & dew.notna()
+        if has_td.any():
+            dew.loc[has_td] = np.minimum(dew.loc[has_td], temp.loc[has_td])
+            recompute_rh = has_td & (borrowed_dew | rh.isna())
+            if recompute_rh.any():
+                rh.loc[recompute_rh] = np.asarray(
+                    psychro.rh_from_dew_point(temp.loc[recompute_rh].to_numpy(), dew.loc[recompute_rh].to_numpy()),
+                    dtype="float64",
+                )
+        merged.loc[has_owner, "temp"] = temp.loc[has_owner]
+        merged.loc[has_owner, "dew_point"] = dew.loc[has_owner]
+        merged.loc[has_owner, "rh"] = rh.loc[has_owner]
+
+    # Enforce physical invariant Td <= T on all rows.
+    both = merged["temp"].notna() & merged["dew_point"].notna()
+    if both.any():
+        merged.loc[both, "dew_point"] = np.minimum(merged.loc[both, "dew_point"], merged.loc[both, "temp"])
     return merged.reindex(columns=WEATHER_COLUMNS)
 
 
@@ -80,10 +134,12 @@ def _fifteen_to_hourly(frame: pd.DataFrame) -> pd.DataFrame:
     out = grouped.mean().where(full)
     for col in _SUM_COLUMNS:
         out[col] = grouped[col].sum(min_count=4)
-    rad = np.deg2rad(frame["wind_dir"])
+    wdir = frame["wind_dir"].where(~(frame["wind"].eq(0.0) & frame["wind_dir"].eq(0.0)))
+    rad = np.deg2rad(wdir)
     sin = np.sin(rad).resample("1h", closed="right", label="right").mean()
     cos = np.cos(rad).resample("1h", closed="right", label="right").mean()
-    out["wind_dir"] = (np.rad2deg(np.arctan2(sin, cos)) % 360).where(full["wind_dir"])
+    wd_full = wdir.resample("1h", closed="right", label="right").count() >= 4
+    out["wind_dir"] = (np.rad2deg(np.arctan2(sin, cos)) % 360).where(wd_full)
     return out.dropna(how="all")
 
 
@@ -114,8 +170,10 @@ def _to_grid(
 def load_weather(conn: sqlite3.Connection, start: datetime, end: datetime, freq: str = "1h") -> pd.DataFrame:
     """Weather between start and end (inclusive) on a UTC index, all `weather` columns.
 
-    Precedence per timestamp is archive > obs > forecast (NaNs are filled from the next
-    source). freq "1h": hourly rows (15m rows averaged for hours without one). Finer freq:
+    Precedence per timestamp is station > archive > obs > forecast (station supplies
+    temp/dew_point/rh only; wind, pressure, radiation, and other columns come from Open-Meteo).
+    ``(temp, dew_point, rh)`` are merged as one group per row so dew point never exceeds temp.
+    freq "1h": hourly rows (15m rows averaged for hours without one). Finer freq:
     15m obs where present, else hourly rows interpolated onto the grid. Note precip,
     snowfall and sunshine_s are hourly totals repeated on sub-hour rows: do not sum them.
     """

@@ -298,6 +298,37 @@ def test_bootstrap_interval_is_wider_than_the_plain_percentile_and_covers():
         corrected += clo <= 0 <= chi
     assert plain / reps < 0.85
     assert corrected / reps >= 0.85
+
+
+# ---- physics review fixes (M11, C2, Low) -----------------------------------------------------------
+def test_newey_west_lag_bandwidth():
+    from hvac.analysis.stats import newey_west_lag
+
+    assert newey_west_lag(26) == 2
+    assert newey_west_lag(60) == 3
+    assert newey_west_lag(100) == 4
+    assert newey_west_lag(2) == 0
+
+
+def test_bootstrap_interval_robust_mad_and_bounds():
+    rng = np.random.default_rng(7)
+    good = rng.normal(32.0, 2.0, 192)
+    poisoned = np.concatenate([good, np.full(8, 1000.0)])  # 4% degenerate grid-edge draws
+    lo, hi = bootstrap_interval(poisoned, 32.0, blocks=8, level=0.90, robust=True)
+    lo_raw, hi_raw = bootstrap_interval(poisoned, 32.0, blocks=8, level=0.90, robust=False)
+    assert (hi - lo) < 0.25 * (hi_raw - lo_raw)
+    # BP bounds clipping
+    blo, bhi = bootstrap_interval(np.linspace(55.0, 72.0, 100), 68.0, blocks=6, bounds=(40.0, 70.0))
+    assert blo >= 40.0 and bhi <= 70.0
+
+
+def test_lag1_autocorr_respects_calendar_gaps():
+    dates = pd.DatetimeIndex(["2027-01-01", "2027-01-02", "2027-01-03", "2027-01-10", "2027-01-11", "2027-01-12"])
+    # Consecutive pairs have +1 correlation; gap pair jumps across sign
+    e = np.array([1.0, 1.0, 1.0, -1.0, -1.0, -1.0])
+    r_naive = lag1_autocorr(e)
+    r_gap = lag1_autocorr(e, dates=dates)
+    assert r_gap > r_naive
     with pytest.raises(ValueError):
         bootstrap_interval([1.0], 0.0, 8)
 

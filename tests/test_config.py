@@ -28,9 +28,9 @@ def test_defaults_keys():
         "rated_btuh_17", "rated_btuh_5", "ntfy_server", "ntfy_topic", "dashboard_url",
         "web_host", "web_port", "web_allowed_hosts", "alerts_muted", "device_mac",
         "rated_cooling_btuh", "seer2", "eer2", "hspf2", "cop_5f", "ahri_ref", "outdoor_model", "indoor_model",
-        "heat_pump_name", "refrigerant", "specs_source",
+        "heat_pump_name", "refrigerant", "specs_source", "compressor_staging",
         "thermostat_source", "power_source", "ha_url", "ha_climate_entity", "ha_power_heat_pump",
         "ha_power_air_handler", "ha_power_whole_home", "shelly_host", "shelly_heat_pump_channel",
-        "shelly_air_handler_channel", "electricity_price",
+        "shelly_air_handler_channel", "electricity_price", "nws_station", "nws_station_name", "elevation_m",
     }
     assert config.DEFAULTS["web_port"] == "8765"

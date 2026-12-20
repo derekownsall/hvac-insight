@@ -12,7 +12,7 @@ import pandas as pd
 from fastapi import APIRouter, Request
 
 from hvac import tariff
-from hvac.analysis import engine, power
+from hvac.analysis import engine, expected, power
 from hvac.analysis.stats import AnalysisResult
 from hvac.sources import base as sources_base
 from hvac.web.app import db_session, get_tz, now_utc, register_router, render_page, render_result
@@ -50,6 +50,7 @@ def build_power(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
         "last_reading": None if newest is None else newest * 1000,
         "recent": power.recent_summary(conn, now, tz),
         "result": render_result(result),
+        "expected": expected.build(conn, now),
         **{key: d.get(key, empty) for key, empty in (("months", []), ("bins", []), ("standby", {}))},
         **{key: d.get(key) for key in ("load", "baseline", "baseline_cool", "rising", "rising_cool")},
     }

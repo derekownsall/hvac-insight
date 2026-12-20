@@ -43,6 +43,7 @@ on the days before them predicts them.
 """
 from __future__ import annotations
 
+import math
 import logging
 from dataclasses import dataclass, field
 
@@ -76,6 +77,8 @@ FLAG_MIN_MIN = 30.0
 SHOWN_DAYS = 60
 SUGGEST_LOOKBACK_DAYS = 14
 _FEATURES = ("temp", "ghi", "wind")
+EWM_TAU_H = 8.0                 # thermal-mass lag time constant (hours) for exponentially weighted outdoor temp
+_EWM_ALPHA = 1.0 - math.exp(-1.0 / EWM_TAU_H)
 
 
 @dataclass
@@ -88,6 +91,10 @@ class TowtModel:
     n_hours: int
     n_days: int
     dropped_days: list = field(default_factory=list)
+    sp_ref: float = 0.0
+    sp_source: str | None = None
+    ewm_tau_h: float = EWM_TAU_H
+    feature_ranges: dict = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------------- features
@@ -104,18 +111,70 @@ def _arrays(hours: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return col("temp"), col("ghi"), col("wind")
 
 
-def _design(index, temp: np.ndarray, ghi: np.ndarray, wind: np.ndarray, knots: np.ndarray, tz: str) -> np.ndarray:
+def _sp_series(hours: pd.DataFrame, mode: str) -> tuple[np.ndarray | None, str | None]:
+    """Indoor temperature if available, else mode setpoint (heat_sp / cool_sp)."""
+    sp_col = "heat_sp" if mode == "heat" else "cool_sp"
+    for name in ("indoor_temp", sp_col):
+        if name in hours.columns:
+            s = pd.to_numeric(hours[name], errors="coerce").to_numpy(dtype="float64", na_value=np.nan)
+            if np.isfinite(s).mean() >= 0.8 and np.isfinite(s).any():
+                return s, name
+    return None, None
+
+
+def _effective_temp(hours: pd.DataFrame, mode: str, sp_ref: float | None = None, sp_source: str | None = None) -> tuple[np.ndarray, float, str | None]:
+    """Effective outdoor temperature ``T_eff = T_out - (T_in - T_ref)`` (M9)."""
+    temp, _, _ = _arrays(hours)
+    if sp_source is not None and sp_source in hours.columns:
+        s = pd.to_numeric(hours[sp_source], errors="coerce").to_numpy(dtype="float64", na_value=np.nan)
+        ref = float(np.nanmedian(s)) if sp_ref is None else float(sp_ref)
+        t_in = np.where(np.isfinite(s), s, ref)
+        return temp - (t_in - ref), ref, sp_source
+    if sp_source is None:
+        s, src = _sp_series(hours, mode)
+        if s is not None and src is not None:
+            ref = float(np.nanmedian(s))
+            t_in = np.where(np.isfinite(s), s, ref)
+            return temp - (t_in - ref), ref, src
+    return temp, 0.0, None
+
+
+def _ewm_temp(temp: np.ndarray, index=None) -> np.ndarray:
+    """Exponentially weighted outdoor temperature (tau ~ 8 h) representing thermal mass lag (M9)."""
+    s = pd.Series(temp, index=index)
+    return s.ewm(alpha=_EWM_ALPHA, adjust=False, ignore_na=True).mean().to_numpy(dtype="float64")
+
+
+def _clip_to_ranges(arr: np.ndarray, ranges: dict, key: str) -> np.ndarray:
+    bounds = ranges.get(key)
+    if bounds and len(bounds) == 2:
+        return np.clip(arr, float(bounds[0]), float(bounds[1]))
+    return arr
+
+
+def _design(
+    index,
+    temp: np.ndarray,
+    ghi: np.ndarray,
+    wind: np.ndarray,
+    knots: np.ndarray,
+    tz: str,
+    temp_ewm: np.ndarray | None = None,
+) -> np.ndarray:
     local = pd.DatetimeIndex(index).tz_convert(tz)
     bins = local.hour.to_numpy() + 24 * (local.day_of_week.to_numpy() >= 5).astype(int)
     n = len(local)
-    X = np.zeros((n, N_BINS + 1 + len(knots) + 2))
+    # 48 time-of-week bins + linear T + hinge knots + ghi + wind*HDD65 + EWMA thermal-lag T
+    X = np.zeros((n, N_BINS + 1 + len(knots) + 3))
     X[np.arange(n), bins] = 1.0
     t = np.nan_to_num(temp)
     X[:, N_BINS] = t
     for k, knot in enumerate(knots):
         X[:, N_BINS + 1 + k] = np.maximum(0.0, t - knot)
-    X[:, -2] = np.nan_to_num(ghi)
-    X[:, -1] = np.nan_to_num(wind) * np.maximum(0.0, 65.0 - t)
+    X[:, -3] = np.nan_to_num(ghi)
+    X[:, -2] = np.nan_to_num(wind) * np.maximum(0.0, 65.0 - t)
+    ewm = _ewm_temp(t, index=index) if temp_ewm is None else np.nan_to_num(temp_ewm, nan=t)
+    X[:, -1] = ewm - t  # thermal-mass lag delta (orthogonalized against instantaneous T)
     return X
 
 
@@ -136,14 +195,27 @@ def _valid_mask(hours: pd.DataFrame, mode: str) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------------- fit and predict
-def _solve(hours: pd.DataFrame, tz: str, knots: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, int, np.ndarray]:
-    temp, ghi, wind = _arrays(hours)
+def _solve(
+    hours: pd.DataFrame,
+    tz: str,
+    knots: np.ndarray | None,
+    mode: str = "heat",
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray, float, str | None, dict]:
+    temp_raw, ghi, wind = _arrays(hours)
+    temp_eff, sp_ref, sp_source = _effective_temp(hours, mode)
+    temp_ewm = _ewm_temp(temp_eff, index=hours.index)
     if knots is None:
-        knots = np.quantile(temp, np.arange(1, N_SEGMENTS) / N_SEGMENTS)
-    X = _design(hours.index, temp, ghi, wind, knots, tz)
+        knots = np.quantile(temp_eff, np.arange(1, N_SEGMENTS) / N_SEGMENTS)
+    X = _design(hours.index, temp_eff, ghi, wind, knots, tz, temp_ewm=temp_ewm)
     y = hours["run_frac"].to_numpy(dtype="float64") * 60.0
     coef, _, rank, _ = np.linalg.lstsq(X, y, rcond=None)
-    return coef, knots, int(rank), y - X @ coef
+    ranges = {
+        "temp": [float(np.nanmin(temp_eff)), float(np.nanmax(temp_eff))],
+        "ghi": [float(np.nanmin(ghi)), float(np.nanmax(ghi))],
+        "wind": [float(np.nanmin(wind)), float(np.nanmax(wind))],
+        "temp_ewm": [float(np.nanmin(temp_ewm)), float(np.nanmax(temp_ewm))],
+    }
+    return coef, knots, int(rank), y - X @ coef, sp_ref, sp_source, ranges
 
 
 def fit(hours: pd.DataFrame, mode: str, tz: str = DEFAULT_TZ, only_days=None, robust: bool = True) -> TowtModel:
@@ -157,7 +229,7 @@ def fit(hours: pd.DataFrame, mode: str, tz: str = DEFAULT_TZ, only_days=None, ro
     train = hours[use]
     if len(train) < MIN_FIT_HOURS:
         raise ValueError(f"only {len(train)} usable hours; need at least {MIN_FIT_HOURS}")
-    coef, knots, rank, resid = _solve(train, tz, None)
+    coef, knots, rank, resid, sp_ref, sp_source, ranges = _solve(train, tz, None, mode=mode)
     dropped: list = []
     if robust:
         dates = _local_dates(train.index, tz)
@@ -166,18 +238,31 @@ def fit(hours: pd.DataFrame, mode: str, tz: str = DEFAULT_TZ, only_days=None, ro
         bad = daily.index[np.abs(z) > OUTLIER_Z]
         keep = ~dates.isin(bad)
         if len(bad) and keep.sum() >= max(MIN_FIT_HOURS, 0.75 * len(train)):
-            coef, knots, rank, _ = _solve(train[keep], tz, None)
+            coef, knots, rank, _, sp_ref, sp_source, ranges = _solve(train[keep], tz, None, mode=mode)
             dropped = [d.date().isoformat() for d in bad]
             train = train[keep]
     n_days = int(_local_dates(train.index, tz).nunique())
-    return TowtModel(mode=mode, tz=tz, knots=knots, coef=coef, rank=rank, n_hours=len(train), n_days=n_days, dropped_days=dropped)
+    return TowtModel(
+        mode=mode, tz=tz, knots=knots, coef=coef, rank=rank, n_hours=len(train), n_days=n_days,
+        dropped_days=dropped, sp_ref=sp_ref, sp_source=sp_source, ewm_tau_h=EWM_TAU_H, feature_ranges=ranges,
+    )
 
 
 def predict_hours(model: TowtModel, hours: pd.DataFrame) -> pd.Series:
     """Expected runtime in minutes for every hour of ``hours`` (needs ``temp``, ``ghi``, ``wind``);
-    NaN where an input is missing. Clipped to 0..60 minutes."""
-    temp, ghi, wind = _arrays(hours)
-    X = _design(hours.index, temp, ghi, wind, model.knots, model.tz)
+    NaN where an input is missing. Inputs are clipped to fitted ranges (M9); output clipped to 0..60 minutes."""
+    _, ghi, wind = _arrays(hours)
+    temp_eff, _, _ = _effective_temp(hours, model.mode, sp_ref=model.sp_ref, sp_source=model.sp_source)
+    ranges = model.feature_ranges or {}
+    if ranges:
+        temp_c = _clip_to_ranges(temp_eff, ranges, "temp")
+        ghi_c = _clip_to_ranges(ghi, ranges, "ghi")
+        wind_c = _clip_to_ranges(wind, ranges, "wind")
+        temp_ewm_c = _clip_to_ranges(_ewm_temp(temp_c, index=hours.index), ranges, "temp_ewm")
+    else:
+        temp_c, ghi_c, wind_c = temp_eff, ghi, wind
+        temp_ewm_c = _ewm_temp(temp_c, index=hours.index)
+    X = _design(hours.index, temp_c, ghi_c, wind_c, model.knots, model.tz, temp_ewm=temp_ewm_c)
     pred = np.clip(X @ model.coef, 0.0, 60.0)
     pred[~_features_ok(hours)] = np.nan
     return pd.Series(pred, index=hours.index, name="expected_min")
@@ -323,7 +408,7 @@ def _evaluate_mode(hours: pd.DataFrame, days: pd.DataFrame, tz: str, mode: str) 
     hold_rows = valid[dates.isin(holdout)]
     pred = predict_hours(held, hold_rows)
     y = hold_rows["run_frac"].to_numpy(dtype="float64") * 60.0
-    cv, bias = cv_rmse(y, pred.to_numpy(), held.rank), nmbe(y, pred.to_numpy(), held.rank)
+    cv, bias = cv_rmse(y, pred.to_numpy(), 0), nmbe(y, pred.to_numpy(), 0)
     quality = grade(cv, bias, "hourly")
 
     model = fit(valid, mode, tz, only_days=final_days)

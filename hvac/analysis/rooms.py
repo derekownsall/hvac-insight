@@ -24,13 +24,15 @@ LIMITS = {"heating": (60, 78), "cooling": (70, 85)}
 
 
 def _loss_rate(temp: pd.Series, run: pd.Series, out: pd.Series, tz: str) -> float | None:
-    """Share of the indoor-outdoor difference lost per hour, at night with the heat pump off the whole hour."""
+    """Share of the indoor-outdoor difference lost per hour, at night with the heat pump off the whole hour,
+    the hour before it, and the hour after it."""
     local = temp.index.tz_convert(tz).hour
     after = temp.shift(-1, freq="1h").reindex(temp.index)
+    run_before = run.shift(1, freq="1h").reindex(temp.index)
     run_after = run.shift(-1, freq="1h").reindex(temp.index)
     drop = temp - after
     gap = temp - out.reindex(temp.index)
-    quiet = ((run.reindex(temp.index) == 0) & (run_after == 0) & (gap >= MIN_GAP_OUTSIDE_F) & drop.notna()
+    quiet = ((run_before == 0) & (run.reindex(temp.index) == 0) & (run_after == 0) & (gap >= MIN_GAP_OUTSIDE_F) & drop.notna()
              & ((local >= NIGHT[0]) | (local < NIGHT[1])))
     # totals, not a median: a thermostat reads whole degrees, so most single hours show no change at all
     if quiet.sum() < MIN_COOLING_HOURS:

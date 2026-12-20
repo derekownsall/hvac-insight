@@ -194,3 +194,52 @@ def test_reference_is_saved_only_from_a_good_window(conn, monkeypatch):
     assert humidity.load_reference(conn) == (812.5, None)
     config.set_setting(conn, "air_exchange_ref", "garbage")
     assert humidity.load_reference(conn) == (None, None)
+
+
+def test_air_exchange_refusal_counts_use_unfiltered_series():
+    dates = pd.date_range("2026-12-01", periods=5, freq="D").strftime("%Y-%m-%d")
+    days = pd.DataFrame(
+        {
+            "season": ["heating"] * 5,
+            "excluded_reason": [None] * 5,
+            "out_mean": [35.0, 35.0, 35.0, 35.0, 35.0],
+            "indoor_mean": [68.0, 68.0, 68.0, 68.0, 68.0],
+            "indoor_rh_mean": [45.0, 45.0, np.nan, 45.0, 10.0],
+            "wind_mean": [5.0, np.nan, 5.0, 5.0, 5.0],
+            "dT": [33.0, 33.0, 33.0, 33.0, 33.0],
+        },
+        index=dates,
+    )
+    idx = pd.date_range("2026-12-01", periods=5 * 24, freq="h", tz="UTC")
+    weather = pd.DataFrame({"temp": 35.0, "rh": 60.0, "pressure": 1013.25}, index=idx)
+    res = humidity.air_exchange_index(days, weather, tz="UTC")
+    assert not res.ok
+    assert "1 missing indoor temperature/humidity" in res.refusal
+    assert "1 missing outdoor humidity/wind" in res.refusal
+    assert "1 with moisture difference" in res.refusal
+
+
+def test_pressure_for_elevation_and_dew_point_pressure():
+    from hvac.weather.psychro import pressure_for_elevation
+
+    # At 300 m (~984 ft), standard barometric pressure is ~977.7 hPa.
+    p300 = pressure_for_elevation(300.0)
+    assert p300 == pytest.approx(977.7, abs=0.5)
+    assert pressure_for_elevation(None) == pytest.approx(1013.25)
+    assert pressure_for_elevation(0.0) == pytest.approx(1013.25)
+
+    # Moisture computed at 977 hPa inverted back at 977 hPa recovers original dew point (~60 F).
+    w_gkg = float(humidity.moisture_gkg(60.0, 100.0, pressure_hpa=p300))
+    assert humidity.dew_point_of_moisture(w_gkg, pressure_hpa=p300) == pytest.approx(60.0, abs=0.05)
+
+
+def test_air_exchange_sherman_grimsrud_quadrature_model():
+    days, wx = make_inputs(60, seed=7)
+    res = humidity.air_exchange_index(days, wx)
+    assert res.ok
+    assert res.details["model"] == "dW = 1 / sqrt(a + b*wind_mph^2 + c*dT)"
+    assert res.details["smoothing"] == "3D rolling mean"
+    # Verify raw equals sqrt(a + b*U_ref^2 + c*dT_ref)
+    a, b, c = res.values["a"], res.values["b"], res.values["c"]
+    expected_raw = np.sqrt(a + b * humidity.REF_WIND_MPH**2 + c * humidity.REF_DT_F)
+    assert res.values["raw"] == pytest.approx(expected_raw, rel=1e-6)

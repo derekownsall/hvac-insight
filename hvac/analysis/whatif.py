@@ -130,15 +130,19 @@ class _Year:
         self.period = rc._period_of(self.index, tz)
         self.days = np.asarray(self.index.tz_convert(tz).tz_localize(None).normalize())
 
-    def run(self, fit: rc.RCFit, setpoint: float, mode: str) -> tuple[float, float]:
-        """(run hours over the year, the busiest local day's run hours)."""
+    def run(self, fit: rc.RCFit, setpoint: float, mode: str) -> tuple[float, float, float]:
+        """(run hours over the year, the busiest local day's run hours, unmet degree-hours when saturated)."""
         sp = np.full(len(self.to), float(setpoint))
         start = float(setpoint) - fit.params["c_off"]
         sim = rc.simulate(fit, self.to, self.wind, self.sun, self.period, sp, (start, start), mode, index=self.index, substeps=1,
                           out_w=self.out_w)
         hours = sim.run * rc.DT_H
         daily = pd.Series(hours).groupby(self.days).sum()
-        return float(hours.sum()), float(daily.max())
+        indoor = sim.ti + fit.params["c_off"]
+        saturated = sim.run >= 0.999
+        deficit = np.maximum(0.0, sp - indoor) if mode == "heat" else np.maximum(0.0, indoor - sp)
+        unmet_dh = float(np.sum(deficit[saturated]) * rc.DT_H)
+        return float(hours.sum()), float(daily.max()), unmet_dh
 
 
 def _pct(base: float, new: float) -> float | None:
@@ -185,7 +189,15 @@ def whatif(
 
     values: dict[str, float | None] = {}
     intervals: dict[str, tuple[float, float]] = {}
-    details: dict = {"changes": changes, "setpoints": {"heat_sp": heat_sp, "cool_sp": cool_sp}, "design_temp_f": float(design), "draws": n_draws}
+    details: dict = {
+        "changes": changes,
+        "setpoints": {"heat_sp": heat_sp, "cool_sp": cool_sp},
+        "design_temp_f": float(design),
+        "draws": n_draws,
+        "unit": "runtime_hours",
+    }
+    if any(k in changes for k in ("q0", "q1")):
+        details["energy_note"] = "Scaling heat-pump capacity changes runtime hours, not necessarily energy consumption (kWh)."
 
     def put(key: str, centre: float | None, samples: list[float | None]) -> None:
         values[key] = centre
@@ -200,12 +212,14 @@ def whatif(
         for theta in draws[label]:
             base_d.append(year.run(_apply(fit, theta, {}), sp, mode))
             new_d.append(year.run(_apply(fit, theta, changes), sp, mode))
-        put(f"{label}_hours_base", b[0], [h for h, _ in base_d])
-        put(f"{label}_hours_new", nw[0], [h for h, _ in new_d])
+        put(f"{label}_hours_base", b[0], [x[0] for x in base_d])
+        put(f"{label}_hours_new", nw[0], [x[0] for x in new_d])
         put(f"{label}_change_pct", _pct(b[0], nw[0]), [_pct(x[0], y[0]) for x, y in zip(base_d, new_d)])
+        values[f"{label}_unmet_deg_h_base"] = b[2]
+        values[f"{label}_unmet_deg_h_new"] = nw[2]
         if mode == "cool":
-            put("summer_peak_runtime_base", b[1], [p for _, p in base_d])
-            put("summer_peak_runtime_new", nw[1], [p for _, p in new_d])
+            put("summer_peak_runtime_base", b[1], [x[1] for x in base_d])
+            put("summer_peak_runtime_new", nw[1], [x[1] for x in new_d])
     if fit_cool is None:
         details["cooling_reason"] = "there is no fitted cooling thermal model (rc_cool) yet, so cooling and the summer peak are not simulated"
         for key in ("cooling_hours_base", "cooling_hours_new", "cooling_change_pct", "summer_peak_runtime_base", "summer_peak_runtime_new"):

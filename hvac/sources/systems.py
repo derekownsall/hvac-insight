@@ -37,8 +37,14 @@ async def _read(ctx, system: dict) -> None:
                 from hvac.cloud.client import CieloClient
                 from hvac.collector import Collector
 
-                client = getattr(ctx.collector, "client", None) or CieloClient(ctx.http, config.data_dir() / "session.json")
-                collector = Collector(conn, client, system["device_mac"], record_every_s=POLL_RECORD_S)
+                if getattr(ctx, "cielo_client", None) is None:
+                    ctx.cielo_client = getattr(ctx.collector, "client", None) or CieloClient(ctx.http, config.data_dir() / "session.json")
+
+                class _SharedClient:
+                    def __getattr__(self, name):
+                        return getattr(ctx.cielo_client, name)
+
+                collector = Collector(conn, _SharedClient(), system["device_mac"], record_every_s=POLL_RECORD_S)
                 tg.create_task(collector.run_polling(ctx.stop))
             if system["power_entity"] and api is not None:
                 tg.create_task(ha.HomeAssistantPower(conn, api, {"heat_pump": system["power_entity"]}).run(ctx.stop))
@@ -60,14 +66,18 @@ async def run(ctx) -> None:
     running: dict[tuple, asyncio.Task] = {}
     try:
         while not ctx.stop.is_set():
-            wanted = _wanted(ctx)
+            try:
+                wanted = _wanted(ctx)
+            except Exception:
+                log.warning("could not read heat pump list; keeping current readers", exc_info=True)
+                wanted = {k: None for k in running}
             for key in [k for k in running if k not in wanted or running[k].done()]:
                 task = running.pop(key)
                 if task.done() and not task.cancelled() and task.exception() is not None:
                     log.error("heat pump %s stopped", key[0], exc_info=task.exception())
                 task.cancel()
             for key, system in wanted.items():
-                if key not in running:
+                if key not in running and system is not None:
                     running[key] = asyncio.create_task(_read(ctx, system))
             try:
                 await asyncio.wait_for(ctx.stop.wait(), CHECK_S)

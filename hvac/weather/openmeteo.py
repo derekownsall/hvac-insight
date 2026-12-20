@@ -85,7 +85,10 @@ def to_frame(payload: dict, block: str) -> pd.DataFrame:
     columns = {}
     for api_name, store_name in RENAME.items():
         if api_name in data:
-            columns[store_name] = pd.Series(data[api_name], dtype="object").astype("float64").to_numpy()
+            arr = pd.to_numeric(pd.Series(data[api_name], dtype="object"), errors="coerce").to_numpy(dtype="float64")
+            if len(arr) != len(index):
+                continue
+            columns[store_name] = arr
     return pd.DataFrame(columns, index=index)
 
 

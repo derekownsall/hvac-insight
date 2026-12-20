@@ -84,7 +84,7 @@ thermostat's, on the Now page and the Rooms page.
 - **Home Assistant**: connect it on the Setup page first, then pick a temperature sensor (and humidity, if wanted).
 - **A program sends them**: `POST /api/sensors/reading` with `{"sensor": "den", "temperature": 66.5}` and, if wanted,
   `"unit": "C"`, `"humidity"`, `"time"` (with a zone). The app answers only the computer it runs on unless you have
-  shared it, and it has no login, so think before you do.
+  shared it, so think before you do. If you set a dashboard password, the program must sign in first (see the README).
 - **A CSV file**: a time column, a temperature column and optionally humidity.
 
 Put an outdoor thermometer in full shade. Removing a thermometer keeps its readings.

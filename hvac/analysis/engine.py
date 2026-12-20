@@ -30,6 +30,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -194,7 +195,7 @@ def history(conn: sqlite3.Connection, kind: str, *, rolling_only: bool = False) 
     stamp = lambda v: pd.NaT if v is None else pd.Timestamp(int(v), unit="s", tz="UTC")  # noqa: E731
     if rolling_only:
         rows = [r for r in rows if json.loads(r["metrics_json"] or "{}").get("rolling") is True]
-    return [(stamp(r["window_start"]), stamp(r["window_end"]), _load(r)) for r in rows]
+    return [(stamp(r["window_start"]), stamp(r["window_end"]), _shown(conn, kind, r)) for r in rows]
 
 
 # ---------------------------------------------------------------------------------- inputs
@@ -287,7 +288,7 @@ def unseen_refusal(conn: sqlite3.Connection, kind: str) -> AnalysisResult | None
     return AnalysisResult.refuse(kind, f"there is a heat source the app cannot see ({unseen}), so this would be wrong")
 
 
-_NORMAL_YEAR_HEATING = ("heating_hours", "full_capacity_share", "heating_hours_rc", "heating_extrapolated_share")
+_NORMAL_YEAR_HEATING = ("heating_hours", "runtime_share", "full_capacity_share", "heating_hours_rc", "heating_extrapolated_share")
 
 
 def _shown(conn: sqlite3.Connection, kind: str, row: sqlite3.Row) -> AnalysisResult:
@@ -324,10 +325,11 @@ def day_changed(conn: sqlite3.Connection, date: str) -> None:
     ``excluded_reason`` now, and note the date so the next run recomputes the stored windows that contain it."""
     refresh_exclusion(conn, date)
     with conn:
-        row = conn.execute("SELECT value FROM setting WHERE key = ?", (DIRTY_KEY,)).fetchone()
-        earliest = date if row is None or not row[0] else min(date, row[0])
+        dates = sorted(set(_dirty_dates(conn)) | {date})
+        stored = dates[0] if len(dates) == 1 else json.dumps(dates)
         conn.execute(
-            "INSERT INTO setting(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (DIRTY_KEY, earliest)
+            "INSERT INTO setting(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (DIRTY_KEY, stored),
         )
 
 
@@ -351,9 +353,23 @@ def stale_kinds(conn: sqlite3.Connection) -> set[str]:
     return {str(k) for k in value} if isinstance(value, list) else set()
 
 
-def _dirty_from(conn: sqlite3.Connection) -> str | None:
+def _dirty_dates(conn: sqlite3.Connection) -> list[str]:
     row = conn.execute("SELECT value FROM setting WHERE key = ?", (DIRTY_KEY,)).fetchone()
-    return row[0] if row is not None and row[0] else None
+    if row is None or not row[0]:
+        return []
+    raw = row[0]
+    if raw.startswith("["):
+        try:
+            vals = json.loads(raw)
+            return sorted({str(v) for v in vals if v}) if isinstance(vals, list) else []
+        except ValueError:
+            return []
+    return [raw]
+
+
+def _dirty_from(conn: sqlite3.Connection) -> str | None:
+    dates = _dirty_dates(conn)
+    return dates[0] if dates else None
 
 
 def _record_run(conn: sqlite3.Connection, info: dict) -> None:
@@ -377,14 +393,18 @@ def last_run(conn: sqlite3.Connection) -> dict | None:
     return out if isinstance(out, dict) else None
 
 
-def _contains_day(dirty: str | None, ws: pd.Timestamp, we: pd.Timestamp, tzname: str) -> bool:
-    if dirty is None:
+def _contains_day(dirty: str | list[str] | None, ws: pd.Timestamp, we: pd.Timestamp, tzname: str) -> bool:
+    if not dirty:
         return False
-    try:
-        a, b = local_day_bounds(pd.Timestamp(dirty).date(), tzname)
-    except ValueError:
-        return True
-    return bool(ws < b and we > a)
+    dates = [dirty] if isinstance(dirty, str) else dirty
+    for d in dates:
+        try:
+            a, b = local_day_bounds(pd.Timestamp(d).date(), tzname)
+        except ValueError:
+            return True
+        if ws < b and we > a:
+            return True
+    return False
 
 
 def _set_flag(conn: sqlite3.Connection, key: str, on: bool) -> None:
@@ -407,6 +427,20 @@ def _drop_future_results(conn: sqlite3.Connection, now: pd.Timestamp, tz: ZoneIn
         conn.execute("DELETE FROM day WHERE date > ?", ((last.tz_convert(tz).date() + timedelta(days=1)).isoformat(),))
 
 
+_ANALYSIS_LOCKS_GUARD = threading.Lock()
+_ANALYSIS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _analysis_lock(conn: sqlite3.Connection) -> threading.Lock:
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    key = path if path else f":mem:{id(conn)}"
+    with _ANALYSIS_LOCKS_GUARD:
+        lock = _ANALYSIS_LOCKS.get(key)
+        if lock is None:
+            lock = _ANALYSIS_LOCKS[key] = threading.Lock()
+        return lock
+
+
 def run_nightly(
     conn: sqlite3.Connection, now: datetime, rebuild: bool = False, should_stop: Callable[[], bool] | None = None
 ) -> dict[str, AnalysisResult]:
@@ -417,6 +451,13 @@ def run_nightly(
     rolling windows are recomputed. A failure while refreshing the derived tables or while building a
     window's input does not stop the run (see the module note); it is recorded for the Health page.
     ``should_stop`` is polled between windows: when it returns True the run ends early (the app is shutting down)."""
+    with _analysis_lock(conn):
+        return _run_nightly_locked(conn, now, rebuild=rebuild, should_stop=should_stop)
+
+
+def _run_nightly_locked(
+    conn: sqlite3.Connection, now: datetime, rebuild: bool = False, should_stop: Callable[[], bool] | None = None
+) -> dict[str, AnalysisResult]:
     stopping = should_stop or (lambda: False)
     now_ts = as_utc_ts(now)
     settings = _settings(conn)
@@ -428,7 +469,7 @@ def run_nightly(
     _drop_future_results(conn, now_ts, tz)
     first = _ts(conn.execute("SELECT MIN(ts) FROM sample").fetchone()[0])
     info: dict = {"at": int(datetime.now(timezone.utc).timestamp()), "error": None, "input_errors": []}
-    dirty = _dirty_from(conn)
+    dirty = _dirty_dates(conn)
     stale_raw = conn.execute("SELECT value FROM setting WHERE key = ?", (STALE_KINDS_KEY,)).fetchone()
     stale_set = stale_kinds(conn)
     if first is not None:
@@ -491,13 +532,14 @@ def run_nightly(
                 if (rebuild or stale or done is None) and we - rws >= pd.Timedelta(days=MIN_ROLLING_DAYS):
                     run(kind, rws, we, rb, True)
                 we_date += timedelta(days=spec.rolling_step_days)
-    if dirty is not None and _dirty_from(conn) == dirty:  # a tag changed during the run keeps its mark for the next one
-        with conn:
-            conn.execute("DELETE FROM setting WHERE key = ?", (DIRTY_KEY,))
-    now_raw = conn.execute("SELECT value FROM setting WHERE key = ?", (STALE_KINDS_KEY,)).fetchone()
-    if stale_raw is not None and now_raw is not None and now_raw[0] == stale_raw[0]:  # changed during the run: keep it
-        with conn:
-            conn.execute("DELETE FROM setting WHERE key = ?", (STALE_KINDS_KEY,))
+    if not stopping():
+        if dirty and _dirty_dates(conn) == dirty:  # a tag changed during the run keeps its mark for the next one
+            with conn:
+                conn.execute("DELETE FROM setting WHERE key = ?", (DIRTY_KEY,))
+        now_raw = conn.execute("SELECT value FROM setting WHERE key = ?", (STALE_KINDS_KEY,)).fetchone()
+        if stale_raw is not None and now_raw is not None and now_raw[0] == stale_raw[0]:  # changed during the run: keep it
+            with conn:
+                conn.execute("DELETE FROM setting WHERE key = ?", (STALE_KINDS_KEY,))
     info["input_errors"] = sorted(set(info["input_errors"]))
     _record_run(conn, info)
     if not stopping():
@@ -592,8 +634,8 @@ async def analysis_job(ctx) -> None:
 
 
 # ---------------------------------------------------------------------------------- built-in analyses
-register_analysis("cp_heat", lambda inp: fit_heating(inp.days), window_days=60, rolling_step_days=30)
-register_analysis("cp_cool", lambda inp: fit_cooling(inp.days), window_days=60, rolling_step_days=30)
+register_analysis("cp_heat", lambda inp: fit_heating(inp.days, hours=inp.hours, tz=inp.settings.get("tz") or "America/New_York"), window_days=60, rolling_step_days=30)
+register_analysis("cp_cool", lambda inp: fit_cooling(inp.days, hours=inp.hours, tz=inp.settings.get("tz") or "America/New_York"), window_days=60, rolling_step_days=30)
 register_analysis("cp_5p", lambda inp: fit_5p(inp.days), window_days=365)
 register_analysis(humidity.AIR_EXCHANGE, humidity.run_air_exchange, window_days=60, rolling_step_days=30)
 register_analysis(humidity.MOISTURE_SUMMER, humidity.run_moisture_summer)

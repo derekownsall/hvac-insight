@@ -56,12 +56,13 @@ class LookupBusy(LookupFailed):
 def _wait_turn(host: str) -> None:
     """At most one request a second per service (the Nominatim usage policy, applied to all three)."""
     with _lock:
+        now = _clock()
         last = _last.get(host)
-        if last is not None:
-            wait = MIN_INTERVAL_S - (_clock() - last)
-            if wait > 0:
-                _sleep(wait)
-        _last[host] = _clock()
+        target = now if last is None else max(now, last + MIN_INTERVAL_S)
+        wait = target - now
+        _last[host] = target
+    if wait > 0:
+        _sleep(wait)
 
 
 def _client() -> httpx.Client:
@@ -83,6 +84,8 @@ def _request(service: str, method: str, url: str, **kwargs):
         raise LookupBusy(f"Could not reach {service}. Check the internet connection and try again.") from None
     if response.status_code == 429 or response.status_code >= 500:
         raise LookupBusy(f"{service} is busy right now. Try again in a minute.")
+    if 300 <= response.status_code < 400:
+        raise LookupFailed(f"{service} answered with a redirect (HTTP {response.status_code}).")
     try:
         payload = response.json()
     except ValueError:

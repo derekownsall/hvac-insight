@@ -306,9 +306,21 @@ def test_daily_values_and_season():
 
 def test_season_when_idle_depends_on_outdoor_temperature():
     day = T(2027, 1, 4)
-    s = samples_from([(day, 0, None)], known_until=day + pd.Timedelta(days=1))
+    # Under H5, explicit heat mode stays heating; auto mode falls back to outdoor temperature when idle
+    s = samples_from([(day, 0, None)], known_until=day + pd.Timedelta(days=1), mode=3)
     assert build(s, wx=constant_weather(day, 24, temp=40.0)).iloc[0]["season"] == "heating"
     assert build(s, wx=constant_weather(day, 24, temp=75.0)).iloc[0]["season"] == "cooling"
+
+
+def test_mode_off_day_excluded_and_min_weather_hours():
+    day = T(2027, 1, 4)
+    s_off = samples_from([(day, 0, None)], known_until=day + pd.Timedelta(days=1), mode=0)
+    wx_short = constant_weather(day, 10, temp=55.0)
+    row = build(s_off, wx=wx_short).iloc[0]
+    assert row["season"] == "off"
+    assert row["excluded_reason"] == "mode_off"
+    assert np.isnan(row["out_mean"])
+    assert row["out_weather_hours"] == 9.0
 
 
 def test_no_samples_gives_an_empty_frame():

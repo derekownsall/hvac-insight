@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -41,6 +42,28 @@ class AuthError(CloudError):
     """Sign-in or token refresh was rejected; the user must run `login` again."""
 
 
+_SECRET_FIELD = re.compile(
+    r"""((?:token|password|authorization|secret|session_?id|api[-_]?key)["']?\s*[:=]\s*["']?(?:Bearer\s+)?)"""
+    r"""[^\s"',&;}<>]+""", re.IGNORECASE)
+_LONG_RUN = re.compile(r"[A-Za-z0-9_\-+/=.]{24,}")
+
+
+def redact(text: str) -> str:
+    """Take out anything that could be a token before an error text is logged or shown: the value of a field named
+    like a secret, and any long unbroken run with a digit in it."""
+    text = _SECRET_FIELD.sub(r"\1[removed]", text)
+    return _LONG_RUN.sub(lambda m: "[removed]" if any(c.isdigit() for c in m[0]) else m[0], text)
+
+
+async def _read_text(r, limit: int = 2 * 1024 * 1024) -> str:
+    if hasattr(r, "content") and hasattr(r.content, "read"):
+        raw = await r.content.read(limit + 1)
+        if len(raw) > limit:
+            raise CloudError("cloud reply was too large")
+        return raw.decode("utf-8", errors="replace")
+    return await r.text()
+
+
 def _parse(text: str) -> dict:
     try:
         data = json.loads(text)
@@ -63,8 +86,13 @@ def _check_auth_reply(what: str, status: int, data: dict) -> None:
 
 
 async def ping(ws) -> None:
-    """Keep-alive for the websocket: the only frame this app ever sends."""
+    """Keep-alive for the websocket: the only message this app ever sends."""
     await ws.send_str("ping")
+
+
+async def pong(ws, data: bytes) -> None:
+    """Answer a websocket protocol ping. A transport frame: nothing in it reaches the thermostat."""
+    await ws.pong(data)
 
 
 class CieloClient:
@@ -105,9 +133,24 @@ class CieloClient:
         return True
 
     def _save(self) -> None:
-        tmp = self.file.with_name(self.file.name + ".tmp")
-        tmp.write_text(json.dumps(self.s, indent=2), encoding="utf-8")
-        os.replace(tmp, self.file)
+        import tempfile
+
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=self.file.parent, prefix=self.file.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(self.s, indent=2))
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_name, self.file)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         self._stamp = self._file_stamp()
 
     def _block(self) -> None:
@@ -177,10 +220,10 @@ class CieloClient:
             async with self.http.post(
                 f"{API}/user/smarthvac/login/1", json=body, headers=self._ios_headers()
             ) as r:
-                text = await r.text()
+                text = await _read_text(r)
                 status = r.status
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            raise CloudError(f"login failed: {exc!r}") from exc
+            raise CloudError(f"login failed: {redact(repr(exc))}") from exc
         data = _parse(text)
         _check_auth_reply("login failed", status, data)
         try:
@@ -223,10 +266,10 @@ class CieloClient:
                 json={"refreshToken": self.s["refresh_token"]},
                 headers=self._ios_headers(auth=True),
             ) as r:
-                text = await r.text()
+                text = await _read_text(r)
                 status = r.status
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            raise CloudError(f"token refresh failed: {exc!r}") from exc
+            raise CloudError(f"token refresh failed: {redact(repr(exc))}") from exc
         data = _parse(text)
         _check_auth_reply("token refresh failed", status, data)
         try:
@@ -249,18 +292,18 @@ class CieloClient:
             token = self.s["access_token"]
             try:
                 async with self.http.get(URL(url, encoded=True), headers=self._web_headers()) as r:
-                    text = await r.text()
+                    text = await _read_text(r)
                     status = r.status
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                raise CloudError(f"GET {url} failed: {exc!r}") from exc
-            if status in (401, 403) and attempt == 0:
+                raise CloudError(f"GET {url} failed: {redact(repr(exc))}") from exc
+            if status in (401, 403, 498) and attempt == 0:  # 498: token expired or invalid
                 await self.refresh(seen_token=token)
                 continue
             if status in (401, 403):
                 self._block()
                 raise AuthError(f"GET {url} unauthorized after refresh")
             if status != 200:
-                raise CloudError(f"GET {url} -> HTTP {status}: {text[:300]}")
+                raise CloudError(f"GET {url} -> HTTP {status}: {redact(text)[:300]}")
             try:
                 return json.loads(text)
             except ValueError as exc:
@@ -272,15 +315,20 @@ class CieloClient:
 
     async def ws_connect(self) -> aiohttp.ClientWebSocketResponse:
         await self.ensure_fresh()  # a token that is due was just refreshed, so a 401 here is a real rejection
-        try:
-            return await self._ws_connect()
-        except aiohttp.WSServerHandshakeError as exc:
-            if exc.status in (401, 403):
-                self._block()
-                raise AuthError(f"websocket rejected: HTTP {exc.status}; run `python -m hvac login` again") from exc
-            raise CloudError(f"websocket handshake failed: HTTP {exc.status}") from exc
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
-            raise CloudError(f"websocket connect failed: {exc!r}") from exc
+        for attempt in range(2):
+            token = self.s["access_token"]
+            try:
+                return await self._ws_connect()
+            except aiohttp.WSServerHandshakeError as exc:
+                if exc.status == 498 and attempt == 0:  # token expired or invalid: a new one, then one more try
+                    await self.refresh(seen_token=token)
+                    continue
+                if exc.status in (401, 403):
+                    self._block()
+                    raise AuthError(f"websocket rejected: HTTP {exc.status}; run `python -m hvac login` again") from exc
+                raise CloudError(f"websocket handshake failed: HTTP {exc.status}") from exc
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                raise CloudError(f"websocket connect failed: {redact(repr(exc))}") from exc
 
     async def _ws_connect(self) -> aiohttp.ClientWebSocketResponse:
         return await self.http.ws_connect(

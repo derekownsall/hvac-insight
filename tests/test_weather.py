@@ -149,7 +149,7 @@ def test_wall_irradiance_sanity():
     assert 25 < out["sun_elevation"] < 35 and abs(out["sun_azimuth"] - 180) < 6
     assert out["wall_s"] > out["wall_e"]
     assert out["wall_s"] > out["wall_w"]
-    assert out["wall_n"] < 0.5 * 100 + 0.2 * 450 * 0.5 + 1
+    assert out["wall_n"] < 0.6 * 100 + 0.2 * 450 * 0.5   # no beam: sky (with the Perez horizon band) and ground
     assert out["wall_n"] > 0  # sky diffuse + ground reflection
 
 

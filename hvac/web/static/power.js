@@ -88,6 +88,20 @@
       j.bins.map(b => [b.from_f + ' to ' + (b.from_f + 5), label[b.mode], num(b.watts, 0), b.hours]))));
   }
 
+  function expected(j) {
+    const box = $('pw-expected'), x = j.expected;
+    if (!x || !x.ok) { box.append(h('p', { class: 'waiting' }, x ? x.message : 'No estimate yet.')); return; }
+    const span = r => Math.round(r.high) > Math.round(r.low) ? num(r.low, 0) + ' to ' + num(r.high, 0) : num(r.full, 0);
+    if (x.now) box.append(h('p', { class: 'answer' }, 'Estimate at ' + num(x.now.temp, 0) + ' °F, the latest outdoor temperature: ', h('span', { class: 'num' }, span(x.now)), h('span', { class: 'unit' }, 'W'), ' while heating.'));
+    if (!x.measured) box.append(h('p', { class: 'waiting' }, 'No heating has been measured long enough to compare yet.'));
+    else if (x.above) box.append(h('p', { class: 'status-caution' }, 'At some temperatures it drew more than the estimate for its highest speed. Worth a look (filter, outdoor coil) or a word with a technician; it is not a diagnosis.'));
+    else box.append(h('p', { class: 'status-ok' }, 'It has not drawn more than the estimate suggests.'));
+    box.append(table('Estimate from the certified ratings beside measured watts, heating', ['Outdoor °F', 'Estimate, W', 'Estimate at full output, W', 'Measured while running, W', 'Measured in non-stop hours, W', 'Above estimate?'],
+      x.rows.map(r => [r.from_f == null ? String(r.at_f) : r.from_f + ' to ' + (r.from_f + 5), span(r), num(r.full, 0),
+        r.watts == null ? '–' : num(r.watts, 0) + ' (' + r.hours + ' h)', r.hard_watts == null ? '–' : num(r.hard_watts, 0) + ' (' + r.hard_hours + ' h)', r.watts == null ? '–' : r.above ? 'Yes' : 'No'])));
+    if (x.measured && !x.includes_fan) box.append(h('p', { class: 'details' }, 'The estimate includes the indoor fan; your monitor measures only the heat pump circuit, so the measured figures read a little low against it.'));
+  }
+
   function load(j) {
     const box = $('pw-load'), l = j.load;
     if (!l || !l.ok) { waiting(box, l ? l.message : 'no power readings yet'); return; }
@@ -151,7 +165,7 @@
     if (!r.ok) throw new Error('the power readings could not be read (HTTP ' + r.status + ')');
     const j = await r.json();
     if (!j.monitor) { window.location.reload(); return; }
-    answer(j); days(j); months(j); temperature(j); load(j); baseline(j); rising(j); idle(j);
+    answer(j); days(j); months(j); temperature(j); expected(j); load(j); baseline(j); rising(j); idle(j);
   }
   window.addEventListener('load', () => main().catch(err => {
     $('pw-status').replaceChildren(h('p', { class: 'status-problem' }, 'This page could not load: ' + err.message + '. Reload the page to try again.'));

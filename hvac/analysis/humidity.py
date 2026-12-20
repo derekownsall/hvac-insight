@@ -1,21 +1,22 @@
 """Humidity analyses (spec 6.9): winter air-exchange index, summer moisture, comfort hours.
 
 Air-exchange index (kind ``air_exchange``). In steady state indoor moisture generation G is carried
-out by air exchange, so ``W_in - W_out = G / exchange``, i.e. ``1/dW`` is proportional to the air
-exchange when G is constant. On heating days colder than 45 F with ``dW > 0.0005`` kg/kg the model
-``1/dW = a + b*wind_mph + c*sqrt(dT)`` is fitted by OLS with HAC standard errors (wind and stack
-effect drive the exchange). The index is the predicted ``1/dW`` at 5 mph and 35 F indoor-outdoor
-difference, scaled so that the reference window (the first one graded A or B, stored in the ``air_exchange_ref``
-setting as JSON ``{"raw", "se"}``) reads 100: a tighter house shows an index below 100. It is relative: it assumes
-the moisture generation is similar across windows (people, cooking and showers vary), so only a clear change counts.
-The index interval carries both windows' uncertainty (delta method on 100 * raw / ref, the two windows taken as
-independent): the reference is itself an estimate, uncertain by a similar few percent, so scaling only this
-window's interval made a change look clearer than it is. A reference saved before its standard error was kept
-gives no index interval (``details["interval_note"]`` says why).
+out by air exchange, so ``W_in - W_out = G / exchange``. Using the Sherman-Grimsrud infiltration form
+(wind and stack combined in quadrature), the model ``dW = 1 / sqrt(a + b*wind_mph^2 + c*dT)`` is fitted
+directly on ``dW`` by bounded nonlinear least squares (avoiding the ``1/dW`` error-amplification bias of
+±3% RH sensor noise). Daily series are smoothed with 3-day rolling means to account for indoor moisture
+buffering (gypsum, wood, furnishings). The index is the predicted ``1/dW = sqrt(a + b*U^2 + c*dT)`` at
+5 mph and 35 F indoor-outdoor difference, scaled so that the reference window (the first one graded A
+or B, stored in the ``air_exchange_ref`` setting as JSON ``{"raw", "se"}``) reads 100: a tighter house
+shows an index below 100. It is relative: it assumes moisture generation is similar across windows
+(people, cooking and showers vary), so only a clear change counts. The index interval carries both
+windows' uncertainty (delta method on 100 * raw / ref, the two windows taken as independent). A reference
+saved before its standard error was kept gives no index interval (``details["interval_note"]`` says why).
 
-Daily W values use the daily mean temperature and RH (not the mean of hourly W), a small, documented
-approximation: ``days`` carries no outdoor humidity, so outdoor W comes from the hourly weather,
-averaged over each local day (days with fewer than 18 valid hours are skipped).
+Indoor and outdoor W are computed with the same site pressure (using barometric pressure from the
+optional ``elevation_m`` setting when hourly ``pressure`` is missing). Outdoor W is the local-day mean
+of hourly outdoor W (days with fewer than 18 valid hours are skipped); indoor W uses daily mean indoor
+temperature and RH from ``days``.
 
 Summer moisture (kind ``moisture_summer``) is descriptive: indoor vs outdoor W on cooling days and the
 share of cooling runtime hours with indoor RH above 60 percent. Its grade only reflects how many days
@@ -28,12 +29,19 @@ import math
 
 import numpy as np
 import pandas as pd
+from scipy import optimize as spo
 from scipy import stats as sps
 
 from hvac import config
 from hvac.analysis.frames import as_utc_ts, state_on_grid
-from hvac.analysis.stats import AnalysisResult, cv_rmse, grade, nmbe, ols_hac
-from hvac.weather.psychro import STANDARD_PRESSURE_HPA, dew_point_f, humidity_ratio, sat_vapor_pressure_pa
+from hvac.analysis.stats import AnalysisResult, cv_rmse, grade, nmbe
+from hvac.weather.psychro import (
+    STANDARD_PRESSURE_HPA,
+    dew_point_f,
+    humidity_ratio,
+    pressure_for_elevation,
+    sat_vapor_pressure_pa,
+)
 
 AIR_EXCHANGE = "air_exchange"
 MOISTURE_SUMMER = "moisture_summer"
@@ -51,18 +59,29 @@ CI_LEVEL = 0.90
 DEFAULT_TZ = "America/New_York"
 
 
-def moisture_gkg(temp_f, rh_pct, pressure_hpa=None) -> np.ndarray:
-    """Outdoor moisture as grams of water per kg of dry air, from weather arrays; an unknown pressure counts as
-    standard, an unknown temperature or humidity gives NaN."""
-    p = STANDARD_PRESSURE_HPA if pressure_hpa is None else np.asarray(pressure_hpa, dtype="float64")
-    p = np.where(np.isfinite(p), p, STANDARD_PRESSURE_HPA)
+def _site_pressure_hpa(settings: dict | None = None, conn=None) -> float:
+    """Barometric fallback pressure (hPa) from the optional ``elevation_m`` setting."""
+    raw = None
+    if settings and settings.get("elevation_m") not in (None, ""):
+        raw = settings.get("elevation_m")
+    elif conn is not None:
+        raw = config.get_float(conn, "elevation_m")
+    return pressure_for_elevation(raw)
+
+
+def moisture_gkg(temp_f, rh_pct, pressure_hpa=None, fallback_pressure_hpa: float = STANDARD_PRESSURE_HPA) -> np.ndarray:
+    """Outdoor moisture as grams of water per kg of dry air, from weather arrays; an unknown pressure uses
+    ``fallback_pressure_hpa`` (barometric site pressure when elevation is known, else standard)."""
+    p = fallback_pressure_hpa if pressure_hpa is None else np.asarray(pressure_hpa, dtype="float64")
+    p = np.where(np.isfinite(p), p, fallback_pressure_hpa)
     return 1000.0 * np.asarray(humidity_ratio(np.asarray(temp_f, dtype="float64"), np.asarray(rh_pct, dtype="float64"), p), dtype="float64")
 
 
-def dew_point_of_moisture(w_gkg: float) -> float:
-    """Dew point (F) of air holding ``w_gkg`` g/kg at standard pressure: the temperature at which that is 100% RH."""
+def dew_point_of_moisture(w_gkg: float, pressure_hpa: float = STANDARD_PRESSURE_HPA) -> float:
+    """Dew point (F) of air holding ``w_gkg`` g/kg at ``pressure_hpa``: the temperature at which that is 100% RH."""
     w = float(w_gkg) / 1000.0
-    vapour_pa = 100.0 * STANDARD_PRESSURE_HPA * w / (0.62198 + w)
+    p = float(pressure_hpa) if pressure_hpa is not None and np.isfinite(pressure_hpa) else STANDARD_PRESSURE_HPA
+    vapour_pa = 100.0 * p * w / (0.62198 + w)
     lo, hi = -80.0, 120.0
     for _ in range(50):
         mid = (lo + hi) / 2
@@ -81,13 +100,15 @@ def _day_index(index) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(index).tz_localize(None).normalize() if pd.DatetimeIndex(index).tz is not None else pd.DatetimeIndex(index).normalize()
 
 
-def _outdoor_daily(weather_1h: pd.DataFrame | None, tz: str) -> pd.DataFrame:
+def _outdoor_daily(
+    weather_1h: pd.DataFrame | None, tz: str, fallback_pressure_hpa: float = STANDARD_PRESSURE_HPA
+) -> pd.DataFrame:
     """Per naive local date: outdoor humidity ratio ``w_out`` and mean pressure ``pressure``."""
     empty = pd.DataFrame({"w_out": pd.Series(dtype="float64"), "pressure": pd.Series(dtype="float64")},
                          index=pd.DatetimeIndex([], name="date"))
     if weather_1h is None or len(weather_1h) == 0 or not {"temp", "rh"} <= set(weather_1h.columns):
         return empty
-    p = _col(weather_1h, "pressure").fillna(1013.25)
+    p = _col(weather_1h, "pressure").fillna(fallback_pressure_hpa)
     w = pd.Series(np.asarray(humidity_ratio(_col(weather_1h, "temp").to_numpy(), _col(weather_1h, "rh").to_numpy(), p.to_numpy())),
                   index=weather_1h.index)
     # rows are stamped at the end of their hour: a row at local midnight closes the previous day
@@ -99,10 +120,12 @@ def _outdoor_daily(weather_1h: pd.DataFrame | None, tz: str) -> pd.DataFrame:
     return out
 
 
-def _daily_w(days: pd.DataFrame, outdoor: pd.DataFrame) -> pd.DataFrame:
-    """Indoor and outdoor W per day of ``days`` (aligned on its index)."""
+def _daily_w(
+    days: pd.DataFrame, outdoor: pd.DataFrame, fallback_pressure_hpa: float = STANDARD_PRESSURE_HPA
+) -> pd.DataFrame:
+    """Indoor and outdoor W per day of ``days`` (aligned on its index) at consistent site pressure."""
     idx = _day_index(days.index)
-    pressure = outdoor["pressure"].reindex(idx).fillna(1013.25).to_numpy()
+    pressure = outdoor["pressure"].reindex(idx).fillna(fallback_pressure_hpa).to_numpy()
     w_in = humidity_ratio(_col(days, "indoor_mean").to_numpy(), _col(days, "indoor_rh_mean").to_numpy(), pressure)
     w_out = outdoor["w_out"].reindex(idx).to_numpy()
     return pd.DataFrame({"w_in": np.asarray(w_in, dtype="float64"), "w_out": w_out}, index=days.index)
@@ -115,13 +138,21 @@ def _iso(index) -> tuple[str | None, str | None]:
 
 
 # ---------------------------------------------------------------------------------- air exchange
-def air_exchange_index(days: pd.DataFrame, weather_1h: pd.DataFrame | None, ref: float | None = None, tz: str = DEFAULT_TZ,
-                       ref_se: float | None = None) -> AnalysisResult:
+def air_exchange_index(
+    days: pd.DataFrame,
+    weather_1h: pd.DataFrame | None,
+    ref: float | None = None,
+    tz: str = DEFAULT_TZ,
+    ref_se: float | None = None,
+    fallback_pressure_hpa: float = STANDARD_PRESSURE_HPA,
+) -> AnalysisResult:
     """Relative winter air-exchange index (kind ``air_exchange``); see the module note.
 
-    ``ref`` is the raw ``1/dW`` of the reference window and ``ref_se`` its standard error; without ``ref`` this
-    window is the reference and reads 100. Values: ``index`` (100 = reference), ``raw`` (predicted 1/dW at 5 mph /
-    35 F), ``raw_se``, ``a``, ``b``, ``c``. Refuses with fewer than 21 usable days."""
+    Fits the Sherman-Grimsrud quadrature model ``dW = 1 / sqrt(a + b*wind_mph^2 + c*dT)`` directly on
+    ``dW`` after 3-day rolling smoothing to dampen indoor moisture buffering. ``ref`` is the raw ``1/dW``
+    of the reference window and ``ref_se`` its standard error; without ``ref`` this window is the reference
+    and reads 100. Values: ``index`` (100 = reference), ``raw`` (predicted 1/dW at 5 mph / 35 F),
+    ``raw_se``, ``a``, ``b``, ``c``. Refuses with fewer than 21 usable days."""
     kind = AIR_EXCHANGE
     need = f"the air-exchange index needs at least {MIN_DAYS} heating days colder than {OUT_MEAN_MAX_F:.0f} F with a clear indoor-outdoor moisture difference"
     if len(days) == 0 or "season" not in days.columns:
@@ -131,40 +162,89 @@ def air_exchange_index(days: pd.DataFrame, weather_1h: pd.DataFrame | None, ref:
     n_cold = len(df)
     if n_cold == 0:
         return AnalysisResult.refuse(kind, f"no usable heating day below {OUT_MEAN_MAX_F:.0f} F yet; {need}")
-    w = _daily_w(df, _outdoor_daily(weather_1h, tz))
+    w = _daily_w(df, _outdoor_daily(weather_1h, tz, fallback_pressure_hpa), fallback_pressure_hpa)
     dw = w["w_in"] - w["w_out"]
     wind, dt = _col(df, "wind_mean"), _col(df, "dT")
+    df_all, dw_all, wind_all, dt_all = df, dw, wind, dt
     ok = (dw > MIN_DELTA_W) & wind.notna() & (dt > 0)
     df, dw, wind, dt = df[ok], dw[ok], wind[ok], dt[ok]
     n = len(df)
     if n < MIN_DAYS:
+        no_in_rh = int((_col(df_all, "indoor_rh_mean").isna() | _col(df_all, "indoor_mean").isna()).sum())
+        no_out = int((w["w_out"].isna() | wind_all.isna()).sum())
+        low_dw = int((dw_all.notna() & (dw_all <= MIN_DELTA_W)).sum())
+        nonpos_dt = int((dt_all.notna() & (dt_all <= 0)).sum())
+        reasons = []
+        if no_in_rh:
+            reasons.append(f"{no_in_rh} missing indoor temperature/humidity")
+        if no_out:
+            reasons.append(f"{no_out} missing outdoor humidity/wind")
+        if low_dw:
+            reasons.append(f"{low_dw} with moisture difference ≤ {MIN_DELTA_W} kg/kg")
+        if nonpos_dt:
+            reasons.append(f"{nonpos_dt} with indoor not warmer than outdoor")
+        detail = f" ({', '.join(reasons)})" if reasons else ""
         return AnalysisResult.refuse(
             kind,
-            f"only {n} of {n_cold} cold heating days have the humidity and wind readings the index needs "
-            f"(indoor humidity, outdoor humidity and wind, with a moisture difference above {MIN_DELTA_W} kg/kg); {need}",
+            f"only {n} of {n_cold} cold heating days have the humidity and wind readings the index needs{detail}; {need}",
             n=n,
         )
-    y = (1.0 / dw).to_numpy()
-    sq = np.sqrt(dt.to_numpy())
-    if not (wind.std() > 0 and sq.std() > 0):
+    # 3-day rolling means dampen indoor moisture buffering (gypsum, wood, furnishings).
+    dt_idx = pd.DatetimeIndex(pd.to_datetime(df.index))
+    roll_df = pd.DataFrame(
+        {"dw": dw.to_numpy(), "u2": (wind.to_numpy() ** 2), "dt": dt.to_numpy()},
+        index=dt_idx,
+    ).rolling("3D", min_periods=1).mean()
+    y_dw = roll_df["dw"].to_numpy(dtype="float64")
+    u2 = roll_df["u2"].to_numpy(dtype="float64")
+    dt_arr = roll_df["dt"].to_numpy(dtype="float64")
+    if not (np.std(u2) > 0 and np.std(dt_arr) > 0):
         return AnalysisResult.refuse(kind, f"wind or the indoor-outdoor temperature difference did not vary over these {n} days, so their effects cannot be separated", n=n)
+
+    # Fit on dW directly (scaled to g/kg for numerical conditioning):
+    #   dW_gkg = 1000 / sqrt(a + b * wind^2 + c * dT)
+    y_gkg = 1000.0 * y_dw
     names = ["a", "b", "c"]
-    X = pd.DataFrame({"a": 1.0, "b": wind.to_numpy(), "c": sq})
-    fit = ols_hac(y, X, use_t=True)
-    params = np.asarray(fit.params, dtype=float)
-    x0 = np.array([1.0, REF_WIND_MPH, np.sqrt(REF_DT_F)])
-    raw = float(x0 @ params)
-    if not raw > 0:
+
+    def _resid(theta):
+        q2 = np.maximum(theta[0] + theta[1] * u2 + theta[2] * dt_arr, 1e-6)
+        return 1000.0 / np.sqrt(q2) - y_gkg
+
+    # Initial guess from linear least squares on (1/dW)^2, clipped non-negative.
+    inv_sq = (1.0 / y_dw) ** 2
+    X0 = np.column_stack([np.ones(n), u2, dt_arr])
+    p_init, *_ = np.linalg.lstsq(X0, inv_sq, rcond=None)
+    p_init = np.maximum(p_init, 0.0)
+    if p_init[0] + p_init[1] * REF_WIND_MPH**2 + p_init[2] * REF_DT_F <= 0:
+        p_init = np.array([float(np.median(inv_sq)), 1.0, 1.0], dtype="float64")
+
+    lsq = spo.least_squares(_resid, p_init, bounds=(0.0, np.inf), method="trf")
+    params = np.asarray(lsq.x, dtype="float64")
+    x0 = np.array([1.0, REF_WIND_MPH**2, REF_DT_F], dtype="float64")
+    raw_sq = float(x0 @ params)
+    if not raw_sq > 0:
         return AnalysisResult.refuse(kind, f"the fit predicts no net moisture build-up at 5 mph and 35 F over these {n} days, so no index can be given", n=n)
+    raw = math.sqrt(raw_sq)
     is_ref = not (ref and ref > 0)
     scale = 100.0 / (raw if is_ref else ref)
     index = raw * scale
-    yhat = np.asarray(fit.fittedvalues, dtype=float)
-    cv, bias = cv_rmse(y, yhat, 3), nmbe(y, yhat, 3)
-    ci = np.asarray(fit.conf_int(alpha=1 - CI_LEVEL), dtype=float)
-    intervals = {nm: (float(ci[i, 0]), float(ci[i, 1])) for i, nm in enumerate(names)}
-    raw_se = float(np.asarray(fit.t_test(x0).sd, dtype=float).ravel()[0])
-    t = float(sps.t.ppf(0.5 + CI_LEVEL / 2, max(int(fit.df_resid), 1)))
+
+    yhat_gkg = 1000.0 / np.sqrt(np.maximum(X0 @ params, 1e-6))
+    y_kg = y_dw
+    yhat_kg = yhat_gkg / 1000.0
+    cv, bias = cv_rmse(y_kg, yhat_kg, 3), nmbe(y_kg, yhat_kg, 3)
+
+    dof = max(n - 3, 1)
+    resid_gkg = yhat_gkg - y_gkg
+    s2 = float(np.sum(resid_gkg**2)) / dof
+    jtj = lsq.jac.T @ lsq.jac
+    cov = s2 * np.linalg.pinv(jtj)
+    param_se = np.sqrt(np.maximum(np.diag(cov), 0.0))
+    t = float(sps.t.ppf(0.5 + CI_LEVEL / 2, dof))
+    intervals = {nm: (float(params[i] - t * param_se[i]), float(params[i] + t * param_se[i])) for i, nm in enumerate(names)}
+    grad_raw = x0 / (2.0 * raw)
+    raw_se = float(math.sqrt(max(float(grad_raw @ cov @ grad_raw), 0.0)))
+
     interval_note = None
     if is_ref:
         rel = raw_se / raw  # the reference window itself: only its own uncertainty
@@ -176,12 +256,14 @@ def air_exchange_index(days: pd.DataFrame, weather_1h: pd.DataFrame | None, ref:
     if rel is not None and math.isfinite(rel):
         intervals["index"] = (index * (1 - t * rel), index * (1 + t * rel))
     first, last = _iso(df.index)
-    r2 = 1.0 - float(np.sum((y - yhat) ** 2)) / float(np.sum((y - y.mean()) ** 2))
+    sst = float(np.sum((y_kg - y_kg.mean()) ** 2))
+    r2 = 1.0 - float(np.sum((y_kg - yhat_kg) ** 2)) / sst if sst > 0 else float("nan")
     return AnalysisResult(
         kind=kind, ok=True, n=n, grade=grade(cv, bias, "daily"),
         values={"index": index, "raw": raw, "raw_se": raw_se, **dict(zip(names, map(float, params)))},
         intervals=intervals, metrics={"cv_rmse": cv, "nmbe": bias, "r2": r2},
-        details={"model": "1/dW = a + b*wind_mph + c*sqrt(dT)", "reference_wind_mph": REF_WIND_MPH, "reference_dT_f": REF_DT_F,
+        details={"model": "dW = 1 / sqrt(a + b*wind_mph^2 + c*dT)", "smoothing": "3D rolling mean",
+                 "reference_wind_mph": REF_WIND_MPH, "reference_dT_f": REF_DT_F,
                  "is_reference": is_ref, "ref_raw": raw if is_ref else ref, "ref_se": raw_se if is_ref else ref_se,
                  **({"interval_note": interval_note} if interval_note else {}),
                  "first_day": first, "last_day": last, "days_cold_heating": n_cold,
@@ -200,10 +282,17 @@ def _cooling_hours(samples: pd.DataFrame, dates: pd.DatetimeIndex, tz: str) -> t
     local = grid.index.tz_convert(tz).tz_localize(None).normalize()
     run = grid["run_frac"].where(grid["mode_name"] == "cool", 0.0).fillna(0.0)[local.isin(dates)]
     rh = pd.to_numeric(grid["indoor_rh"], errors="coerce")[local.isin(dates)]
-    return float(run.sum()), float(run[rh > MOULD_RH].sum())
+    known_rh = rh.notna()
+    return float(run[known_rh].sum()), float(run[known_rh & (rh > MOULD_RH)].sum())
 
 
-def summer_moisture(days: pd.DataFrame, samples: pd.DataFrame, weather_1h: pd.DataFrame | None = None, tz: str = DEFAULT_TZ) -> AnalysisResult:
+def summer_moisture(
+    days: pd.DataFrame,
+    samples: pd.DataFrame,
+    weather_1h: pd.DataFrame | None = None,
+    tz: str = DEFAULT_TZ,
+    fallback_pressure_hpa: float = STANDARD_PRESSURE_HPA,
+) -> AnalysisResult:
     """Summer moisture picture (kind ``moisture_summer``): indoor vs outdoor humidity ratio on cooling
     days and the fraction of cooling runtime hours with indoor RH above 60 percent. ``weather_1h``
     supplies the outdoor humidity (without it only the indoor numbers are given). Refuses with fewer
@@ -217,7 +306,7 @@ def summer_moisture(days: pd.DataFrame, samples: pd.DataFrame, weather_1h: pd.Da
     n = len(df)
     if n < MIN_SUMMER_DAYS:
         return AnalysisResult.refuse(kind, f"only {n} usable cooling days so far; {need}", n=n)
-    w = _daily_w(df, _outdoor_daily(weather_1h, tz))
+    w = _daily_w(df, _outdoor_daily(weather_1h, tz, fallback_pressure_hpa), fallback_pressure_hpa)
     w_in, w_out = w["w_in"], w["w_out"]
     both = w_in.notna() & w_out.notna()
     run_h, wet_h = _cooling_hours(samples, _day_index(df.index), tz)
@@ -290,8 +379,9 @@ def run_air_exchange(inp) -> AnalysisResult:
     """Engine wrapper: scales to the saved reference. The first window that grades A or B becomes the reference
     (with its standard error); a window graded lower reads 100 against itself but is not saved."""
     tz = inp.settings.get("tz") or DEFAULT_TZ
+    p0 = _site_pressure_hpa(inp.settings, inp.conn)
     ref, ref_se = load_reference(inp.conn)
-    result = air_exchange_index(inp.days, inp.weather_1h, ref=ref, tz=tz, ref_se=ref_se)
+    result = air_exchange_index(inp.days, inp.weather_1h, ref=ref, tz=tz, ref_se=ref_se, fallback_pressure_hpa=p0)
     if result.ok and ref is None:
         if result.grade in ("A", "B"):
             config.set_setting(inp.conn, REF_SETTING, json.dumps({"raw": result.values["raw"], "se": result.values["raw_se"]}))
@@ -302,4 +392,5 @@ def run_air_exchange(inp) -> AnalysisResult:
 
 
 def run_moisture_summer(inp) -> AnalysisResult:
-    return summer_moisture(inp.days, inp.samples, inp.weather_1h, tz=inp.settings.get("tz") or DEFAULT_TZ)
+    p0 = _site_pressure_hpa(inp.settings, inp.conn)
+    return summer_moisture(inp.days, inp.samples, inp.weather_1h, tz=inp.settings.get("tz") or DEFAULT_TZ, fallback_pressure_hpa=p0)

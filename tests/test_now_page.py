@@ -68,9 +68,78 @@ def test_every_page_is_reachable_from_the_grouped_menu(tmp_path, monkeypatch):
 
 def test_the_now_page_has_the_day_chart_and_says_how_far_along_it_is(tmp_path, monkeypatch):
     c = client(tmp_path, monkeypatch)
-    assert 'id="day-chart"' in c.get("/").text
+    html = c.get("/").text
+    assert 'id="day-chart"' in html
+    assert 'id="nav-status"' in html
+    assert 'class="day-range"' in html
     now = c.get("/api/now").json()
     assert now["heat_progress"] is None   # no analysis has run: nothing to count yet
+    assert "duty_pct" in now["today"] and "cycles" in now["today"]
+    assert now["unlocking"] == [] and now["yesterday_expected"] is None
+
+
+def test_status_endpoint_and_manual_analysis_run(tmp_path, monkeypatch):
+    c = client(tmp_path, monkeypatch)
+    st = c.get("/api/status")
+    assert st.status_code == 200
+    body = st.json()
+    assert {"live", "connected", "ongoing_outage", "silent_s"}.issubset(body.keys())
+
+    missing = c.get("/api/analysis/jobs/no-such-job")
+    assert missing.status_code == 404
+
+    r = c.post("/api/analysis/run")
+    assert r.status_code in (200, 202)
+    job = r.json()
+    assert job["job"] and job["status"] in ("running", "done")
+    import time
+    for _ in range(40):
+        if job["status"] != "running":
+            break
+        time.sleep(0.1)
+        job = c.get(f"/api/analysis/jobs/{job['job']}").json()
+    assert job["status"] == "done" and job["ok"] is True and "fitted" in job and "total" in job
+
+
+def test_yesterday_expected_and_unlocking_soon(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setenv("HVAC_DATA", str(tmp_path))
+    p = tmp_path / "hvac.sqlite3"
+    conn = db.connect(p)
+    fixed_now = datetime(2027, 2, 2, 15, 0, tzinfo=timezone.utc)
+    now_s = int(fixed_now.timestamp())
+    ws, we = now_s - 30 * 86400, now_s
+    with conn:
+        conn.execute(
+            "INSERT INTO model_fit(kind, window_start, window_end, params_json, cov_json, metrics_json, grade, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (
+                "expected", ws, we,
+                json.dumps({"values": {}, "intervals": {}}), "{}",
+                json.dumps({
+                    "ok": True, "n": 30, "refusal": None,
+                    "details": {"days": [{"date": "2027-02-01", "actual": 440.0, "expected": 400.0, "flag": None}]},
+                }),
+                "B", now_s,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO model_fit(kind, window_start, window_end, params_json, cov_json, metrics_json, grade, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (
+                "rc_heat", ws, we,
+                json.dumps({"values": {}, "intervals": {}}), "{}",
+                json.dumps({"ok": False, "n": 7, "refusal": "waiting for indoor temp"}),
+                "insufficient", now_s,
+            ),
+        )
+    conn.close()
+    c = TestClient(webapp.create_app(now=lambda: fixed_now), raise_server_exceptions=False)
+    now = c.get("/api/now").json()
+    assert now["yesterday_expected"] == {
+        "date": "2027-02-01", "actual_min": 440.0, "expected_min": 400.0, "diff_pct": 10.0, "flag": None,
+    }
+    assert any(u["kind"] == "rc_heat" and u["have"] == 7 and u["need"] == 10 for u in now["unlocking"])
 
 
 def test_browsers_check_for_new_page_files(tmp_path, monkeypatch):

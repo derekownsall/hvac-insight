@@ -117,8 +117,8 @@
       animation: false, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 16, bottom: 28 },
       xAxis: { type: 'time' }, yAxis: { type: 'value', scale: true, name: '°F/h' },
       series: [
-        { name: 'low', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, data: rows.map(r => [r.week, r.lo]) },
-        { name: 'interval', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, areaStyle: { opacity: 0.15, color: C.action }, data: rows.map(r => [r.week, r.lo != null && r.hi != null ? r.hi - r.lo : null]) },
+        { name: 'low', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, tooltip: { show: false }, data: rows.map(r => [r.week, r.lo]) },
+        { name: '90% range', type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, tooltip: { valueFormatter: (v, i) => rangeText(rows[i].lo, rows[i].hi) }, areaStyle: { opacity: 0.15, color: C.action }, data: rows.map(r => [r.week, r.lo != null && r.hi != null ? r.hi - r.lo : null]) },
         { name: 'Recovery at ' + s.refOut, type: 'line', data: rows.map(r => [r.week, r.index]), itemStyle: { color: C.action }, lineStyle: { color: C.action },
           markLine: markLines(j.markers), markPoint: { symbol: 'pin', itemStyle: { color: C.problem }, data: alarmPoints(j.alarms, key, at) } },
       ],
@@ -130,14 +130,14 @@
     const box = document.getElementById(s.id + 'capacity'), key = s.series + 'capacity';
     if (!s.data.capacity.length) { waiting(box, j.refusals[key] || 'the thermal model has no fitted window yet'); return; }
     const [[a, aName, aColor], [b, bName, bColor]] = s.temps;
-    const rows = s.data.capacity, band = (k, color) => [
-      { name: k + ' low', type: 'line', stack: k, symbol: 'none', lineStyle: { opacity: 0 }, data: rows.map(r => [r.t, r[k + '_lo']]) },
-      { name: k + ' range', type: 'line', stack: k, symbol: 'none', lineStyle: { opacity: 0 }, areaStyle: { opacity: 0.12, color }, data: rows.map(r => [r.t, r[k + '_lo'] != null && r[k + '_hi'] != null ? r[k + '_hi'] - r[k + '_lo'] : null]) },
+    const rows = s.data.capacity, band = (k, color, label) => [
+      { name: k + ' low', type: 'line', stack: k, symbol: 'none', lineStyle: { opacity: 0 }, tooltip: { show: false }, data: rows.map(r => [r.t, r[k + '_lo']]) },
+      { name: label + ', 90% range', type: 'line', stack: k, symbol: 'none', lineStyle: { opacity: 0 }, tooltip: { valueFormatter: (v, i) => rangeText(rows[i][k + '_lo'], rows[i][k + '_hi']) }, areaStyle: { opacity: 0.12, color }, data: rows.map(r => [r.t, r[k + '_lo'] != null && r[k + '_hi'] != null ? r[k + '_hi'] - r[k + '_lo'] : null]) },
     ];
     chart(box, {
       animation: false, tooltip: { trigger: 'axis' }, legend: { data: [aName, bName], top: 0 }, grid: { left: 52, right: 16, top: 30, bottom: 28 },
       xAxis: { type: 'time' }, yAxis: { type: 'value', scale: true, name: '°F/h' },
-      series: [...band(a, C[aColor]), ...band(b, C[bColor]),
+      series: [...band(a, C[aColor], aName), ...band(b, C[bColor], bName),
         { name: aName, type: 'line', data: rows.map(r => [r.t, r[a]]), itemStyle: { color: C[aColor] }, lineStyle: { color: C[aColor] } },
         { name: bName, type: 'line', data: rows.map(r => [r.t, r[b]]), itemStyle: { color: C[bColor] }, lineStyle: { color: C[bColor] }, markLine: markLines(j.markers) }],
     }, 'Heat-pump ' + s.short + ' output ' + aName.toLowerCase() + ' and ' + bName.toLowerCase() + ' per thermal-model window');
@@ -153,6 +153,14 @@
     if (!c || !c.cycles) { waiting(box, j.refusals[s.series + 'cycles'] || 'no complete ' + s.none + ' cycles yet'); return; }
     box.append(h('p', { class: 'answer' }, span('num', num(c.short_per_day, 1)), ' short cycles a day (under ' + num(c.short_threshold_min, 0) + ' minutes): '
       + c.short_cycles + ' of ' + c.cycles + ' ' + s.short + ' cycles on ' + c.days + ' days. ' + c.long_mild_runs + ' ran over 2 hours with the outdoor temperature ' + s.mild + '.'));
+    const extras = [];
+    if (ok(c.cycles_per_hour)) extras.push(num(c.cycles_per_hour, 2) + ' cycles per run-hour');
+    if (ok(c.share_under_10min)) extras.push(num(c.share_under_10min * 100, 0) + '% under 10 min');
+    if (ok(c.short_off_count)) extras.push(c.short_off_count + ' short off-times (< 5 min)');
+    if (ok(c.run_length_p10_min) && ok(c.run_length_p50_min) && ok(c.run_length_p90_min)) {
+      extras.push('typical run length p10 ' + num(c.run_length_p10_min, 0) + ' / median ' + num(c.run_length_p50_min, 0) + ' / p90 ' + num(c.run_length_p90_min, 0) + ' min');
+    }
+    if (extras.length) box.append(h('p', { class: 'details' }, extras.join(' · ') + '.'));
     const days = Object.entries(c.short_by_day);
     if (days.length > 1 && days.some(([, n]) => n > 0)) {
       chart(box, {
@@ -170,8 +178,9 @@
   function defrost(j) {
     const box = document.getElementById('eq-defrost'), d = j.defrost;
     if (!d || !d.heating_cycles) { waiting(box, j.refusals.cycles || 'no complete heating cycles yet'); return; }
-    box.append(h('p', { class: 'answer' }, span('num', num(d.share_pct, 1)), span('unit', '%'), ' of heating cycles look like defrosting: ' + d.cycles + ' of ' + d.heating_cycles + '.'),
-      h('p', { class: 'details' }, 'A cycle counts when it ran 20 minutes or more, outdoors was 20 to 45 °F and 70% humid or more, and the house cooled by 1 °F or more during the run. A clue, not a measurement.'));
+    const label = d.defrost_possible ? ' possibly show defrosting (low confidence): ' : ' look like defrosting: ';
+    box.append(h('p', { class: 'answer' }, span('num', num(d.share_pct, 1)), span('unit', '%'), ' of heating cycles' + label + d.cycles + ' of ' + d.heating_cycles + '.'),
+      h('p', { class: 'details' }, d.note || 'Detected from a mid-run indoor dip and recovery while estimated outdoor coil temperature is below 32 °F and the dew point. Informational only, not a fault.'));
   }
 
   async function main() {

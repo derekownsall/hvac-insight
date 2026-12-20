@@ -370,7 +370,7 @@ def typical_year():
     idx = pd.date_range("2001-01-01", periods=8760, freq="1h", tz="UTC", name="ts")
     typical = pd.DataFrame(np.nan, index=idx, columns=WEATHER_COLUMNS)
     typical["temp"] = 45.0 + 25.0 * np.sin(2 * np.pi * (np.arange(8760) - 2200) / 8760)
-    typical["wind"], typical["ghi"], typical["snow_depth"] = 6.0, 100.0, 0.0
+    typical["wind"], typical["ghi"], typical["wall_s"], typical["snow_depth"] = 6.0, 100.0, 100.0, 0.0
     return typical
 
 

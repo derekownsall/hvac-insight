@@ -4,7 +4,10 @@
   <h1 class="ask">Is the house leaking less air?</h1>
   <div id="hum-answer" class="answer"><p>Loading.</p></div>
   <div id="hum-trend"></div>
-  <p class="details">Winter indoor moisture is a clue to air leakage: 100 is the first window the app measured, and lower means less air exchange for the same moisture from cooking, showers and people. It assumes those stay similar, so only a clear change counts. Days with data gaps, a configuration change or an accepted tag are left out; days are in {{ tz }}.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Winter indoor moisture is a clue to air leakage: 100 is your starting baseline, and lower means less outdoor air leaking in for the same everyday moisture. Days with data gaps or accepted tags are left out; days are in {{ tz }}.</p>
+    <p class="explain-tech explain-note">Sherman-Grimsrud quadrature moisture balance: ΔW = 1 / √(a + b·v² + c·ΔT), fitted directly on 3-day rolling means (to damp indoor moisture buffering) using bounded nonlinear least squares. Humidity ratios use Open-Meteo surface pressure (or barometric pressure from <code>elevation_m</code>), and saturation vapor pressure over water (WMO/METAR convention).</p>
+  </div>
 </section>
 <section>
   <h2 class="ask">How much moisture does the house add?</h2>

@@ -169,7 +169,7 @@ def typical_year(mean=62.0, swing=22.0):
     idx = pd.date_range("2001-01-01", periods=8760, freq="1h", tz="UTC", name="ts")
     typical = pd.DataFrame(np.nan, index=idx, columns=WEATHER_COLUMNS)
     typical["temp"] = mean + swing * np.sin(2 * np.pi * (np.arange(8760) - 2600) / 8760)
-    typical["wind"], typical["ghi"], typical["snow_depth"] = 6.0, 180.0, 0.0
+    typical["wind"], typical["ghi"], typical["wall_s"], typical["snow_depth"] = 6.0, 180.0, 180.0, 0.0
     typical["rh"], typical["dew_point"], typical["pressure"] = 60.0, typical["temp"] - 12, 1013.0
     return typical
 
@@ -229,7 +229,7 @@ def test_a_raised_setpoint_is_not_counted_as_a_better_house(tmp_path, monkeypatc
     finally:
         c.close()
     assert r.ok, r.refusal
-    assert abs(r.values["savings_pct"]) < 4 and r.values["savings_pct_statistical"] > 10   # only the model knows the setpoint moved
+    assert abs(r.values["savings_pct"]) < 4 and abs(r.values["savings_pct_statistical"]) < 6   # H1: T_eff accounts for setpoint shift too
     lo, hi = r.intervals["savings_pct"]
     assert lo <= 0 <= hi
 

@@ -238,8 +238,19 @@ def _copy_rooms(other: sqlite3.Connection, system_id: int) -> None:
 def _copy_log(other: sqlite3.Connection) -> None:
     """The house log is the home's. Its entries keep their numbers, so a comparison started from one finds it here."""
     other.execute("DELETE FROM main.log_entry WHERE auto = 0 AND id NOT IN (SELECT id FROM home.log_entry WHERE auto = 0)")
-    other.execute("UPDATE main.log_entry SET id = id + 1000000 WHERE auto = 1 "
-                  "AND id IN (SELECT id FROM home.log_entry WHERE auto = 0)")
+    colliding = [r[0] for r in other.execute(
+        "SELECT id FROM main.log_entry WHERE auto = 1 AND id IN (SELECT id FROM home.log_entry WHERE auto = 0)"
+    ).fetchall()]
+    if colliding:
+        # Disable FK checks briefly so attachment.log_entry_id moves in lockstep with log_entry.id
+        other.execute("PRAGMA foreign_keys=OFF")
+        try:
+            for old_id in colliding:
+                new_id = old_id + 1000000
+                other.execute("UPDATE main.log_entry SET id = ? WHERE id = ? AND auto = 1", (new_id, old_id))
+                other.execute("UPDATE main.attachment SET log_entry_id = ? WHERE log_entry_id = ?", (new_id, old_id))
+        finally:
+            other.execute("PRAGMA foreign_keys=ON")
     other.execute("INSERT OR REPLACE INTO main.log_entry(id, date, category, title, details, auto) "
                   "SELECT id, date, category, title, details, auto FROM home.log_entry WHERE auto = 0")
 

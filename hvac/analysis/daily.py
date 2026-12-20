@@ -20,10 +20,14 @@ from hvac.analysis.humidity import moisture_gkg
 COVERAGE_MIN_PCT = 95.0
 SHORT_CYCLE_MIN = 5.0
 HEATING_OUTDOOR_MAX_F = 60.0
+MIN_WEATHER_HOURS = 20
+MINUTES_PER_DAY = 1440.0
 
 DAY_COLUMNS = [
-    "runtime_heat_min", "runtime_cool_min", "duty_heat", "cycles", "cycles_short", "mean_cycle_min",
-    "indoor_mean", "setpoint_mean", "out_mean", "out_min", "out_max", "dT", "wind_mean", "sun_kwh",
+    "runtime_heat_min", "runtime_cool_min", "runtime_heat_norm_min", "runtime_cool_norm_min",
+    "duty_heat", "duty_cool", "cycles", "cycles_short", "mean_cycle_min",
+    "indoor_mean", "setpoint_mean", "out_mean", "out_min", "out_max", "out_weather_hours",
+    "dT", "wind_mean", "sun_kwh",
     "wall_n_kwh", "wall_e_kwh", "wall_s_kwh", "wall_w_kwh", "sunshine_h", "snow_depth_mean",
     "indoor_rh_mean", "coverage_pct", "season", "excluded_reason", "out_w",
 ]
@@ -113,6 +117,10 @@ def build_days(
             mins[k] = ((hi - lo) - (_gap_before(hi, gs[g0:g1], ge[g0:g1]) - _gap_before(lo, gs[g0:g1], ge[g0:g1]))).sum() / 60
         out[name] = mins
     out["duty_heat"] = np.where(known_s > 0, out["runtime_heat_min"] / np.where(known_s > 0, known_s / 60, 1), np.nan)
+    out["duty_cool"] = np.where(known_s > 0, out["runtime_cool_min"] / np.where(known_s > 0, known_s / 60, 1), np.nan)
+    full_cov = out["coverage_pct"] >= COVERAGE_MIN_PCT
+    out["runtime_heat_norm_min"] = np.where(full_cov & out["duty_heat"].notna(), out["duty_heat"] * MINUTES_PER_DAY, np.nan)
+    out["runtime_cool_norm_min"] = np.where(full_cov & out["duty_cool"].notna(), out["duty_cool"] * MINUTES_PER_DAY, np.nan)
 
     # complete cycles by local start day
     if len(cycles):
@@ -138,6 +146,10 @@ def build_days(
     out["indoor_rh_mean"] = agg("indoor_rh", "mean")
     heat_sp, cool_sp = agg("heat_sp", "mean"), agg("cool_sp", "mean")
     out["out_mean"], out["out_min"], out["out_max"] = agg("temp", "mean"), agg("temp", "min"), agg("temp", "max")
+    wx_count = _col(h, "temp").groupby(h_dates).count().reindex(dates).fillna(0).astype("float64")
+    out["out_weather_hours"] = wx_count
+    # Require at least MIN_WEATHER_HOURS hourly readings for a reliable daily mean outdoor temperature
+    out["out_mean"] = out["out_mean"].where(wx_count >= MIN_WEATHER_HOURS, np.nan)
     raw_temp = _col(weather_1h, "temp").dropna() if len(weather_1h) else pd.Series(dtype="float64")
     if len(raw_temp):  # the day's extremes come from the stored readings, not from the two-reading hourly averages
         by_day = raw_temp.groupby(_local_dates(raw_temp.index, tz))
@@ -153,14 +165,36 @@ def build_days(
     out["sunshine_h"] = agg("sunshine_s", "sum", 1 / 3600)
     out["snow_depth_mean"] = agg("snow_depth", "mean")
 
-    heating = (out["runtime_heat_min"] > out["runtime_cool_min"]) | (
-        (out["runtime_heat_min"] == 0) & (out["runtime_cool_min"] == 0) & (out["out_mean"] < HEATING_OUTDOOR_MAX_F)
+    # H5: classify heating/cooling by thermostat mode and absence of opposite runtime, not by runtime > 0.
+    # Mode-off days are marked season="off" and excluded from baseline fits.
+    if "mode_name" in h.columns and len(h):
+        mode_s = h["mode_name"].astype("object")
+        mode_by_day = mode_s.groupby(h_dates)
+        frac_heat = mode_by_day.apply(lambda x: float((x == "heat").mean()) if len(x) else 0.0).reindex(dates).fillna(0.0)
+        frac_cool = mode_by_day.apply(lambda x: float((x == "cool").mean()) if len(x) else 0.0).reindex(dates).fillna(0.0)
+        frac_off = mode_by_day.apply(lambda x: float((x == "off").mean()) if len(x) else 0.0).reindex(dates).fillna(0.0)
+        frac_auto = mode_by_day.apply(lambda x: float((x == "auto").mean()) if len(x) else 0.0).reindex(dates).fillna(0.0)
+    else:
+        frac_heat = pd.Series(0.0, index=dates)
+        frac_cool = pd.Series(0.0, index=dates)
+        frac_off = pd.Series(0.0, index=dates)
+        frac_auto = pd.Series(0.0, index=dates)
+
+    no_cool = out["runtime_cool_min"] == 0
+    no_heat = out["runtime_heat_min"] == 0
+    is_off = (frac_off > 0.5) & no_heat & no_cool
+    heating_mode = ((frac_heat > 0.5) | ((frac_auto > 0.5) & (out["out_mean"] < HEATING_OUTDOOR_MAX_F))) & no_cool
+    cooling_mode = ((frac_cool > 0.5) | ((frac_auto > 0.5) & (out["out_mean"] >= HEATING_OUTDOOR_MAX_F))) & no_heat
+    fallback_heat = (out["runtime_heat_min"] > out["runtime_cool_min"]) | (
+        no_heat & no_cool & (out["out_mean"] < HEATING_OUTDOOR_MAX_F)
     )
-    out["season"] = np.where(heating, "heating", "cooling")
+    heating = np.where(heating_mode, True, np.where(cooling_mode, False, fallback_heat))
+    out["season"] = np.where(is_off, "off", np.where(heating, "heating", "cooling"))
     out["setpoint_mean"] = np.where(heating, heat_sp, cool_sp)
     out["dT"] = np.where(heating, out["indoor_mean"] - out["out_mean"], out["out_mean"] - out["indoor_mean"])
 
-    # exclusions (see ``exclusion_reason``): coverage, then an accepted tag, then a configuration change that day
+    # exclusions (see ``exclusion_reason``): coverage, then an accepted tag, then a configuration change that day,
+    # then a mode-off day (kept out of baseline fits)
     config_days = set(_local_dates(config_changes["ts"], tz)) if len(config_changes) else set()
     tag_of: dict[pd.Timestamp, str] = {}
     if len(tags):
@@ -168,7 +202,8 @@ def build_days(
         t = t.assign(date=pd.to_datetime(t["date"])).sort_values(["date", "tag"]).drop_duplicates("date")
         tag_of = dict(zip(t["date"], t["tag"]))
     reason = {
-        d: exclusion_reason(c, tag_of.get(d), d in config_days) for d, c in zip(dates, out["coverage_pct"])
+        d: (exclusion_reason(c, tag_of.get(d), d in config_days) or ("mode_off" if off else None))
+        for d, c, off in zip(dates, out["coverage_pct"], is_off)
     }
     out["excluded_reason"] = pd.Series([reason.get(d) for d in dates], index=dates, dtype="object")
     return out[DAY_COLUMNS]

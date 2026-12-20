@@ -170,7 +170,12 @@ def run_solar(inp) -> AnalysisResult:
     """Engine wrapper: the newest stored ``rc_heat`` result gives the walls (``rc_heat`` runs before this)."""
     from hvac.analysis import engine  # imported late: the engine imports this module
 
-    return solar_summary(inp.days, engine.latest(inp.conn, "rc_heat"), None, _bearing(inp.settings),
+    unseen = engine.unseen_refusal(inp.conn, "cp_heat")
+    rc_heat = None if unseen is not None else engine.latest(inp.conn, "rc_heat")
+    days_for_solar = inp.days.iloc[0:0] if (unseen is not None and len(inp.days) and "season" in inp.days.columns and (inp.days["season"] == "cooling").sum() == 0) else (
+        inp.days[inp.days["season"] != "heating"] if (unseen is not None and "season" in inp.days.columns) else inp.days
+    )
+    return solar_summary(days_for_solar, rc_heat, None, _bearing(inp.settings),
                          rc_cool=engine.latest(inp.conn, "rc_cool"))
 
 
@@ -333,7 +338,10 @@ def sunny_cloudy_pairs(
     intervals: dict[str, tuple[float, float]] = {}
     frame = pd.DataFrame({"diff": diff}, index=pd.DatetimeIndex(c_days))
     try:
-        intervals["runtime_diff_min"] = interval(block_bootstrap(frame, lambda d: float(d["diff"].mean()), block="7D", n=BOOT_N), 0.90)
+        from hvac.analysis.stats import bootstrap_interval, n_blocks
+        blocks = n_blocks(frame, "7D")
+        draws = block_bootstrap(frame, lambda d: float(d["diff"].mean()), block="7D", n=BOOT_N, min_blocks=2)
+        intervals["runtime_diff_min"] = bootstrap_interval(draws, mean_diff, blocks, 0.90) if blocks >= 2 else interval(draws, 0.90)
     except ValueError:
         log.info("%s: no finite bootstrap samples", kind)
     profile, over = _hourly_views(hours, tz, c_days, o_days, season)

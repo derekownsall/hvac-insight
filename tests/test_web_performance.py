@@ -258,6 +258,25 @@ def test_rc_absolute_reasons_are_short_and_plain(rc_world):
     }
 
 
+def test_model_warnings_handles_none_interval_and_day_night_note():
+    from hvac.analysis.stats import AnalysisResult
+
+    cp = AnalysisResult(
+        kind="cp_heat", ok=True, grade="B", n=25,
+        values={"heat_loss_index": 26.0, "balance_point": 58.0, "setpoint_coef": -12.0, "sun_coef": -50.0},
+        intervals={"sun_coef": (None, 100.0)},
+        details={"balance_point_observed": False},
+    )
+    warns = api_performance._model_warnings("cp_heat", cp)
+    assert len(warns) == 2  # inverted setpoint + unobserved balance point; None interval does not raise
+    cp_night = AnalysisResult(
+        kind="cp_heat_night", ok=True, grade="C", n=22,
+        values={"heat_loss_index": 52.0, "balance_point": 49.0},
+    )
+    note = api_performance._day_night_note({"cp_heat": cp, "cp_heat_night": cp_night}, heat=True)
+    assert note is not None and note["wide"] is True and "26.0" in note["text"] and "52.0" in note["text"]
+
+
 def test_rc_card_without_a_fit_is_a_reason(db10):
     c = card(client_for(db10, 10).get("/api/performance").json(), "rc_heat")
     assert c["result"]["ok"] is False and c["result"]["message"].startswith("not enough data") and c["rc"] is None
@@ -310,7 +329,7 @@ def test_normal_year_card_shows_hours_with_intervals(db10, tmp_path, monkeypatch
     j = client_for(path, 10).get("/api/performance").json()
     c = card(j, "normal_year")
     assert c["result"]["ok"] and c["result"]["values"]["heating_hours"] == 2100.4 and c["result"]["intervals"]["heating_hours"] == [1900.0, 2300.0]
-    assert [f["key"] for f in c["fields"]] == ["heating_hours", "cooling_hours", "full_capacity_share", "heating_hours_rc", "cooling_hours_rc"]
+    assert [f["key"] for f in c["fields"]] == ["heating_hours", "cooling_hours", "runtime_share", "heating_hours_rc", "cooling_hours_rc"]
     assert j["trends"]["normal_year"][0]["value"] == 2100.4
 
 

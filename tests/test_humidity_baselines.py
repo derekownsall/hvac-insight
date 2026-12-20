@@ -69,8 +69,9 @@ def test_days_keep_the_outdoor_moisture_and_old_rows_are_rebuilt_once(tmp_path, 
     now = datetime(2027, 1, 16, tzinfo=timezone.utc)
     engine.run_nightly(conn, now)
     days = load_days(conn, datetime(2027, 1, 5, tzinfo=timezone.utc), now)
-    expect = 1000 * humidity_ratio(days["out_mean"].to_numpy(), 60.0, 1013.0)   # the synthetic air is 60 % throughout
-    assert days["out_w"].to_numpy() == pytest.approx(expect, rel=0.05)
+    full = days[days["out_mean"].notna()]
+    expect = 1000 * humidity_ratio(full["out_mean"].to_numpy(), 60.0, 1013.0)   # the synthetic air is 60 % throughout
+    assert full["out_w"].to_numpy() == pytest.approx(expect, rel=0.05)
     with conn:  # as stored by the version before
         for date, data in conn.execute("SELECT date, data_json FROM day").fetchall():
             old = {k: v for k, v in json.loads(data).items() if k != "out_w"}

@@ -10,6 +10,7 @@ import io
 import math
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -17,10 +18,10 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 from fastapi import APIRouter, Body, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 
 from hvac import alerts, config, systems
-from hvac.analysis import changepoint, engine
+from hvac.analysis import changepoint, engine, humidity, rc_model, towt
 from hvac.analysis import coldlimit, hotlimit, power, solar
 from hvac.analysis.daily import DAY_COLUMNS
 from hvac.analysis.frames import (
@@ -39,6 +40,7 @@ from hvac.collector import CLOCK_SLACK_S, offline_since
 from hvac.sources import base as sources_base, rooms
 from hvac.sources.factory import CONNECTION_KEYS, clean_setting
 from hvac.weather.store import load_weather
+from hvac.web import jobs
 from hvac.web.app import (
     can_listen,
     db_session,
@@ -58,6 +60,7 @@ STALE_AFTER_S = 15 * 60          # a state we have not heard about for this long
 OUTAGE_AFTER_S = 10 * 60         # silence this long is a connection outage (same as the collector's gap rule)
 MAX_POINTS = 4000                # samples per timeline response (the brief allows 5000)
 MAX_WEATHER_POINTS = 2500
+STATION_FRESH_S = 60 * 60
 HEALTH_DAYS = 90
 RAW_EVENT_TEXT_BYTES = 2048
 _ONE_MIN = pd.Timedelta(minutes=1)
@@ -143,7 +146,16 @@ def _today(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp, heard_s: i
     a, b = local_day_bounds(day, tz)
     end = min(now, b).floor("min")
     before = _yesterday(conn, tz, day, max(end - a, pd.Timedelta(0)))
-    out = {"date": day.isoformat(), "runtime_min": 0.0, "coverage_pct": None, "elapsed_h": round(max(end - a, pd.Timedelta(0)) / pd.Timedelta(hours=1), 2), "yesterday": before}
+    elapsed_min = max((end - a).total_seconds() / 60.0, 0.0)
+    cycles = int(conn.execute(
+        "SELECT COUNT(*) FROM cycle WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ?)",
+        (int(end.timestamp()), int(a.timestamp())),
+    ).fetchone()[0]) if end > a else 0
+    out = {
+        "date": day.isoformat(), "runtime_min": 0.0, "coverage_pct": None,
+        "elapsed_h": round(elapsed_min / 60.0, 2), "yesterday": before,
+        "cycles": cycles, "duty_pct": None,
+    }
     if end - a < _ONE_MIN:
         return out
     samples = load_samples(conn, a, end)
@@ -154,6 +166,8 @@ def _today(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp, heard_s: i
     grid = state_on_grid(samples, "1min", a, end, gaps=load_gaps(conn, a, end), known_until=known_until)
     out["runtime_min"] = round(float(grid["run_frac"].fillna(0.0).sum()), 1)
     out["coverage_pct"] = round(float(grid["coverage"].mean()) * 100, 1)
+    if elapsed_min > 0:
+        out["duty_pct"] = round(min(100.0, out["runtime_min"] / elapsed_min * 100.0), 1)
     return out
 
 
@@ -171,12 +185,55 @@ def _yesterday(conn: sqlite3.Connection, tz: ZoneInfo, today, elapsed: pd.Timede
 
 
 def _outdoor(conn: sqlite3.Connection, now: pd.Timestamp) -> dict | None:
-    w = load_weather(conn, now - pd.Timedelta(hours=4), now)
-    w = w[(w.index <= now) & w["temp"].notna()]
-    if w.empty or now - w.index[-1] > pd.Timedelta(hours=3):
+    w15 = load_weather(conn, now - pd.Timedelta(hours=4), now, "15min")
+    w15 = w15[(w15.index <= now) & w15["temp"].notna()]
+    w1h = load_weather(conn, now - pd.Timedelta(hours=4), now, "1h")
+    w1h = w1h[(w1h.index <= now) & w1h["temp"].notna()]
+    sid = config.get_setting(conn, "nws_station")
+    if sid and sid.lower() != "off":
+        now_s = int(now.timestamp())
+        st_row = conn.execute(
+            "SELECT ts, temp, rh, wind FROM weather"
+            " WHERE source = 'station' AND temp IS NOT NULL AND ts BETWEEN ? AND ?"
+            " ORDER BY ts DESC, CASE resolution WHEN '15m' THEN 0 ELSE 1 END"
+            " LIMIT 1",
+            (now_s - STATION_FRESH_S, now_s),
+        ).fetchone()
+        if st_row is not None:
+            ts = pd.Timestamp(st_row[0], unit="s", tz="UTC")
+            out: dict = {
+                "ts": epoch_ms(ts),
+                "temp": st_row[1],
+                "rh": st_row[2],
+                "wind": st_row[3],
+                "cloud": None,
+                "ghi": None,
+                "sun_elevation": None,
+                "snow_depth": None,
+                "station": sid,
+            }
+            for frame in (w15, w1h):
+                if frame.empty:
+                    continue
+                fallback = frame.iloc[-1]
+                for c in ("cloud", "snow_depth", "sun_elevation", "ghi", "wind", "rh"):
+                    if (out[c] is None or pd.isna(out[c])) and pd.notna(fallback.get(c)):
+                        out[c] = fallback[c]
+            return out
+    if not w15.empty and now - w15.index[-1] <= pd.Timedelta(hours=3):
+        ts = w15.index[-1]
+        row = w15.iloc[-1].copy()
+        if not w1h.empty:
+            fallback = w1h.iloc[-1]
+            for c in ("cloud", "snow_depth", "sun_elevation", "ghi", "wind", "rh"):
+                if pd.isna(row.get(c)) and pd.notna(fallback.get(c)):
+                    row[c] = fallback[c]
+    elif not w1h.empty and now - w1h.index[-1] <= pd.Timedelta(hours=3):
+        ts = w1h.index[-1]
+        row = w1h.iloc[-1]
+    else:
         return None
-    row = w.iloc[-1]
-    return {"ts": epoch_ms(w.index[-1])} | {c: row[c] for c in ("temp", "rh", "wind", "cloud", "ghi", "sun_elevation", "snow_depth")}
+    return {"ts": epoch_ms(ts)} | {c: row[c] for c in ("temp", "rh", "wind", "cloud", "ghi", "sun_elevation", "snow_depth")}
 
 
 def _sun_today(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp) -> dict:
@@ -207,6 +264,56 @@ def _cooling_weather(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp, 
     since = (now.tz_convert(tz).date() - timedelta(days=14)).isoformat()
     return conn.execute("SELECT 1 FROM day WHERE date >= ? AND date <= ? AND json_extract(data_json, '$.runtime_cool_min') > 0 LIMIT 1",
                         (since, now.tz_convert(tz).date().isoformat())).fetchone() is not None
+
+
+_UNLOCK_TARGETS = (
+    ("expected", "Expected runtime", towt.MIN_DAYS, "heating days"),
+    ("rc_heat", "Thermal model (heating)", rc_model.MIN_DAYS, "indoor-temp days"),
+    ("air_exchange", "Air-exchange index", humidity.MIN_DAYS, "cold RH days"),
+    ("cp_heat", "Heating baseline", changepoint.MIN_DAYS, "heating days"),
+    ("cp_heat_night", "Night-time heating", changepoint.MIN_DAYS, "heating nights"),
+)
+
+
+def _unlocking_soon(conn: sqlite3.Connection, preloaded: dict | None = None) -> list[dict]:
+    """Top 3 waiting models closest to unlocking, for the Now page."""
+    items: list[dict] = []
+    cache = preloaded or {}
+    for kind, label, need, unit in _UNLOCK_TARGETS:
+        result = cache[kind] if kind in cache else engine.latest(conn, kind)
+        if result is None or result.ok:
+            continue
+        have = int(result.n or 0)
+        if 0 < have < need:
+            items.append({
+                "kind": kind, "title": label, "have": have, "need": need, "unit": unit,
+                "pct": round(min(100.0, have / need * 100.0), 1), "message": result.refusal,
+            })
+    items.sort(key=lambda x: x["have"] / x["need"], reverse=True)
+    return items[:3]
+
+
+def _yesterday_expected(conn: sqlite3.Connection, today, expected_result=None) -> dict | None:
+    """Yesterday's actual vs expected runtime when the expected-runtime model covers yesterday."""
+    y_str = (today - timedelta(days=1)).isoformat()
+    if expected_result is None:
+        entry = _expected_by_date(conn)[0].get(y_str)
+    elif not expected_result.ok:
+        entry = None
+    else:
+        entry = next((d for d in expected_result.details.get("days", []) if d.get("date") == y_str), None)
+    if not entry:
+        return None
+    actual, expected = entry.get("actual"), entry.get("expected")
+    if actual is None or expected is None or expected <= 0:
+        return None
+    return {
+        "date": y_str,
+        "actual_min": round(float(actual), 1),
+        "expected_min": round(float(expected), 1),
+        "diff_pct": round((float(actual) - float(expected)) / float(expected) * 100.0, 1),
+        "flag": entry.get("flag"),
+    }
 
 
 def _normal_year(conn: sqlite3.Connection) -> dict:
@@ -247,6 +354,8 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
         running_since = changed * 1000 if running else None
         if running is False and row["status_changed_ts"] is not None:
             state["idle_since"] = changed * 1000
+    cp_heat = engine.latest(conn, "cp_heat")
+    expected_res = engine.latest(conn, "expected")
     out = {
         "now": now_s * 1000,
         "tz": tz.key,
@@ -256,7 +365,7 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
         "outdoor": _outdoor(conn, now),
         "collector": link,
         "banner": _banner(link, tz),
-        "heat_loss": render_result(engine.latest(conn, "cp_heat")),
+        "heat_loss": render_result(cp_heat),
         "heat_gain": render_result(engine.latest(conn, "cp_cool")),
         "sun": _sun_today(conn, tz, now),
         "normal_year": _normal_year(conn),
@@ -266,6 +375,8 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
     out["heat_progress"] = _heat_progress(out["heat_loss"])
     out["cooling_weather"] = _cooling_weather(conn, tz, now, state)
     out["cool_progress"] = _cool_progress(out["heat_gain"]) if out["cooling_weather"] else None
+    out["unlocking"] = _unlocking_soon(conn, {"cp_heat": cp_heat, "expected": expected_res})
+    out["yesterday_expected"] = _yesterday_expected(conn, now.tz_convert(tz).date(), expected_res)
     measured = power.now_summary(conn, now, tz.key)
     if measured is not None:   # only with a power monitor
         out["power"] = measured
@@ -276,6 +387,20 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
 def api_now(request: Request):
     with db_session(request) as conn:
         return build_now(conn, _collector(request), now_utc(request))
+
+
+@router.get("/api/status")
+def api_status(request: Request):
+    with db_session(request) as conn:
+        now_s = int(now_utc(request).timestamp())
+        collector = _collector(request)
+        link = _connection(collector, _heard(conn, collector, now_s), now_s)
+    return {
+        "live": link.get("live", True),
+        "connected": link.get("connected"),
+        "ongoing_outage": bool(link.get("ongoing_outage")),
+        "silent_s": link.get("silent_s"),
+    }
 
 
 # ---- /api/timeline ----------------------------------------------------------------------------------------
@@ -447,12 +572,23 @@ def api_days(request: Request, start: str | None = None, end: str | None = None)
         return {"tz": tz.key, "days": rows, "expected": _expected_meta(conn)}
 
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_cell(v):
+    if v is None or (isinstance(v, float) and not math.isfinite(v)) or v is pd.NA:
+        return ""
+    if isinstance(v, str) and v.startswith(_FORMULA_PREFIXES):
+        return "'" + v
+    return v
+
+
 def _csv(rows: list[list], header: list[str], filename: str) -> Response:
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\r\n")
     w.writerow(header)
     for row in rows:
-        w.writerow(["" if v is None or (isinstance(v, float) and not math.isfinite(v)) or v is pd.NA else v for v in row])
+        w.writerow([_csv_cell(v) for v in row])
     return Response(
         buf.getvalue(), media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
@@ -474,16 +610,36 @@ def export_samples(request: Request, start: str | None = None, end: str | None =
     with db_session(request) as conn:
         t0, t1 = time_range(request, conn, start, end, 20000, until_end_of_today=True)
         tz = get_tz(conn)
-        cols = ", ".join(SAMPLE_COLUMNS)
-        found = conn.execute(
-            f"SELECT ts, {cols} FROM sample WHERE ts BETWEEN ? AND ? ORDER BY ts, rowid", (int(t0.timestamp()), int(t1.timestamp()))
-        ).fetchall()
+        s0, s1 = int(t0.timestamp()), int(t1.timestamp())
+    factory = jobs.conn_factory_of(request)
+    cols = ", ".join(SAMPLE_COLUMNS)
     mode_at = SAMPLE_COLUMNS.index("mode") + 1
-    rows = []
-    for r in found:
-        when = datetime.fromtimestamp(r[0], timezone.utc)
-        rows.append([when.isoformat(), when.astimezone(tz).isoformat(), *r[1:], mode_name(r[mode_at])])
-    return _csv(rows, ["ts_utc", "ts_local", *SAMPLE_COLUMNS, "mode_name"], "hvac-samples.csv")
+    header = ["ts_utc", "ts_local", *SAMPLE_COLUMNS, "mode_name"]
+
+    def _stream():
+        buf = io.StringIO()
+        w = csv.writer(buf, lineterminator="\r\n")
+        w.writerow(header)
+        yield buf.getvalue()
+        conn = factory()
+        try:
+            cur = conn.execute(
+                f"SELECT ts, {cols} FROM sample WHERE ts BETWEEN ? AND ? ORDER BY ts, rowid", (s0, s1)
+            )
+            while batch := cur.fetchmany(2000):
+                buf.seek(0)
+                buf.truncate(0)
+                for r in batch:
+                    when = datetime.fromtimestamp(r[0], timezone.utc)
+                    w.writerow([_csv_cell(v) for v in (when.isoformat(), when.astimezone(tz).isoformat(), *r[1:], mode_name(r[mode_at]))])
+                yield buf.getvalue()
+        finally:
+            conn.close()
+
+    return StreamingResponse(
+        _stream(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="hvac-samples.csv"'},
+    )
 
 
 # ---- /api/health ---------------------------------------------------------------------------------------------------
@@ -531,7 +687,17 @@ def _weather_status(conn: sqlite3.Connection, now_s: int) -> dict:
         problem = f"the weather has not been fetched for {(now_s - last) // 3600} hours"
     elif last is None and error:
         problem = "the weather has never been fetched"
-    return {"last_success": None if last is None else last * 1000, "last_error": error, "problem": problem}
+    st_id = config.get_setting(conn, "nws_station")
+    st_ok = config.get_setting(conn, "station_last_ok")
+    st_info = None
+    if st_id and st_id.lower() != "off":
+        st_info = {
+            "id": st_id,
+            "name": config.get_setting(conn, "nws_station_name") or st_id,
+            "last_success": int(st_ok) * 1000 if st_ok.isdigit() else None,
+            "last_error": config.get_setting(conn, "station_last_error") or None,
+        }
+    return {"last_success": None if last is None else last * 1000, "last_error": error, "problem": problem, "station": st_info}
 
 
 def build_health(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
@@ -555,7 +721,9 @@ def build_health(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict
     row = conn.execute("SELECT id, received_at, source, payload_json FROM raw_event ORDER BY id DESC LIMIT 1").fetchone()
     last_raw = None
     if row is not None:
-        text, cut = _truncate(row["payload_json"], RAW_EVENT_TEXT_BYTES)
+        from hvac import backup
+
+        text, cut = _truncate(backup.redact_json_text(row["payload_json"]), RAW_EVENT_TEXT_BYTES)
         last_raw = {"id": row["id"], "received_at": row["received_at"] * 1000, "source": row["source"], "text": text, "truncated": cut}
     from hvac.web.api_performance import title  # local: api_performance imports the app module
 
@@ -573,6 +741,7 @@ def build_health(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict
     return {
         "tz": tz.key, "connection": link, "banner": _banner(link, tz), "coverage": coverage, "gaps": gaps,
         "power_status": sources_base.power_status(conn, now_s),
+        "ntfy_error": config.get_setting(conn, "ntfy_last_error") or None,
         "last_raw_event": last_raw, "models": models, "analysis": _analysis_status(conn, now_s), "weather": _weather_status(conn, now_s),
         "samples": {"count": count, "first": None if first_ts is None else first_ts * 1000, "last": None if last_ts is None else last_ts * 1000},
     }
@@ -586,6 +755,42 @@ def api_health(request: Request):
         with main_session(request) as main:
             out["weather"] = _weather_status(main, int(now_utc(request).timestamp()))
     return out
+
+
+@router.post("/api/analysis/run")
+def api_analysis_run(request: Request):
+    if getattr(request.app.state, "demo", False):
+        return {"job": None, "status": "done", "ok": True, "fitted": 0, "total": 0, "demo": True}
+    ctx = request.app.state.ctx
+    should_stop = ctx.stop.is_set if ctx is not None and getattr(ctx, "stop", None) is not None else None
+    now_fn = request.app.state.now
+    with db_session(request) as conn:
+        db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+
+    def _run(c: sqlite3.Connection) -> dict:
+        run_now = now_fn()
+        if hasattr(run_now, "to_pydatetime"):
+            run_now = run_now.to_pydatetime()
+        results = engine.run_nightly(c, now=run_now, should_stop=should_stop)
+        fitted = sum(1 for r in results.values() if r.ok)
+        return {"ok": True, "fitted": fitted, "total": len(results)}
+
+    work = jobs.run_with_connection(jobs.conn_factory_of(request), _run)
+    try:
+        job = jobs.jobs_of(request.app).submit(("analysis_run", db_path), work, reuse_done=False)
+    except jobs.QueueFullError as exc:
+        raise HTTPException(429, str(exc)) from None
+    return jobs.respond(job)
+
+
+@router.get("/api/analysis/jobs/{job_id}")
+def api_analysis_job(request: Request, job_id: str):
+    with db_session(request) as conn:
+        db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    job = jobs.jobs_of(request.app).get(job_id)
+    if job is None or job.key != ("analysis_run", db_path):
+        raise HTTPException(404, jobs.LOST_MESSAGE)
+    return jobs.respond(job)
 
 
 # ---- /api/settings ---------------------------------------------------------------------------------------------------
@@ -617,9 +822,25 @@ def _number(key: str, value) -> str:
 
 
 def _url(key: str, text: str) -> str:
+    import ipaddress
+    from urllib.parse import urlsplit
+
     parsed = re.match(r"^(https?)://[^\s/]+(/\S*)?$", text)
     if not parsed:
         raise HTTPException(422, f"{key} must be a web address starting with http:// or https://")
+    parts = urlsplit(text)
+    if "@" in parts.netloc:
+        raise HTTPException(422, f"{key} must not contain credentials")
+    if key == "ntfy_server" and parts.scheme == "http":
+        host = (parts.hostname or "").lower()
+        is_local = host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local")
+        if not is_local:
+            try:
+                is_local = ipaddress.ip_address(host).is_private or ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_local = False
+        if not is_local:
+            raise HTTPException(422, "ntfy_server must use https:// for non-local servers")
     return text.rstrip("/") if key == "ntfy_server" else text
 
 
@@ -645,6 +866,13 @@ def validate_setting(key: str, value) -> str:
         if not re.fullmatch(r"\d{1,5}", text) or not 1 <= int(text) <= 65535:
             raise HTTPException(422, "web_port must be a whole number from 1 to 65535")
         return str(int(text))
+    if key == "nws_station":
+        from hvac.weather import station as wx_station
+
+        try:
+            return wx_station.clean_station(text)
+        except ValueError as exc:
+            raise HTTPException(422, f"{key}: {exc}") from None
     if key == "tz":
         try:
             ZoneInfo(text)

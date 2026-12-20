@@ -11,8 +11,24 @@ import numpy as np
 
 STANDARD_PRESSURE_HPA = 1013.25
 _EPS = 0.62198  # molar mass ratio water / dry air
-# Buck (1981) over water: e_s[hPa] = 6.1121 exp((B - T/D) * T / (C + T)), T in C
+# Buck (1981) over water: e_s[hPa] = 6.1121 exp((B - T/D) * T / (C + T)), T in C.
+# Saturation over water is intentional even below freezing: METAR dewpoint, Open-Meteo RH,
+# and thermostat RH are all reported relative to liquid water per WMO convention. Switching
+# to an ice formula would shift W by up to 10% at -10 C.
 _A, _B, _C, _D = 6.1121, 18.678, 257.14, 234.5
+
+
+def pressure_for_elevation(elevation_m: float | None) -> float:
+    """Standard barometric pressure (hPa) at ``elevation_m`` metres above sea level."""
+    if elevation_m is None:
+        return STANDARD_PRESSURE_HPA
+    try:
+        h = float(elevation_m)
+    except (TypeError, ValueError):
+        return STANDARD_PRESSURE_HPA
+    if not np.isfinite(h):
+        return STANDARD_PRESSURE_HPA
+    return float(STANDARD_PRESSURE_HPA * (1.0 - 2.25577e-5 * h) ** 5.25588)
 
 
 def _c(t_f):
@@ -56,3 +72,17 @@ def dew_point_f(t_f, rh_pct):
         disc = (_B - lnr) ** 2 - 4.0 * lnr * _C / _D
         td = ((_B - lnr) - np.sqrt(np.where(disc >= 0, disc, np.nan))) * _D / 2.0
     return _ret(_f(td))
+
+
+def rh_from_dew_point(t_f, td_f):
+    """Relative humidity (%) from dry-bulb ``t_f`` and dew-point ``td_f`` (both F) over water.
+    Clips ``td_f <= t_f`` and result to ``[0, 100]``. NaN when either input is missing."""
+    t = np.asarray(t_f, dtype="float64")
+    td = np.asarray(td_f, dtype="float64")
+    td_clipped = np.where(np.isfinite(t) & np.isfinite(td), np.minimum(td, t), td)
+    es_t = np.asarray(sat_vapor_pressure_pa(t), dtype="float64")
+    es_td = np.asarray(sat_vapor_pressure_pa(td_clipped), dtype="float64")
+    with np.errstate(all="ignore"):
+        rh = 100.0 * es_td / es_t
+    rh = np.where(np.isfinite(rh) & (es_t > 0), np.clip(rh, 0.0, 100.0), np.nan)
+    return _ret(rh)

@@ -33,6 +33,7 @@ from datetime import datetime
 
 import numpy as np
 import pandas as pd
+from scipy import optimize
 from statsmodels.regression.quantile_regression import QuantReg
 
 from hvac import config
@@ -51,6 +52,12 @@ DEFAULT_TZ = "America/New_York"
 MIN_HOURS = 100                 # sun-free heating hours below the balance point
 MIN_COLD_HOURS = 12             # of which this many below COLD_F
 COLD_F = 30.0
+MIN_CANNOT_HOLD_HOURS = 5       # flagged & unflagged hours needed for logistic cannot-hold fit
+CANNOT_HOLD_RUN_FRAC = 0.98
+CANNOT_HOLD_DEFICIT_F = 1.0
+CANNOT_HOLD_STABLE_H = 3
+QUANTILE_MIN_DUTY = 0.3         # fit q90 only on hours with duty > 0.3 or To < BP - 15 F
+QUANTILE_COLD_OFFSET_F = 15.0
 QUANTILE = 0.9
 N_BOOT = 200
 N_DRAWS = 500
@@ -132,8 +139,79 @@ def _quantile_limit(temp: np.ndarray, run: np.ndarray) -> tuple[float, float, fl
     return float((1.0 - a) / b), float(a), float(b)
 
 
+def _cannot_hold_flags(hours: pd.DataFrame, mode: str = "heat") -> pd.Series:
+    """True for hours where the unit ran virtually continuously (``run_frac >= 0.98``), indoor temp missed setpoint by
+    at least 1 F (below for heat, above for cool), and the setpoint was unchanged for the previous 3 hours."""
+    idx = pd.DatetimeIndex(hours.index)
+    sp_col = "heat_sp" if mode == "heat" else "cool_sp"
+    need = {"run_frac", "indoor_temp", sp_col}
+    if len(hours) == 0 or not need <= set(hours.columns):
+        return pd.Series(False, index=idx, dtype=bool)
+    run = pd.to_numeric(hours["run_frac"], errors="coerce").to_numpy(dtype="float64")
+    ti = pd.to_numeric(hours["indoor_temp"], errors="coerce").to_numpy(dtype="float64")
+    sp = pd.Series(pd.to_numeric(hours[sp_col], errors="coerce").to_numpy(dtype="float64"), index=idx)
+    sp_v = sp.to_numpy(dtype="float64")
+    one = pd.Timedelta(hours=1)
+    stable = np.isfinite(sp_v)
+    for k in range(1, CANNOT_HOLD_STABLE_H + 1):
+        prev = sp.reindex(idx - k * one).to_numpy(dtype="float64")
+        stable &= np.isfinite(prev) & (np.abs(prev - sp_v) < 1e-6)
+    if mode == "heat":
+        missed = np.isfinite(ti) & np.isfinite(sp_v) & (ti <= sp_v - CANNOT_HOLD_DEFICIT_F)
+    else:
+        missed = np.isfinite(ti) & np.isfinite(sp_v) & (ti >= sp_v + CANNOT_HOLD_DEFICIT_F)
+    flag = np.isfinite(run) & (run >= CANNOT_HOLD_RUN_FRAC) & missed & stable
+    return pd.Series(flag, index=idx, dtype=bool)
+
+
+def _logistic_limit(temp: np.ndarray, flagged: np.ndarray, direction: str = "cold") -> tuple[float, float, float] | tuple[None, str]:
+    """Fit logistic P(flag | temp) = sigmoid(a + b * temp) and return ``(limit_f, a, b)`` at P = 0.5.
+
+    ``direction``: ``"cold"`` expects ``b < 0``; ``"hot"`` expects ``b > 0``.
+    Returns ``(None, reason)`` when there are too few flagged/unflagged hours or the slope has the wrong sign."""
+    ok = np.isfinite(temp) & np.isfinite(flagged)
+    t = np.asarray(temp[ok], dtype="float64")
+    y = np.asarray(flagged[ok], dtype="float64")
+    n_flag = int((y >= 0.5).sum())
+    n_unflag = int((y < 0.5).sum())
+    if n_flag < MIN_CANNOT_HOLD_HOURS or n_unflag < MIN_CANNOT_HOLD_HOURS:
+        return None, (
+            f"only {n_flag} cannot-hold hour(s) and {n_unflag} holding hour(s); "
+            f"at least {MIN_CANNOT_HOLD_HOURS} of each are needed"
+        )
+    mu = float(t.mean())
+    scale = float(t.std())
+    if scale < 1e-6:
+        return None, "outdoor temperature has no spread across the hours"
+    tc = (t - mu) / scale
+
+    def nll(params: np.ndarray) -> float:
+        z = np.clip(params[0] + params[1] * tc, -30.0, 30.0)
+        return float(np.sum(np.logaddexp(0.0, z) - y * z) + 1e-3 * params[1] ** 2)
+
+    init_b = -1.0 if direction == "cold" else 1.0
+    res = optimize.minimize(nll, np.array([0.0, init_b]), method="BFGS")
+    a_c, b_c = float(res.x[0]), float(res.x[1])
+    b = b_c / scale
+    a = a_c - b * mu
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return None, "logistic fit did not converge"
+    if direction == "cold" and b >= -1e-4:
+        return None, "cannot-hold frequency does not rise as it gets colder"
+    if direction == "hot" and b <= 1e-4:
+        return None, "cannot-hold frequency does not rise as it gets hotter"
+    limit = -a / b
+    return float(limit), float(a), float(b)
+
+
 def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str = DEFAULT_TZ, n_boot: int = N_BOOT, seed: int = 0) -> AnalysisResult:
-    """Cold limit from the hours themselves (kind ``cold_limit_emp``); see the module note."""
+    """Cold limit from the hours themselves (kind ``cold_limit_emp``); see the module note.
+
+    For inverter heat pumps, duty = 1.0 means continuous running, not necessarily inability to hold setpoint.
+    Computes both:
+    * ``continuous_run_f``: where the q90 duty line (fitted on hours with duty > 0.3 or To < BP - 15 F) reaches 1.0.
+    * ``cannot_hold_f``: where logistic P(run_frac >= 0.98 and indoor <= sp - 1 F, setpoint unchanged 3h | To) = 0.5.
+    ``limit_f`` is ``cannot_hold_f`` when available, otherwise ``continuous_run_f``, tagged by ``details["limit_kind"]``."""
     bp = DEFAULT_BALANCE_F if balance_point is None or not math.isfinite(balance_point) else float(balance_point)
     q = _qualifying(hours, bp)
     n, cold = len(q), int((q["temp"] < COLD_F).sum())
@@ -146,13 +224,17 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
         return AnalysisResult.refuse(
             EMPIRICAL, f"{n} sun-free heating hours below {bp:.0f} °F at the usual setpoint so far (setback and recovery hours do not count), "
                        f"{cold} of them below {COLD_F:.0f} °F; need " + " and ".join(needs), n=n)
-    temp, run = q["temp"].to_numpy(), q["run_frac"].to_numpy()
+    # Fit q90 only on hours with duty > 0.3 or To < BP - 15 F (fall back if too few remain)
+    q_fit = q[(q["run_frac"] > QUANTILE_MIN_DUTY) | (q["temp"] < bp - QUANTILE_COLD_OFFSET_F)]
+    if len(q_fit) < 20:
+        q_fit = q
+    temp, run = q_fit["temp"].to_numpy(), q_fit["run_frac"].to_numpy()
     fitted = _quantile_limit(temp, run)
     if fitted is None:
         return AnalysisResult.refuse(EMPIRICAL, "the heat pump does not run more as it gets colder in this data, so no limit can be read from it", n=n)
-    limit, a, b = fitted
-    days = pd.DatetimeIndex(q.index).tz_convert(tz).tz_localize(None).normalize()
-    codes, uniques = pd.factorize(days)
+    cont_limit, a, b = fitted
+    days = pd.DatetimeIndex(q_fit.index).tz_convert(tz).tz_localize(None).normalize()
+    _, uniques = pd.factorize(days)
     day_no = ((days - days.min()) // pd.Timedelta(days=1)).to_numpy() // BOOT_BLOCK_DAYS  # calendar blocks of local days
     block_codes, block_uniques = pd.factorize(day_no)
     rows_by_day = [np.nonzero(block_codes == k)[0] for k in range(len(block_uniques))]
@@ -167,19 +249,80 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
     intervals: dict[str, tuple[float, float]] = {}
     if len(draws) >= 0.8 * n_boot:
         lo, hi = np.percentile(draws, INTERVAL)
-        intervals["limit_f"] = (float(lo), float(hi))
-    coldest = float(temp.min())
+        intervals["continuous_run_f"] = (float(lo), float(hi))
+
+    # Cannot-hold logistic limit on heating hours with setpoint unchanged for 3h
+    ch_flags_all = _cannot_hold_flags(hours, mode="heat")
+    ch_in_q = ch_flags_all.reindex(q.index, fill_value=False).to_numpy(dtype="float64")
+    ch_n = int((ch_in_q >= 0.5).sum())
+    ch_temp_all = q["temp"].to_numpy()
+    ch_res = _logistic_limit(ch_temp_all, ch_in_q, direction="cold")
+    ch_limit: float | None = None
+    ch_reason: str | None = None
+    if ch_res[0] is not None:
+        ch_limit = ch_res[0]
+        limit = ch_limit
+        limit_kind = "cannot_hold"
+        ch_days = pd.DatetimeIndex(q.index).tz_convert(tz).tz_localize(None).normalize()
+        ch_day_no = ((ch_days - ch_days.min()) // pd.Timedelta(days=1)).to_numpy() // BOOT_BLOCK_DAYS
+        ch_bc, ch_bu = pd.factorize(ch_day_no)
+        ch_rows = [np.nonzero(ch_bc == k)[0] for k in range(len(ch_bu))]
+        ch_draws = []
+        for _ in range(n_boot):
+            pick = rng.integers(0, len(ch_rows), len(ch_rows))
+            idx = np.concatenate([ch_rows[i] for i in pick])
+            got = _logistic_limit(ch_temp_all[idx], ch_in_q[idx], direction="cold")
+            if got[0] is not None:
+                ch_draws.append(got[0])
+        if len(ch_draws) >= 0.5 * n_boot:
+            lo, hi = np.percentile(ch_draws, INTERVAL)
+            intervals["cannot_hold_f"] = (float(lo), float(hi))
+            intervals["limit_f"] = (float(lo), float(hi))
+    else:
+        ch_reason = ch_res[1]
+        limit = cont_limit
+        limit_kind = "continuous_run"
+        if "continuous_run_f" in intervals:
+            intervals["limit_f"] = intervals["continuous_run_f"]
+
+    coldest = float(q["temp"].min())
+    values: dict[str, float | None] = {
+        "limit_f": limit,
+        "continuous_run_f": cont_limit,
+        "cannot_hold_f": ch_limit,
+        "intercept": a,
+        "slope_per_f": b,
+        "n_hours": float(n),
+        "n_cold_hours": float(cold),
+        "n_cannot_hold_hours": float(ch_n),
+        "coldest_f": coldest,
+    }
+    details: dict = {
+        "limit_kind": limit_kind,
+        "continuous_run_f": cont_limit,
+        "cannot_hold_f": ch_limit,
+        "cannot_hold_hours": ch_n,
+        "cannot_hold_reason": ch_reason,
+        "q_fit_hours": int(len(q_fit)),
+        "balance_point_f": bp,
+        "extrapolated": bool(limit < coldest),
+        "boot_draws": len(draws),
+        "boot_block_days": BOOT_BLOCK_DAYS,
+        "comfort_setpoint_f": comfort_setpoint(hours),
+        "note": (
+            f"limit_kind={limit_kind}: "
+            + ("cannot-hold setpoint limit (logistic P=0.5 where run_frac >= 0.98 and indoor <= sp - 1 F outside recovery)"
+               if limit_kind == "cannot_hold"
+               else "continuous-run temperature (q90 duty reaches 100%; for an inverter this means running continuously, not necessarily falling behind)")
+            + ("; colder than any hour seen so far, so it is an extrapolation" if limit < coldest else "; within the temperatures seen so far")
+        ),
+    }
     return AnalysisResult(
         kind=EMPIRICAL, ok=True, n=int(len(uniques)),
         grade=_grade_by_width(*intervals["limit_f"]) if "limit_f" in intervals else "insufficient",
-        values={"limit_f": limit, "intercept": a, "slope_per_f": b, "n_hours": float(n), "n_cold_hours": float(cold), "coldest_f": coldest},
+        values=values,
         intervals=intervals,
-        details={
-            "balance_point_f": bp, "extrapolated": bool(limit < coldest),
-            "boot_draws": len(draws), "boot_block_days": BOOT_BLOCK_DAYS, "comfort_setpoint_f": comfort_setpoint(hours),
-            "note": "the temperature where the 90th-percentile runtime of sun-free heating hours reaches 100%; "
-                    + ("colder than any hour seen so far, so it is an extrapolation" if limit < coldest else "within the temperatures seen so far"),
-        },
+        details=details,
     )
 
 
@@ -455,6 +598,9 @@ def stored_balance_point(conn) -> float | None:
 def run_empirical(inp) -> AnalysisResult:
     from hvac.analysis import engine
 
+    unseen = engine.unseen_refusal(inp.conn, "cp_heat")
+    if unseen is not None:
+        return AnalysisResult.refuse(EMPIRICAL, unseen)
     bp = stored_balance_point(inp.conn)
     result = empirical(inp.hours, bp, inp.settings.get("tz") or DEFAULT_TZ)
     if bp is None:
@@ -484,11 +630,12 @@ def run_physical(inp) -> AnalysisResult:
 def tonight_window(now: pd.Timestamp, tz: str) -> tuple[pd.Timestamp, pd.Timestamp]:
     """The coming (or current) night: until 09:00 local if it is before that, else 18:00 (or now) to 09:00 tomorrow."""
     local = as_utc_ts(now).tz_convert(tz)
-    day = local.normalize()
+    day = local.normalize().tz_localize(None)
+    to_local = lambda ts: ts.tz_localize(tz, ambiguous=True, nonexistent="shift_forward")  # noqa: E731
     if local.hour < 9:
-        a, b = local, day + pd.Timedelta(hours=9)
+        a, b = local, to_local(day + pd.Timedelta(hours=9))
     else:
-        a, b = max(local, day + pd.Timedelta(hours=18)), day + pd.Timedelta(days=1, hours=9)
+        a, b = max(local, to_local(day + pd.Timedelta(hours=18))), to_local(day + pd.Timedelta(days=1, hours=9))
     return a.tz_convert("UTC"), b.tz_convert("UTC")
 
 
@@ -529,7 +676,13 @@ def now_summary(conn, now, tz: str = DEFAULT_TZ) -> dict:
         r = engine.latest(conn, kind)
         if r is not None and r.ok and r.values.get("limit_f") is not None:
             iv = r.intervals.get("limit_f")
-            limit = {"kind": kind, "limit_f": r.values["limit_f"], "interval": list(iv) if iv else None, "grade": r.grade}
+            limit = {
+                "kind": kind,
+                "limit_f": r.values["limit_f"],
+                "interval": list(iv) if iv else None,
+                "grade": r.grade,
+                "limit_kind": (r.details or {}).get("limit_kind"),
+            }
             break
     return {"tonight": night, "limit": limit}
 

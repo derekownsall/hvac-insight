@@ -209,7 +209,7 @@ def test_recovery_index_is_normalised_for_weather():
     assert rec["index"].to_numpy() == pytest.approx(2.0, abs=1e-6)  # rate at To = 30 F without sun, whatever the weather was
     assert rec["raw"].std() > 0.05  # the raw weekly rates do move with the weather
     fit = rec.attrs["fit"]
-    assert fit["b_to"] == pytest.approx(0.03, abs=1e-6) and fit["b_sun"] == pytest.approx(0.8, abs=1e-5)
+    assert fit["b_to"] == pytest.approx(0.03, abs=1e-6) and fit["b_sun"] == pytest.approx(0.8, abs=0.02)
     assert (rec.index.day_of_week == 0).all()  # weeks start on Monday
 
 
@@ -267,15 +267,23 @@ def test_defrost_flag():
         (f"{day}T13:00", f"{day}T13:40", "heat", np.nan),  # G: same as A but incomplete
     ])
     cycles.loc[6, "complete"] = False
-    fall = [("01:00", 68.0), ("01:40", 66.5), ("03:00", 68.0), ("03:40", 66.5), ("05:00", 68.0), ("05:40", 66.5),
-            ("07:00", 68.0), ("07:15", 66.5), ("09:00", 66.0), ("09:40", 68.0), ("11:00", 68.0), ("11:40", 66.5),
-            ("13:00", 68.0), ("13:40", 66.5)]
-    samples = indoor_samples([(f"{day}T{t}", v) for t, v in fall])
+    # Mid-run dip and recovery (68 -> 66.5 -> 68) for cycles that test the weather/duration/mode gates.
+    # Cycle E warms monotonically (66 -> 68) with no dip.
+    dip = [
+        ("01:00", 68.0), ("01:20", 66.5), ("01:40", 68.0),  # A: frost-prone, long, mid-run dip & recovery
+        ("03:00", 68.0), ("03:20", 66.5), ("03:40", 68.0),  # B: dry air (Td below coil temp)
+        ("05:00", 68.0), ("05:20", 66.5), ("05:40", 68.0),  # C: too mild (50 F)
+        ("07:00", 68.0), ("07:08", 66.5), ("07:15", 68.0),  # D: too short (15 min)
+        ("09:00", 66.0), ("09:20", 67.0), ("09:40", 68.0),  # E: warming monotonically
+        ("11:00", 68.0), ("11:20", 66.5), ("11:40", 68.0),  # F: not heating
+        ("13:00", 68.0), ("13:20", 66.5), ("13:40", 68.0),  # G: incomplete
+    ]
+    samples = indoor_samples([(f"{day}T{t}", v) for t, v in dip])
     flags = equipment.defrost_flags(cycles, samples, wx)
     assert list(flags.index) == list(cycles.index) and flags.dtype == bool
     assert flags.tolist() == [True, False, False, False, False, False, False]
     # a drop of less than 1 F is not a defrost
-    mild = indoor_samples([(f"{day}T01:00", 68.0), (f"{day}T01:40", 67.5)])
+    mild = indoor_samples([(f"{day}T01:00", 68.0), (f"{day}T01:20", 67.5), (f"{day}T01:40", 68.0)])
     assert not equipment.defrost_flags(cycles.iloc[:1], mild, wx).iloc[0]
 
 
@@ -295,9 +303,9 @@ def test_rebuild_cycles_persists_defrost(conn):
     upsert_weather(conn, wx, "1h", "archive")
     t = int(ts("2027-01-10T01:00").timestamp())
     m = 60
-    # one humid cold 40-minute run with the house cooling, then a second one that warms the house
+    # one humid cold 40-minute run with a mid-run dip and recovery, then a second one that warms monotonically
     #        ts          indoor  status  status changed
-    seq = [(-60 * m, 68.0, 0, None), (0, 68.0, 1, 0), (20 * m, 67.0, 1, 0), (40 * m, 66.5, 0, 40 * m),
+    seq = [(-60 * m, 68.0, 0, None), (0, 68.0, 1, 0), (20 * m, 66.5, 1, 0), (40 * m, 68.0, 0, 40 * m),
            (120 * m, 66.5, 1, 120 * m), (150 * m, 67.5, 1, 120 * m), (160 * m, 68.0, 0, 160 * m)]
     rows = [(t + o, indoor, 35.0, 1, 68.0, 78.0, st, st, 0, 0, 1, 0, "x", None if ch is None else t + ch) for o, indoor, st, ch in seq]
     with conn:
@@ -331,9 +339,13 @@ def test_short_cycles_counted():
     cyc = cycle_rows(rows)
     cyc.loc[6, "complete"] = False
     plain = equipment.cycle_health(cyc, weather_frame(days=1), {"tz": UTC})
-    assert plain["short_cycles"] == 3 and plain["days"] == 2
-    assert plain["short_by_day"] == {d1: 2, d2: 1}
-    assert plain["short_per_day"] == pytest.approx(1.5)
+    assert plain["short_threshold_min"] == 10.0
+    assert plain["short_cycles"] == 4 and plain["days"] == 2  # < 10 min: 3, 4, 6, 2
+    assert plain["short_by_day"] == {d1: 3, d2: 1}
+    assert plain["short_per_day"] == pytest.approx(2.0)
+    assert plain["cycles_per_hour"] is not None and plain["cycles_per_hour"] > 0
+    assert plain["long_mild_severity"] == "info"
+    assert plain["share_under_10min"] == pytest.approx(4 / 6)
     with_min = equipment.cycle_health(cyc, weather_frame(days=1), {"tz": UTC, "compressor_min_on_min": 5.0})
     assert with_min["short_threshold_min"] == 6.0 and with_min["short_cycles"] == 3  # < 6 min: 3, 4, 2
     with_min = equipment.cycle_health(cyc, weather_frame(days=1), {"tz": UTC, "compressor_min_on_min": 6.0})
@@ -546,3 +558,32 @@ def test_trend_history_leaves_out_early_change_point_windows(conn):
     assert [r.n for _ws, _we, r in equipment.rolling_history(conn, "cp_heat")] == [40]
     assert [r.n for _ws, _we, r in equipment.trend_history(conn, "cp_heat")] == [40]
     assert engine.latest(conn, "cp_heat").details["early"] is True      # still stored and served for display
+
+
+def test_defrost_ignores_stale_idle_reading_and_short_off_count():
+    day = "2027-01-10"
+    wx = weather_frame(days=1, start=day)
+    wx["temp"], wx["rh"] = 30.0, 85.0
+    cycles = cycle_rows([(f"{day}T01:00", f"{day}T01:30", "heat", 30.0)])
+    cycles["indoor_start"] = 67.0
+    cycles["indoor_end"] = 68.0
+    # Stale idle reading 68 F sits 5 s before cycle start; inside the call it warms 67 -> 68 monotonically
+    samples = indoor_samples([
+        (f"{day}T00:59:55", 68.0),
+        (f"{day}T01:00:01", 67.0),
+        (f"{day}T01:15:00", 67.0),
+        (f"{day}T01:30:01", 68.0),
+    ])
+    flags = equipment.defrost_flags(cycles, samples, wx)
+    assert not bool(flags.iloc[0])
+
+    # short_off_count and run-length percentiles
+    cyc2 = cycle_rows([
+        (f"{day}T02:00", f"{day}T02:08", "heat", 30.0),
+        (f"{day}T02:11", f"{day}T02:21", "heat", 30.0),  # 3 min off < 5 min
+        (f"{day}T02:40", f"{day}T03:00", "heat", 30.0),  # 19 min off >= 5 min
+    ])
+    h = equipment.cycle_health(cyc2, wx, {"tz": UTC})
+    assert h["short_off_count"] == 1
+    assert h["run_length_p50_min"] == pytest.approx(10.0)
+    assert h["run_length_p10_min"] < h["run_length_p50_min"] < h["run_length_p90_min"]

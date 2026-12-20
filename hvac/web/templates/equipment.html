@@ -22,10 +22,18 @@
 <section aria-labelledby="eq-cycles-ask">
   <h2 class="ask" id="eq-cycles-ask">Is it cycling normally?</h2>
   <div id="eq-cycles"></div>
+  <div class="explain-pair">
+    <p class="explain-plain">Cycles are how often your heat pump turns on and off. Short runs under 10 minutes mean it's stopping early; on a variable-speed unit, long steady runs in mild weather are completely normal.</p>
+    <p class="explain-tech explain-note">Reports heating cycles per run-hour, share of complete cycles under 10 min (or <code>compressorMinimumOnTime + 1</code> when configured), off-times under 5 min, and run-length percentiles (p10/p50/p90). Long mild runs are classified as informational (<code>long_mild_severity="info"</code>) for modulating inverter systems. Compressor-wear push alerts remain at the 5-minute threshold.</p>
+  </div>
 </section>
 <section aria-labelledby="eq-defrost-ask">
   <h2 class="ask" id="eq-defrost-ask">Are there signs of frost on the outdoor unit?</h2>
   <div id="eq-defrost"></div>
+  <div class="explain-pair">
+    <p class="explain-plain">When it's cold and damp outside, frost can build up on the outdoor unit and it briefly reverses to melt it off. Because a thermostat only reads whole degrees, this count is just a rough clue—not a confirmed fault.</p>
+    <p class="explain-tech explain-note">Low-confidence mid-run dip-and-recovery detector (<code>method="mid_run_dip_coil_gate"</code>): requires complete heating calls ≥ 20 min, strict in-run sample indexing (<code>side="left"</code>, 10 s tolerance), a ≥ 1 °F mid-run drop followed by ≥ 1 °F recovery, and estimated coil temperature T<sub>out</sub> − 12 °F &lt; 32 °F and below outdoor dew point (T<sub>out</sub> ∈ [17, 42] °F).</p>
+  </div>
 </section>
 </div>
 <div id="eq-cooling" hidden>

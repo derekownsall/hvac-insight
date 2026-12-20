@@ -18,7 +18,10 @@
   <h2 class="ask" id="sb-table-ask">How much heating at each outdoor temperature?</h2>
   <div id="sb-table"></div>
   <div class="details">
-    <p><b>Measured</b> compares daily runtime on setback days with what the baseline model predicts, against the same gap on days without a setback (a band needs at least 5 days of each). <b>Simulated</b> runs the fitted thermal model through each event with and without the setback, recovery included. Negative percentages mean the setback used less runtime; ranges are 90% intervals.</p>
+    <div class="explain-pair">
+      <p class="explain-plain"><b>Measured</b> compares setback days against your usual pattern. <b>Simulated</b> tests turning the heat down and warming back up using your house's thermal model. Negative numbers mean less run time.</p>
+      <p class="explain-tech explain-note">Measured setbacks compare baseline residuals (block-bootstrap 90% CIs). Simulated setbacks run the 2R2C model through each event with a terminal stored-energy correction ΔE/C<sub>a</sub> = (T<sub>i,hold</sub> − T<sub>i,set</sub>) + r<sub>m</sub>(T<sub>m,hold</sub> − T<sub>m,set</sub>) converted to runtime via q(T<sub>out,end</sub>). Results are in <code>runtime_min</code>; energy savings can differ when morning recovery occurs at colder outdoor temperatures (lower COP).</p>
+    </div>
     <div id="sb-status"></div>
   </div>
 </section>

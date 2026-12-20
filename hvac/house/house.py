@@ -29,7 +29,7 @@ import pandas as pd
 from hvac import config
 from hvac.house import geo
 from hvac.weather import sun
-from hvac.weather.recompute import recompute_sun
+from hvac.weather.recompute import VERSION_KEY, has_stored_rows, recompute_sun
 
 log = logging.getLogger(__name__)
 
@@ -257,3 +257,29 @@ def after_geometry_change(conn: sqlite3.Connection, now: datetime | None = None)
     log.info("house geometry changed: recomputed %s sun rows, %d days; %s refit at the next run",
              sum(counts.values()), days, ", ".join(kinds))
     return {"sun_rows": int(sum(counts.values())), "days": days, "refit": kinds}
+
+
+def upgrade_sun_figures(conn: sqlite3.Connection, now: datetime | None = None) -> dict | None:
+    """Once after an upgrade that changed the sun model: recompute the stored sun figures as after a house change,
+    in every heat pump's database. One setting is read when there is nothing to do. Returns what was redone, else None.
+    The version is noted only when everything succeeded, so a failure is tried again at the next start; with no
+    location yet, stored rows cannot be recomputed and are left for a later start."""
+    from hvac import systems
+
+    if config.get_setting(conn, VERSION_KEY) == sun.SUN_MODEL_VERSION:
+        return None
+    result = None
+    if has_stored_rows(conn):
+        if config.get_float(conn, "lat") is None or config.get_float(conn, "lon") is None:
+            return None
+        log.info("the sun model changed: recomputing the stored sun figures once")
+        result = after_geometry_change(conn, now)
+        for other_system in systems.all_systems(conn)[1:]:   # their days hold wall totals too
+            other = systems.open_system(conn, other_system["id"])   # copies the new weather across
+            try:
+                rebuild_days(other, now)
+                mark_analyses_for_refit(other)
+            finally:
+                other.close()
+    config.set_setting(conn, VERSION_KEY, sun.SUN_MODEL_VERSION)
+    return result

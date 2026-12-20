@@ -21,8 +21,9 @@ is the share of the typical year's heating degree-days (relative to the balance 
 step, above ``REFUSE_SHARE`` the rating is refused. Cooling is treated the same way on hot days (above the
 refusal share the cooling hours are left out with the reason). Results stored before the fitted range was
 kept carry no share.
-``heating_hours`` / ``cooling_hours`` are the sums over the year in hours, ``full_capacity_share`` is
-``heating_hours / 8760``: the share of the year the equipment would run if it ran flat out.
+``heating_hours`` / ``cooling_hours`` are the sums over the year in hours, ``runtime_share`` (also stored as
+``full_capacity_share`` for backwards compatibility) is ``heating_hours / 8760``: the share of the year the
+equipment runs (for a variable-speed inverter, this is runtime share, not full-load hours).
 
 Intervals come from the bootstrap draws the change-point fits keep (``details["bootstrap_params"]``:
 every draw's coefficients including the balance point, season rule applied per draw).
@@ -101,6 +102,8 @@ def typical_days(typical: pd.DataFrame, tz: str) -> pd.DataFrame:
         "out_mean": agg("temp", "mean"), "wind_mean": agg("wind", "mean"),
         "sun_kwh": agg("ghi", "sum", 1 / 1000), "snow_depth_mean": agg("snow_depth", "mean"),
     })
+    for w in "nesw":
+        out[f"wall_{w}_kwh"] = agg(f"wall_{w}", "sum", 1 / 1000)
     out["out_w"] = pd.Series(_outdoor_moisture(typical), index=typical.index).groupby(dates).mean()
     out.index.name = "date"
     return out
@@ -108,7 +111,57 @@ def typical_days(typical: pd.DataFrame, tz: str) -> pd.DataFrame:
 
 # ---------------------------------------------------------------------------------- change-point evaluation
 def _usable_model(result: AnalysisResult | None) -> bool:
-    return result is not None and result.ok and "balance_point" in result.values and not _is_early(result)
+    if result is None or not result.ok or _is_early(result):
+        return False
+    return "balance_point" in result.values or (result.details or {}).get("model_form") == "2P"
+
+
+def _effective_tb(values: dict, details: dict, kind: str) -> float:
+    tb = values.get("balance_point")
+    if tb is not None and math.isfinite(float(tb)):
+        return float(tb)
+    prior = (details or {}).get("balance_point_prior")
+    if prior is not None and math.isfinite(float(prior)):
+        return float(prior)
+    return float(changepoint.EARLY_PRIOR_TB.get(kind, 60.0 if kind == "cp_heat" else 65.0))
+
+
+def _cap_covariates(days: pd.DataFrame, details: dict) -> pd.DataFrame:
+    """Cap all fitted covariates (sun, wind, humidity, etc.) to their fitted ``[min, max]`` range (H2/M2)."""
+    cov_ranges = (details or {}).get("cov_ranges") or {}
+    if not cov_ranges:
+        return days
+    capped = days.copy()
+    for col, bounds in cov_ranges.items():
+        if col in capped.columns and isinstance(bounds, (list, tuple)) and len(bounds) == 2:
+            lo, hi = float(bounds[0]), float(bounds[1])
+            capped[col] = pd.to_numeric(capped[col], errors="coerce").clip(lower=lo, upper=hi)
+    return capped
+
+
+def _covariate_extrapolation(days: pd.DataFrame, result: AnalysisResult, kind: str) -> dict[str, float]:
+    """Per-covariate share of in-season days whose typical-year value falls outside the fitted ``[min, max]``."""
+    cov_ranges = (result.details or {}).get("cov_ranges") or {}
+    if not cov_ranges:
+        return {}
+    out = days["out_mean"].to_numpy(dtype="float64")
+    tb = _effective_tb(result.values, result.details or {}, kind)
+    season = (out < tb) if kind == "cp_heat" else (out > tb)
+    n_season = int(season.sum())
+    if n_season == 0:
+        return {}
+    shares: dict[str, float] = {}
+    for col, bounds in cov_ranges.items():
+        if col not in days.columns or not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+            continue
+        vals = pd.to_numeric(days[col], errors="coerce").to_numpy(dtype="float64")[season]
+        finite = np.isfinite(vals)
+        if not finite.any():
+            continue
+        lo, hi = float(bounds[0]), float(bounds[1])
+        outside = finite & ((vals < lo) | (vals > hi))
+        shares[col] = float(outside.sum() / finite.sum())
+    return shares
 
 
 def _is_early(result: AnalysisResult | None) -> bool:
@@ -123,10 +176,10 @@ def _early_note(result: AnalysisResult, what: str) -> str:
 def _season_minutes(days: pd.DataFrame, values: dict, details: dict, kind: str) -> tuple[np.ndarray, np.ndarray]:
     """(predicted minutes per day clipped at 0, in-season mask) for one coefficient set."""
     model = AnalysisResult(kind=kind, ok=True, values=values, details=details)
-    frame = days.assign(setpoint_mean=float(details.get("setpoint_ref") or 0.0))
+    frame = _cap_covariates(days.assign(setpoint_mean=float(details.get("setpoint_ref") or 0.0)), details)
     pred = changepoint.predict(model, frame).to_numpy(dtype="float64")
     out = days["out_mean"].to_numpy(dtype="float64")
-    tb = float(values["balance_point"])
+    tb = _effective_tb(values, details, kind)
     season = out < tb if kind == "cp_heat" else out > tb
     return pred, season
 
@@ -157,7 +210,7 @@ def _extrapolated_share(days: pd.DataFrame, result: AnalysisResult, kind: str) -
     if edge is None or not math.isfinite(float(edge)):
         return None
     out = days["out_mean"].to_numpy(dtype="float64")
-    tb = float(result.values["balance_point"])
+    tb = _effective_tb(result.values, result.details or {}, kind)
     if kind == "cp_heat":
         dd, beyond = np.maximum(0.0, tb - out), out < float(edge) - EXTRAPOLATION_MARGIN_F
     else:
@@ -169,8 +222,15 @@ def _extrapolated_share(days: pd.DataFrame, result: AnalysisResult, kind: str) -
 
 def _model_hours(days: pd.DataFrame, result: AnalysisResult, kind: str) -> tuple[float, tuple[float, float] | None, dict]:
     hours, season_days, filled = _total_hours(days, result.values, result.details, kind)
-    info = {"season_days": season_days, "filled_days": filled, "extrapolated_share": _extrapolated_share(days, result, kind),
-            "fitted_out_min": result.details.get("out_min"), "fitted_out_max": result.details.get("out_max")}
+    info = {
+        "season_days": season_days,
+        "filled_days": filled,
+        "extrapolated_share": _extrapolated_share(days, result, kind),
+        "covariate_extrapolation": _covariate_extrapolation(days, result, kind),
+        "fitted_out_min": result.details.get("out_min"),
+        "fitted_out_max": result.details.get("out_max"),
+        "balance_point_observed": result.details.get("balance_point_observed"),
+    }
     draws = _draws(result)
     band = None
     expected = int(result.details.get("bootstrap_n") or changepoint.BOOT_N)
@@ -253,7 +313,8 @@ def _rc_hours(inp: EngineInput, typical: pd.DataFrame, tz: str, mode: str = "hea
     index = pd.date_range(typical.index[0], periods=len(typical) * _HOURLY_STEPS, freq="5min")
     setpoint = by_hour[index.tz_convert(tz).hour.to_numpy()]
     period = rc._period_of(index, tz)
-    sim = rc.simulate(fit, x["to"], x["wind"], x["sun"], period, setpoint, (float(setpoint[0]), float(setpoint[0])), mode, index=index,
+    t0 = float(setpoint[0]) - float(fit.params.get("c_off", 0.0))
+    sim = rc.simulate(fit, x["to"], x["wind"], x["sun"], period, setpoint, (t0, t0), mode, index=index,
                       out_w=x["out_w"])
     return float(sim.runtime_min_per_hour.sum() / 60.0), None
 
@@ -304,13 +365,17 @@ def rate(
         if heat_why:
             hours = band = share = None
 
+    share_val = None if hours is None else hours / HOURS_PER_YEAR
     values: dict[str, float | None] = {
-        "heating_hours": hours, "cooling_hours": None, "full_capacity_share": None if hours is None else hours / HOURS_PER_YEAR,
+        "heating_hours": hours, "cooling_hours": None,
+        "runtime_share": share_val,
+        "full_capacity_share": share_val,
         "heating_hours_rc": heating_hours_rc, "cooling_hours_rc": cooling_hours_rc, "heating_extrapolated_share": share,
     }
     intervals: dict[str, tuple[float, float]] = {}
     if band is not None:
         intervals["heating_hours"] = band
+        intervals["runtime_share"] = (band[0] / HOURS_PER_YEAR, band[1] / HOURS_PER_YEAR)
         intervals["full_capacity_share"] = (band[0] / HOURS_PER_YEAR, band[1] / HOURS_PER_YEAR)
     details: dict = {
         "typical_days": int(len(days)),
@@ -356,6 +421,14 @@ def rate(
     else:
         source, stepped, n = heat, share, heat.n
     grade = source.grade
+    # C2 / M2: downgrade to at most C when the balance point was not observed in the baseline window
+    if (source.details or {}).get("balance_point_observed") is False:
+        details["balance_point_note"] = (
+            "the balance point was not observed in the baseline window (no flat-side days), "
+            "so the normal-year rating grade is capped at C"
+        )
+        if grade in ("A", "B"):
+            grade = "C"
     if stepped is not None and stepped > GRADE_DOWN_SHARE and grade in _GRADE_STEPS:
         grade = _GRADE_STEPS[min(_GRADE_STEPS.index(grade) + 1, len(_GRADE_STEPS) - 1)]
     return AnalysisResult(
@@ -371,8 +444,8 @@ def normal_year(inp: EngineInput) -> AnalysisResult:
     typical = load_typical_year(inp.conn)
     if len(typical) == 0:
         return AnalysisResult.refuse(KIND, "there is no typical weather year yet; run `python -m hvac weather normals` to build it")
-    heat = changepoint.fit_heating(inp.days)
-    cool = changepoint.fit_cooling(inp.days)
+    heat = changepoint.fit_heating(inp.days, hours=inp.hours, tz=tz)
+    cool = changepoint.fit_cooling(inp.days, hours=inp.hours, tz=tz)
     if not heat.ok and not _usable_model(cool):
         return rate(heat, cool, typical, tz)   # refused: nothing to simulate
     simulated: dict[str, tuple[float | None, str | None]] = {}

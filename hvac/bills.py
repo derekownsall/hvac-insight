@@ -148,10 +148,12 @@ _DATE_LIKE = re.compile(r"^\d{1,2}-\d{1,2}-\d{2,4}$|^\d{4}-\d{2}-\d{2}$")
 _ID_LABEL = re.compile(r"\b(account|acct|customer|meter|invoice|service\s+id|premise)(\s*(number|no\.?|num|#|id))?\s*[:#]?\s*"
                        r"[A-Z0-9*-]*\d[A-Z0-9*-]*", re.I)
 _LONG_NUMBER = re.compile(r"\d{7,}|\b\d+(?:-\d+){2,}\b")
+_EMAIL_BILL = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 
 
 def _redact(text: str) -> str:
     text = _ID_LABEL.sub(lambda m: f"{m.group(1)} …", text)
+    text = _EMAIL_BILL.sub("…", text)
     return _LONG_NUMBER.sub(lambda m: m.group() if _DATE_LIKE.match(m.group()) else "…", text)
 
 

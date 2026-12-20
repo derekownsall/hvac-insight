@@ -6,6 +6,10 @@
   <div id="perf-scatter" class="figure"></div>
   <div class="details">
     <p id="perf-scatter-note"></p>
+    <div class="explain-pair">
+      <p class="explain-plain">Each dot is one day. Colder days sit further left and use more run time. The line shows the usual pattern so you can spot unusually heavy or light days.</p>
+      <p class="explain-tech explain-note">OLS with HAC (Newey-West bandwidth ⌊4(n/100)<sup>2/9</sup>⌋) and calendar-gap-aware lag-1 ρ. Balance point T<sub>b</sub> is selected on a 0.5 °F grid requiring ≥ 3 days on both the load and flat sides; otherwise the model falls back to a 2P linear fit. Uncertainty uses block-bootstrap draws re-running the grid search, with outlier-guarded MAD SD. VIF &gt; 10 drops collinear optional terms.</p>
+    </div>
     <p>Days with data gaps, a configuration change or an accepted tag are left out of the fits. Days and months are in {{ tz }}.</p>
   </div>
 </section>
@@ -24,7 +28,10 @@
 </section>
 <section>
   <h2 class="ask">What does each model say?</h2>
-  <p class="details">The thermal model shows BTU/h once the rated heat-pump outputs are entered in <a href="/settings">Settings</a> and the fit has long cold runs; otherwise values relative to the air's heat capacity. Ranges are 90% intervals.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Each card below is a separate check on your house and heat pump. Switch to <strong>Technical</strong> at the top anytime for equations and confidence ranges.</p>
+    <p class="explain-tech explain-note">The thermal model is a 2R2C grey-box state-space network discretized via exact zero-order hold and fit by Kalman-filter ML accounting for 1 °F rounding variance (1/12) and step-midpoint observations. Absolute UA/C<sub>a</sub> anchoring requires aux-free cold runs, enforces a monotone capacity curve, applies duct efficiency (default 0.85), and carries a ±25% systematic band. Typical-year hours cap covariates to their fitted range and apply month×hour station-bias correction when ≥ 200 overlap hours exist.</p>
+  </div>
   <div id="perf-cards"></div>
 </section>
 {% endblock %}

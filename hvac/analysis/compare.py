@@ -443,10 +443,9 @@ def _normal_year(conn, tz, before_fit: AnalysisResult, after_days: pd.DataFrame,
         return None, None, {"normal_year_note": f"the after period cannot be rated alone: {after_fit.refusal}"}
     if after_fit.details.get("early"):
         return None, None, {"normal_year_note": season.refuse_early("after", after_fit.n)}
-    if season.mode == "cool":
-        why = _unrateable(days, before_fit, season, "before") or _unrateable(days, after_fit, season, "after")
-        if why:
-            return None, None, {"normal_year_note": why}
+    why = _unrateable(days, before_fit, season, "before") or _unrateable(days, after_fit, season, "after")
+    if why:
+        return None, None, {"normal_year_note": why}
     hb, db_ = _hours_draws(days, before_fit, season.cp_kind)
     ha, da = _hours_draws(days, after_fit, season.cp_kind)
     iv = None
@@ -610,8 +609,9 @@ def _sun_term_points(fit: AnalysisResult, ub: pd.DataFrame, ua: pd.DataFrame, pr
     coef = fit.values.get("sun_coef")
     if "sun" not in (fit.details or {}).get("terms", ()) or coef is None or not math.isfinite(coef) or pred_mean <= 0:
         return None
-    sb = float(pd.to_numeric(ub.get("sun_kwh"), errors="coerce").mean())
-    sa = float(pd.to_numeric(ua.get("sun_kwh"), errors="coerce").mean())
+    sun_col = (fit.details or {}).get("sun_col") or "sun_kwh"
+    sb = float(pd.to_numeric(ub.get(sun_col), errors="coerce").mean())
+    sa = float(pd.to_numeric(ua.get(sun_col), errors="coerce").mean())
     if not (math.isfinite(sb) and math.isfinite(sa)):
         return None
     return abs(coef * (sa - sb)) / pred_mean * 100.0
@@ -775,6 +775,11 @@ def _compare(conn: sqlite3.Connection, before: tuple, after: tuple, season: Seas
     else:
         details["model_note"] = why
     details["caveats"] = caveats + _season_caveats(weather, details["method"], season)
+    if (fit.details or {}).get("balance_point_observed") is False:
+        details["caveats"].append(
+            "the before period had no flat-side days to observe the balance point (2P linear model used); "
+            "the comparison grade is capped at C"
+        )
     if season.mode == "cool":
         details["caveats"] += _humidity_caveats(weather, details["method"], fit.details.get("terms", ()),
                                                rb is not None and rb.ok and rb.details.get("w_ref_gkg") is not None)
@@ -799,7 +804,10 @@ def _compare(conn: sqlite3.Connection, before: tuple, after: tuple, season: Seas
     if hours is not None and hiv is not None:
         intervals[f"normal_year_{season.name}_hours_change"] = hiv
 
-    return AnalysisResult(kind=KIND, ok=True, n=int(fit.n), grade=fit.grade, values=values, intervals=intervals,
+    out_grade = fit.grade
+    if (fit.details or {}).get("balance_point_observed") is False and out_grade in ("A", "B"):
+        out_grade = "C"
+    return AnalysisResult(kind=KIND, ok=True, n=int(fit.n), grade=out_grade, values=values, intervals=intervals,
                           metrics={"cv_rmse": fit.metrics.get("cv_rmse", float("nan"))}, details=details)
 
 

@@ -2,6 +2,17 @@ services:
   hvac:
     build: .
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       HVAC_DATA: /data
       # Opened by a name other than an IP address, localhost or *.ts.net? List it here:

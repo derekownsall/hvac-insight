@@ -128,6 +128,34 @@ def _out(df: pd.DataFrame) -> pd.Series:
     return _col(df, "out_eff").fillna(real) if "out_eff" in df.columns else real
 
 
+def _has_house_temp_eff(df: pd.DataFrame) -> bool:
+    """True when ``house_temp.apply`` already added ``out_eff`` with finite readings."""
+    return "out_eff" in df.columns and bool(_col(df, "out_eff").notna().any())
+
+
+def _effective_out(df: pd.DataFrame) -> tuple[np.ndarray, float, str | None, bool, np.ndarray]:
+    """Compute effective outdoor temperature ``T_eff = T_out - (T_in - T_ref)`` (H1).
+
+    Never double-counts ``house_temp.out_eff``: when ``out_eff`` is already present and populated,
+    it is used as-is with no setpoint/indoor shift. Otherwise prefers ``indoor_mean`` (>= MIN_PRESENT
+    non-null) and falls back to ``setpoint_mean``.
+
+    Returns ``(out_eff, t_ref, source, constrained, shift_per_day)``."""
+    real = _col(df, "out_mean").to_numpy()
+    if _has_house_temp_eff(df):
+        eff = _col(df, "out_eff").fillna(_col(df, "out_mean")).to_numpy()
+        return eff, 0.0, "out_eff", False, np.zeros_like(real)
+    for src in ("indoor_mean", "setpoint_mean"):
+        if src in df.columns:
+            s = _col(df, src)
+            if s.notna().mean() >= MIN_PRESENT and s.notna().any():
+                t_ref = float(np.nanmedian(s.to_numpy()))
+                t_in = s.fillna(t_ref).to_numpy()
+                shift = t_in - t_ref
+                return real - shift, t_ref, src, True, shift
+    return real, 0.0, None, False, np.zeros_like(real)
+
+
 def _usable(days: pd.DataFrame, y_col: str | None, season: str | None) -> pd.DataFrame:
     """Non-excluded days of ``season`` with a known mean outdoor temperature and runtime, by date."""
     if len(days) == 0 or "out_mean" not in days.columns:
@@ -147,39 +175,117 @@ def _iso(index) -> tuple[str | None, str | None]:
     return pd.Timestamp(index[0]).date().isoformat(), pd.Timestamp(index[-1]).date().isoformat()
 
 
-def _term_arrays(df: pd.DataFrame, terms: list[str], ref: float, humidity_ref: float = 0.0) -> dict[str, np.ndarray]:
-    """The Tb-independent regressors (sun, snow, setpoint, humidity) and raw wind, as float arrays."""
+def _term_arrays(
+    df: pd.DataFrame,
+    terms: list[str],
+    ref: float,
+    humidity_ref: float = 0.0,
+    wind_ref: float = 0.0,
+    sun_ref: float = 0.0,
+    sun_col: str = "sun_kwh",
+) -> dict[str, np.ndarray]:
+    """The Tb-independent regressors (centered sun, snow, legacy setpoint, centered humidity) and centered wind, as float arrays."""
     out: dict[str, np.ndarray] = {}
     for t in terms:
-        v = _col(df, _TERM_COL[t]).to_numpy()
+        col_name = sun_col if t == "sun" else _TERM_COL[t]
+        v = _col(df, col_name).to_numpy()
         if t == "snow":
             v = np.where(np.isnan(v), np.nan, (v > SNOW_DEPTH_M).astype("float64"))
         elif t == "setpoint":
             v = v - ref
         elif t == "humidity":
             v = v - humidity_ref
+        elif t == "wind":
+            v = v - wind_ref
+        elif t == "sun":
+            v = v - sun_ref
         out[t] = v
     return out
 
 
-def _design(sign: float, tb: float, out: np.ndarray, extra: dict[str, np.ndarray], terms: list[str]) -> np.ndarray:
+def _hourly_temps_by_day(hours: pd.DataFrame | None, index: pd.Index, tz: str = "America/New_York",
+                         min_hours: int = 20) -> list[np.ndarray | None]:
+    """Per day in ``index``, an array of hourly outdoor temperatures if ``hours`` has >= ``min_hours`` readings."""
+    if hours is None or len(hours) == 0 or "temp" not in hours.columns:
+        return [None] * len(index)
+    h_idx = pd.DatetimeIndex(hours.index)
+    if h_idx.tz is not None:
+        h_dates = h_idx.tz_convert(tz).tz_localize(None).normalize()
+    else:
+        h_dates = h_idx.normalize()
+    temps = pd.to_numeric(hours["temp"], errors="coerce")
+    grouped = temps.groupby(h_dates)
+    lookup: dict[pd.Timestamp, np.ndarray] = {}
+    for d, s in grouped:
+        vals = s.dropna().to_numpy(dtype="float64")
+        if len(vals) >= min_hours:
+            lookup[pd.Timestamp(d).normalize()] = vals
+    return [lookup.get(pd.Timestamp(d).normalize()) for d in index]
+
+
+def _degree_days(
+    sign: float,
+    tb: float,
+    out: np.ndarray,
+    *,
+    hourly: list[np.ndarray | None] | None = None,
+    shift: np.ndarray | None = None,
+    clip: bool = True,
+) -> np.ndarray:
+    """Degree-days per day for balance point ``tb``. Uses hourly degree-hours when available (M1, Jensen-safe),
+    falling back to daily mean ``out``."""
+    if not clip:
+        return sign * (tb - out)
+    if hourly is None:
+        return np.maximum(0.0, sign * (tb - out))
+    dd = np.maximum(0.0, sign * (tb - out)).astype("float64", copy=True)
+    for i, th in enumerate(hourly):
+        if th is not None:
+            th_eff = th - shift[i] if shift is not None else th
+            dd[i] = float(np.mean(np.maximum(0.0, sign * (tb - th_eff))))
+    return dd
+
+
+def _design(
+    sign: float,
+    tb: float,
+    out: np.ndarray,
+    extra: dict[str, np.ndarray],
+    terms: list[str],
+    *,
+    hourly: list[np.ndarray | None] | None = None,
+    shift: np.ndarray | None = None,
+    clip: bool = True,
+) -> np.ndarray:
     """Columns: const, degree-days, then the terms in ``terms`` order. ``sign`` +1 heating, -1 cooling."""
-    dd = np.maximum(0.0, sign * (tb - out))
+    dd = _degree_days(sign, tb, out, hourly=hourly, shift=shift, clip=clip)
     cols = [np.ones_like(out), dd]
     for t in terms:
         cols.append(extra[t] * dd / 24.0 if t == "wind" else extra[t])
     return np.column_stack(cols)
 
 
-def _grid_search(y: np.ndarray, out: np.ndarray, extra: dict[str, np.ndarray], terms: list[str], sign: float,
-                 grid: tuple[float, float, float]) -> tuple[float, float] | None:
-    """(tb, sse) of the best candidate balance point, or None if no candidate is usable."""
+def _grid_search(
+    y: np.ndarray,
+    out: np.ndarray,
+    extra: dict[str, np.ndarray],
+    terms: list[str],
+    sign: float,
+    grid: tuple[float, float, float],
+    *,
+    hourly: list[np.ndarray | None] | None = None,
+    shift: np.ndarray | None = None,
+) -> tuple[float, float] | None:
+    """(tb, sse) of the best candidate balance point, or None if no candidate has >= MIN_HINGE_DAYS
+    on the load side and >= MIN_FLAT_DAYS on the flat side (C2)."""
     best: tuple[float, float] | None = None
     lo, hi, step = grid
     for tb in np.arange(lo, hi + step / 2, step):
         if np.count_nonzero(sign * (tb - out) > 0) < MIN_HINGE_DAYS:
             continue
-        X = _design(sign, float(tb), out, extra, terms)
+        if np.count_nonzero(sign * (tb - out) <= 0) < MIN_FLAT_DAYS:
+            continue
+        X = _design(sign, float(tb), out, extra, terms, hourly=hourly, shift=shift)
         beta = np.linalg.lstsq(X, y, rcond=None)[0]
         sse = float(np.sum((y - X @ beta) ** 2))
         if best is None or sse < best[1] - 1e-12:
@@ -187,11 +293,44 @@ def _grid_search(y: np.ndarray, out: np.ndarray, extra: dict[str, np.ndarray], t
     return best
 
 
-def _metrics(y: np.ndarray, yhat: np.ndarray, p: int) -> tuple[dict[str, float], str]:
+def _vif_screen(X: np.ndarray, terms: list[str], max_vif: float = 10.0) -> tuple[list[str], dict[str, str]]:
+    """Iteratively drop optional terms whose VIF in the full design matrix exceeds ``max_vif`` (M11)."""
+    kept = list(terms)
+    dropped: dict[str, str] = {}
+    cols = [X[:, i] for i in range(X.shape[1])]  # 0: const, 1: dd, 2..: terms
+    while kept:
+        # Regressors without intercept: [dd, *kept]
+        R = np.column_stack(cols[1:])
+        if R.shape[1] < 2:
+            break
+        vifs: list[tuple[float, int]] = []
+        for idx in range(len(kept)):
+            j = idx + 1  # column inside R
+            y_j = R[:, j]
+            denom = float(np.sum((y_j - y_j.mean()) ** 2))
+            if denom <= 1e-12:
+                vifs.append((float("inf"), idx))
+                continue
+            others = np.column_stack([np.ones(R.shape[0]), np.delete(R, j, axis=1)])
+            beta = np.linalg.lstsq(others, y_j, rcond=None)[0]
+            sse = float(np.sum((y_j - others @ beta) ** 2))
+            r2 = 1.0 - sse / denom
+            vif = float("inf") if r2 >= 1.0 - 1e-12 else 1.0 / (1.0 - r2)
+            vifs.append((vif, idx))
+        worst_vif, worst_idx = max(vifs, key=lambda pair: pair[0])
+        if worst_vif <= max_vif:
+            break
+        bad = kept.pop(worst_idx)
+        cols.pop(2 + worst_idx)
+        dropped[bad] = f"collinear with other predictors (VIF={worst_vif:.1f})"
+    return kept, dropped
+
+
+def _metrics(y: np.ndarray, yhat: np.ndarray, p: int, dates=None) -> tuple[dict[str, float], str]:
     cv, bias = cv_rmse(y, yhat, p), nmbe(y, yhat, p)
     sst = float(np.sum((y - y.mean()) ** 2))
     r2 = 1.0 - float(np.sum((y - yhat) ** 2)) / sst if sst > 0 else float("nan")
-    metrics = {"cv_rmse": cv, "nmbe": bias, "r2": r2, "rho": lag1_autocorr(y - yhat)}
+    metrics = {"cv_rmse": cv, "nmbe": bias, "r2": r2, "rho": lag1_autocorr(y - yhat, dates=dates)}
     return metrics, grade(cv, bias, "daily")
 
 
@@ -200,7 +339,13 @@ def _conf(fit, names: list[str]) -> dict[str, tuple[float, float]]:
     return {n: (float(ci[i, 0]), float(ci[i, 1])) for i, n in enumerate(names)}
 
 
-def _boot_conf(draws: dict[str, np.ndarray], estimates: dict[str, float], blocks: int) -> dict[str, tuple[float, float]]:
+def _boot_conf(
+    draws: dict[str, np.ndarray],
+    estimates: dict[str, float],
+    blocks: int,
+    *,
+    bp_bounds: tuple[float, float] | None = None,
+) -> dict[str, tuple[float, float]]:
     """``stats.bootstrap_interval`` for every name in ``estimates``; empty when fewer than ``MIN_BOOT_SHARE`` of the
     draws are usable (a draw whose grid search found no balance point is NaN in every column)."""
     if not draws:
@@ -211,8 +356,11 @@ def _boot_conf(draws: dict[str, np.ndarray], estimates: dict[str, float], blocks
         return {}
     out: dict[str, tuple[float, float]] = {}
     for name, est in estimates.items():
+        if est is None or not np.isfinite(est):
+            continue
         try:
-            out[name] = bootstrap_interval(draws[name], est, blocks, CI_LEVEL)
+            bounds = bp_bounds if name == "balance_point" else None
+            out[name] = bootstrap_interval(draws[name], est, blocks, CI_LEVEL, robust=True, bounds=bounds)
         except ValueError:
             pass
     return out
@@ -346,7 +494,13 @@ def _early_hinge(kind: str, df: pd.DataFrame, extended: bool) -> AnalysisResult:
 
 
 # ---------------------------------------------------------------------------------- hinge models
-def _fit_hinge(kind: str, days: pd.DataFrame, extended: bool) -> AnalysisResult:
+def _fit_hinge(
+    kind: str,
+    days: pd.DataFrame,
+    extended: bool,
+    hours: pd.DataFrame | None = None,
+    tz: str = "America/New_York",
+) -> AnalysisResult:
     season, y_col, sign = _SEASON[kind], _Y_COL[kind], (1.0 if kind == "cp_heat" else -1.0)
     low = "heating" if kind == "cp_heat" else "cooling"
     df = _usable(days, y_col, season)
@@ -361,22 +515,31 @@ def _fit_hinge(kind: str, days: pd.DataFrame, extended: bool) -> AnalysisResult:
     if n0 < MIN_DAYS:
         return _early_hinge(kind, df, extended)
 
+    # H2: prefer south-wall vertical irradiance over horizontal GHI when available
+    sun_col = "sun_kwh"
+    if "wall_s_kwh" in df.columns and _col(df, "wall_s_kwh").notna().mean() >= MIN_PRESENT:
+        sun_col = "wall_s_kwh"
+
     # which optional terms the data can support
+    # H1: setpoint is handled via effective outdoor temperature (constrained coef = HLI), not a free additive term
     dropped: dict[str, str] = {}
     terms: list[str] = []
     if extended:
         for t in _TERM_ORDER:
-            if t in _NOT_A_TERM[kind]:
+            if t in _NOT_A_TERM[kind] or t == "setpoint":
                 continue
-            v = _col(df, _TERM_COL[t])
+            col_name = sun_col if t == "sun" else _TERM_COL[t]
+            v = _col(df, col_name)
             if v.notna().mean() < MIN_PRESENT:
                 dropped[t] = "missing data"
             else:
                 terms.append(t)
         if terms:
-            df = df[np.logical_and.reduce([_col(df, _TERM_COL[t]).notna().to_numpy() for t in terms])]
+            df = df[np.logical_and.reduce([_col(df, sun_col if t == "sun" else _TERM_COL[t]).notna().to_numpy() for t in terms])]
+        out_check, _, _, _, _ = _effective_out(df)
         for t in list(terms):
-            v = _col(df, _TERM_COL[t])
+            col_name = sun_col if t == "sun" else _TERM_COL[t]
+            v = _col(df, col_name)
             if t == "snow":
                 snowy = int((v > SNOW_DEPTH_M).sum())
                 if min(snowy, len(v) - snowy) < MIN_FLAT_DAYS:
@@ -385,8 +548,11 @@ def _fit_hinge(kind: str, days: pd.DataFrame, extended: bool) -> AnalysisResult:
             elif not v.std() > 0:
                 dropped[t] = "no variation"
                 terms.remove(t)
-            elif t == "humidity" and abs(float(np.corrcoef(v, _out(df))[0, 1])) > MAX_HUMIDITY_CORR:
+            elif t == "humidity" and abs(float(np.corrcoef(v, out_check)[0, 1])) > MAX_HUMIDITY_CORR:
                 # warm air holds more water: when the two moved as one, neither effect can be told from the other
+                dropped[t] = "moves with the temperature too closely to tell them apart"
+                terms.remove(t)
+            elif t in ("wind", "sun") and abs(float(np.corrcoef(v, out_check)[0, 1])) > MAX_HUMIDITY_CORR:
                 dropped[t] = "moves with the temperature too closely to tell them apart"
                 terms.remove(t)
     n = len(df)
@@ -395,7 +561,7 @@ def _fit_hinge(kind: str, days: pd.DataFrame, extended: bool) -> AnalysisResult:
             kind, f"only {n} {low} days have all the weather and setpoint values the model needs; it needs at least {MIN_DAYS} days", n=n
         )
 
-    out = _out(df).to_numpy()
+    out, sp_ref, sp_source, sp_constrained, sp_shift = _effective_out(df)
     y = _col(df, y_col).to_numpy()
     spread = float(out.max() - out.min())
     if spread < MIN_TEMP_RANGE_F:
@@ -408,69 +574,124 @@ def _fit_hinge(kind: str, days: pd.DataFrame, extended: bool) -> AnalysisResult:
     if y.sum() <= 0:
         return AnalysisResult.refuse(kind, f"no {low} runtime was recorded on any of these {n} days, so there is nothing to model", n=n)
 
-    ref = float(np.median(_col(df, "setpoint_mean"))) if "setpoint" in terms else 0.0
+    # M1: hourly degree-hours when available (Jensen-safe), else daily mean
+    hourly_by_day = _hourly_temps_by_day(hours, df.index, tz=tz)
+    use_hourly = sum(1 for a in hourly_by_day if a is not None) >= MIN_PRESENT * n
+    dd_hourly = hourly_by_day if use_hourly else None
+
     humidity_ref = float(np.median(_col(df, "out_w"))) if "humidity" in terms else 0.0
-    extra = _term_arrays(df, terms, ref, humidity_ref)
+    wind_ref = float(np.mean(_col(df, "wind_mean"))) if "wind" in terms else 0.0
+    sun_ref = float(np.mean(_col(df, sun_col))) if "sun" in terms else 0.0
+    extra = _term_arrays(df, terms, sp_ref, humidity_ref, wind_ref, sun_ref=sun_ref, sun_col=sun_col)
     grid = GRID[kind]
-    found = _grid_search(y, out, extra, terms, sign, grid)
-    if found is None:
-        return AnalysisResult.refuse(
-            kind, f"no usable balance point: fewer than {MIN_HINGE_DAYS} days fall on the {low} side of any temperature between "
-                  f"{grid[0]:.0f} and {grid[1]:.0f} F", n=n,
-        )
-    tb = found[0]
+    found = _grid_search(y, out, extra, terms, sign, grid, hourly=dd_hourly, shift=sp_shift)
+
+    # C2: if no candidate balance point has >= MIN_FLAT_DAYS on the flat side, fall back to a 2P linear model
+    is_2p = found is None
+    prior_tb = EARLY_PRIOR_TB[kind]
+    if is_2p:
+        tb_fit = prior_tb
+        tb_val: float | None = None
+        model_form = "2P"
+        n_extra_p = 0
+    else:
+        tb_fit = found[0]
+        tb_val = tb_fit
+        model_form = "3P"
+        n_extra_p = 1
+
+    # M11: VIF screening on the full design matrix at the chosen Tb
+    if terms:
+        X_full = _design(sign, tb_fit, out, extra, terms, hourly=dd_hourly if not is_2p else None, shift=sp_shift, clip=not is_2p)
+        kept_terms, vif_dropped = _vif_screen(X_full, terms)
+        if vif_dropped:
+            dropped.update(vif_dropped)
+            terms = kept_terms
 
     names = ["b0", _SLOPE_KEY[kind]] + [_TERM_KEY[t] for t in terms]
-    X = _design(sign, tb, out, extra, terms)
-    fit = ols_hac(y, pd.DataFrame(X, columns=names), use_t=True)
+    X = _design(sign, tb_fit, out, extra, terms, hourly=dd_hourly if not is_2p else None, shift=sp_shift, clip=not is_2p)
+    fit = ols_hac(y, pd.DataFrame(X, columns=names), maxlags=None, use_t=True)
     yhat = np.asarray(fit.fittedvalues, dtype=float)
-    metrics, g = _metrics(y, yhat, X.shape[1] + 1)  # +1: the balance point is a fitted parameter
+    n_params = X.shape[1] + n_extra_p
+    metrics, g = _metrics(y, yhat, n_params, dates=df.index)
 
-    values: dict[str, float | None] = {"b0": None, _SLOPE_KEY[kind]: None, "balance_point": tb}
+    values: dict[str, float | None] = {"b0": None, _SLOPE_KEY[kind]: None, "balance_point": tb_val}
     values.update({k: None for t, k in _TERM_KEY.items() if t not in _NOT_A_TERM[kind]})
     values.update({nm: float(b) for nm, b in zip(names, np.asarray(fit.params, dtype=float))})
+    # H1: keep setpoint_coef key in params for API compatibility, set to implied HLI/HGI when constrained
+    if sp_constrained:
+        values["setpoint_coef"] = float(values[_SLOPE_KEY[kind]])
     hac = _conf(fit, names)
 
-    # block bootstrap repeating the grid search: intervals for every coefficient and the balance point
+    # block bootstrap: repeating grid search for 3P; fixed Tb linear fit for 2P
     cols = {"out": out, "y": y, **{f"x_{t}": extra[t] for t in terms}}
     frame = pd.DataFrame(cols, index=df.index)
-
-    draw_names = names + ["balance_point"]
+    draw_names = names if is_2p else names + ["balance_point"]
 
     def stat(d: pd.DataFrame) -> dict:
         ex = {t: d[f"x_{t}"].to_numpy() for t in terms}
         yd, od = d["y"].to_numpy(), d["out"].to_numpy()
-        r = _grid_search(yd, od, ex, terms, sign, grid)
-        if r is None:
-            return dict.fromkeys(draw_names, float("nan"))
-        beta = np.linalg.lstsq(_design(sign, r[0], od, ex, terms), yd, rcond=None)[0]
-        return dict(zip(draw_names, [*map(float, beta), r[0]]))
+        active_t = [t for t in terms if np.nanstd(ex[t]) > 1e-12]
+        if is_2p:
+            tb_d = prior_tb
+            X_d = _design(sign, tb_d, od, ex, active_t, clip=False)
+        else:
+            r = _grid_search(yd, od, ex, active_t, sign, grid)
+            if r is None:
+                return dict.fromkeys(draw_names, float("nan"))
+            tb_d = r[0]
+            X_d = _design(sign, tb_d, od, ex, active_t)
+        beta = np.linalg.lstsq(X_d, yd, rcond=None)[0]
+        res_map = dict.fromkeys(draw_names, float("nan"))
+        res_map["b0"] = float(beta[0])
+        res_map[_SLOPE_KEY[kind]] = float(beta[1])
+        for i, t in enumerate(active_t):
+            res_map[_TERM_KEY[t]] = float(beta[2 + i])
+        if not is_2p:
+            res_map["balance_point"] = tb_d
+        return res_map
 
     bootstrap_params = None
     blocks = n_blocks(frame, "7D")
     draws = block_bootstrap(frame, stat, block="7D", n=BOOT_N, min_blocks=MIN_BLOCKS)
     rows = np.column_stack([draws[nm] for nm in draw_names])
     usable = int(np.isfinite(rows).all(axis=1).sum())
-    intervals = _boot_conf(draws, {nm: values[nm] for nm in draw_names}, blocks)
+    bp_grid_edge_share = 0.0
+    if not is_2p and usable > 0:
+        bp_draws = draws["balance_point"][np.isfinite(draws["balance_point"])]
+        if len(bp_draws):
+            bp_grid_edge_share = float(np.mean((bp_draws <= grid[0]) | (bp_draws >= grid[1])))
+    intervals = _boot_conf(draws, {nm: values[nm] for nm in draw_names}, blocks, bp_bounds=(grid[0], grid[1]))
     method = "bootstrap"
     if not all(nm in intervals for nm in names):
         log.info("%s: bootstrap intervals unavailable (%d blocks, %d of %d draws usable); HAC at the fitted balance point", kind, blocks, usable, BOOT_N)
         method = "hac"
         intervals = {**hac, **({"balance_point": intervals["balance_point"]} if "balance_point" in intervals else {})}
     if usable:
-        # every usable draw's coefficient vector (incl. the balance point), kept for the normal-year rating's intervals
         bootstrap_params = rows[np.isfinite(rows).all(axis=1)].tolist()
 
-    far = int(np.count_nonzero(sign * (tb - out) <= 0))
+    # M2 / H2: record fitted ranges for every kept covariate
+    cov_ranges: dict[str, list[float]] = {}
+    for t in terms:
+        col_name = sun_col if t == "sun" else _TERM_COL[t]
+        vals = _col(df, col_name).dropna()
+        if len(vals):
+            cov_ranges[col_name] = [float(vals.min()), float(vals.max())]
+
+    far = 0 if is_2p else int(np.count_nonzero(sign * (tb_fit - out) <= 0))
     first, last = _iso(df.index)
     details = {
-        "model": kind, "season": season, "y": y_col, "terms": terms, "dropped_terms": dropped, "extended": extended,
-        "setpoint_ref": ref, "humidity_ref": humidity_ref, "n_params": X.shape[1] + 1, "grid": list(grid), "first_day": first, "last_day": last,
-        "balance_point_at_grid_edge": bool(tb <= grid[0] or tb >= grid[1]),
-        # False when almost no day lies on the no-load side: the kink was never seen, so the balance point is a lower/upper bound
-        "balance_point_observed": far >= MIN_FLAT_DAYS,
+        "model": kind, "model_form": model_form, "season": season, "y": y_col, "terms": terms, "dropped_terms": dropped,
+        "extended": extended, "setpoint_ref": sp_ref, "setpoint_source": sp_source, "setpoint_constrained": sp_constrained,
+        "humidity_ref": humidity_ref, "wind_ref": wind_ref, "sun_ref": sun_ref, "sun_col": sun_col,
+        "cov_ranges": cov_ranges, "degree_day_method": "hourly" if use_hourly else "daily_mean",
+        "n_params": n_params, "grid": list(grid), "first_day": first, "last_day": last,
+        "balance_point_at_grid_edge": False if is_2p else bool(tb_fit <= grid[0] or tb_fit >= grid[1]),
+        "balance_point_observed": (not is_2p) and (far >= MIN_FLAT_DAYS),
+        **({"balance_point_held": True, "balance_point_prior": prior_tb} if is_2p else {}),
         "out_min": float(out.min()), "out_max": float(out.max()),
         "interval_method": method, "bootstrap_blocks": blocks, "bootstrap_draws": usable, "bootstrap_n": BOOT_N,
+        "bootstrap_grid_edge_share": bp_grid_edge_share,
     }
     if bootstrap_params:
         details["bootstrap_param_names"] = draw_names
@@ -478,18 +699,20 @@ def _fit_hinge(kind: str, days: pd.DataFrame, extended: bool) -> AnalysisResult:
     return AnalysisResult(kind=kind, ok=True, n=n, grade=g, values=values, intervals=intervals, metrics=metrics, details=details)
 
 
-def fit_heating(days: pd.DataFrame, extended: bool = True) -> AnalysisResult:
+def fit_heating(days: pd.DataFrame, extended: bool = True, hours: pd.DataFrame | None = None,
+                tz: str = "America/New_York") -> AnalysisResult:
     """Heating change-point model (kind ``cp_heat``); see the module note. From 21 usable heating days a full result
     (refused under 15 F of outdoor-temperature spread); from 5 to 20 an early estimate (``details["early"]``, needs 6 F
     of spread); below 5 a refusal. ``extended=False`` fits only ``b0 + b1*HDD_b``."""
-    return _fit_hinge("cp_heat", days, extended)
+    return _fit_hinge("cp_heat", days, extended, hours=hours, tz=tz)
 
 
-def fit_cooling(days: pd.DataFrame, extended: bool = True) -> AnalysisResult:
+def fit_cooling(days: pd.DataFrame, extended: bool = True, hours: pd.DataFrame | None = None,
+                tz: str = "America/New_York") -> AnalysisResult:
     """Cooling change-point model (kind ``cp_cool``): CDD with a 55-80 F grid; same terms as heating
     except snow, plus outdoor moisture. Values are ``heat_gain_index`` (minutes per F-day), ``balance_point``,
     ``humidity_coef`` (minutes per g/kg of outdoor moisture above ``details["humidity_ref"]``) and the rest."""
-    return _fit_hinge("cp_cool", days, extended)
+    return _fit_hinge("cp_cool", days, extended, hours=hours, tz=tz)
 
 
 # ---------------------------------------------------------------------------------- 5-parameter
@@ -551,10 +774,13 @@ _NIGHT_COLUMNS = ("run_frac", "temp", "sun_elevation")
 
 
 def _night_search(y: np.ndarray, hours_n: np.ndarray, X: np.ndarray) -> tuple[int, float] | None:
-    """(column of ``X``, sse) of the best balance point; ``X[:, j]`` is the night's degree-days at grid point j."""
+    """(column of ``X``, sse) of the best balance point; ``X[:, j]`` is the night's degree-days at grid point j.
+    Requires >= MIN_HINGE_DAYS on the load side and >= MIN_FLAT_DAYS on the flat side (C2)."""
     best: tuple[int, float] | None = None
     for j in range(X.shape[1]):
         if np.count_nonzero(X[:, j] > 0) < MIN_HINGE_DAYS:
+            continue
+        if np.count_nonzero(X[:, j] <= 0) < MIN_FLAT_DAYS:
             continue
         D = np.column_stack([hours_n, X[:, j]])
         beta = np.linalg.lstsq(D, y, rcond=None)[0]
@@ -660,26 +886,40 @@ def _fit_night(kind: str, hours: pd.DataFrame) -> AnalysisResult:
     if early:
         return _early_night(kind, y, hours_n, X, grid, out_mean, spread, nights, n_all, first_hour)
     found = _night_search(y, hours_n, X)
-    if found is None:
-        return AnalysisResult.refuse(
-            kind, f"no usable balance point: fewer than {MIN_HINGE_DAYS} nights fall on the {low} side of any temperature between "
-                  f"{lo:.0f} and {hi:.0f} F", n=nights)
-    j = found[0]
-    tb = float(grid[j])
-    D = pd.DataFrame({"b0_per_hour": hours_n, slope: X[:, j]})
-    fit = ols_hac(y, D, use_t=True)
+    is_2p = found is None
+    prior_tb = EARLY_PRIOR_TB[kind]
+    if is_2p:
+        dd_2p = np.bincount(pos, weights=sign * (prior_tb - t_h), minlength=nights) / 24.0
+        D = pd.DataFrame({"b0_per_hour": hours_n, slope: dd_2p})
+        tb_val: float | None = None
+        model_form = "2P"
+        n_params = 2
+        j = None
+    else:
+        j = found[0]
+        tb_val = float(grid[j])
+        D = pd.DataFrame({"b0_per_hour": hours_n, slope: X[:, j]})
+        model_form = "3P"
+        n_params = 3
+    fit = ols_hac(y, D, maxlags=None, use_t=True)
     yhat = np.asarray(fit.fittedvalues, dtype=float)
-    metrics, gr = _metrics(y, yhat, 3)  # two coefficients plus the balance point
+    metrics, gr = _metrics(y, yhat, n_params, dates=pd.DatetimeIndex(first_hour.to_numpy()))
     params = dict(zip(D.columns, np.asarray(fit.params, dtype=float)))
-    values: dict[str, float | None] = {slope: float(params[slope]), "balance_point": tb,
+    values: dict[str, float | None] = {slope: float(params[slope]), "balance_point": tb_val,
                                        "b0_per_hour": float(params["b0_per_hour"])}
     hac = _conf(fit, list(D.columns))
     boot = pd.DataFrame(X, index=pd.DatetimeIndex(first_hour.to_numpy()).as_unit("ns"), columns=[f"x{k}" for k in range(len(grid))])
     boot["y"], boot["h"] = y, hours_n
     xcols = [f"x{k}" for k in range(len(grid))]
+    if is_2p:
+        boot["dd2p"] = dd_2p
 
     def stat(d: pd.DataFrame) -> dict:
-        yd, hd, Xd = d["y"].to_numpy(), d["h"].to_numpy(), d[xcols].to_numpy()
+        yd, hd = d["y"].to_numpy(), d["h"].to_numpy()
+        if is_2p:
+            beta = np.linalg.lstsq(np.column_stack([hd, d["dd2p"].to_numpy()]), yd, rcond=None)[0]
+            return {"b0_per_hour": float(beta[0]), slope: float(beta[1])}
+        Xd = d[xcols].to_numpy()
         r = _night_search(yd, hd, Xd)
         if r is None:
             return {"b0_per_hour": float("nan"), slope: float("nan"), "balance_point": float("nan")}
@@ -687,8 +927,9 @@ def _fit_night(kind: str, hours: pd.DataFrame) -> AnalysisResult:
         return {"b0_per_hour": float(beta[0]), slope: float(beta[1]), "balance_point": float(grid[r[0]])}
 
     blocks = n_blocks(boot, "7D")
+    est_keys = ("b0_per_hour", slope) if is_2p else ("b0_per_hour", slope, "balance_point")
     intervals = _boot_conf(block_bootstrap(boot, stat, block="7D", n=BOOT_N, min_blocks=MIN_BLOCKS),
-                           {k: values[k] for k in ("b0_per_hour", slope, "balance_point")}, blocks)
+                           {k: values[k] for k in est_keys}, blocks, bp_bounds=(lo, hi))
     method = "bootstrap"
     if not all(k in intervals for k in D.columns):
         log.info("%s: bootstrap intervals unavailable (%d blocks); HAC at the fitted balance point", kind, blocks)
@@ -697,11 +938,13 @@ def _fit_night(kind: str, hours: pd.DataFrame) -> AnalysisResult:
 
     first, last = _iso(boot.index)
     details = {
-        "model": kind, "season": low, "y": "night runtime_min", "nights": nights, "nights_seen": n_all,
-        "mean_hours_per_night": float(hours_n.mean()), "settle_hours": NIGHT_SETTLE_H, "n_params": 3, "grid": list(GRID[base]),
+        "model": kind, "model_form": model_form, "season": low, "y": "night runtime_min", "nights": nights, "nights_seen": n_all,
+        "mean_hours_per_night": float(hours_n.mean()), "settle_hours": NIGHT_SETTLE_H, "n_params": n_params, "grid": list(GRID[base]),
         "first_night": first, "last_night": last, "terms": [], "dropped_terms": {},
-        "balance_point_at_grid_edge": bool(tb <= lo or tb >= hi),
-        "balance_point_observed": int(np.count_nonzero(X[:, j] <= 0)) >= MIN_FLAT_DAYS,
+        "balance_point_at_grid_edge": False if is_2p else bool(tb_val <= lo or tb_val >= hi),
+        "balance_point_observed": (not is_2p) and int(np.count_nonzero(X[:, j] <= 0)) >= MIN_FLAT_DAYS,
+        "balance_point_held": is_2p,
+        "balance_point_prior": prior_tb if is_2p else None,
         "interval_method": method, "bootstrap_blocks": blocks,
     }
     return AnalysisResult(kind=kind, ok=True, n=nights, grade=gr, values=values, intervals=intervals, metrics=metrics, details=details)
@@ -751,7 +994,11 @@ def _early_night(kind: str, y: np.ndarray, hours_n: np.ndarray, X: np.ndarray, g
 def predict(result: AnalysisResult, days: pd.DataFrame) -> pd.Series:
     """Expected runtime (minutes per day) for each row of ``days`` under a fitted model, indexed like
     ``days``. A day with a missing input the model needs gets NaN rather than a guess. Predictions are
-    not clipped: they are exactly what the fit would give. Raises ValueError for a refused result."""
+    not clipped: they are exactly what the fit would give. Raises ValueError for a refused result.
+
+    Backward compatible with old stored fits: missing ``sun_col`` defaults to ``sun_kwh``, missing
+    ``sun_ref`` defaults to ``0.0``, and fits with ``"setpoint"`` in ``details["terms"]`` keep the
+    legacy additive term instead of the constrained ``T_eff`` shift."""
     if not result.ok:
         raise ValueError(f"cannot predict from a refused fit ({result.kind}: {result.refusal})")
     v, d = result.values, result.details
@@ -761,9 +1008,30 @@ def predict(result: AnalysisResult, days: pd.DataFrame) -> pd.Series:
             + v["cool_slope"] * np.maximum(0, out - v["cooling_balance_point"])
         return pd.Series(yhat, index=days.index, name="expected_runtime_min")
     sign = 1.0 if result.kind == "cp_heat" else -1.0
-    dd = np.maximum(0.0, sign * (v["balance_point"] - out))
+    terms = list(d.get("terms") or ())
+    # H1: apply constrained setpoint shift only when the fit used it AND house_temp.out_eff is not already applied
+    if d.get("setpoint_constrained") and "setpoint" not in terms and not _has_house_temp_eff(days):
+        sp_src = d.get("setpoint_source") or "setpoint_mean"
+        sp_ref = float(d.get("setpoint_ref") or 0.0)
+        if sp_src in days.columns:
+            t_in = _col(days, sp_src).fillna(sp_ref).to_numpy()
+            out = out - (t_in - sp_ref)
+        elif "setpoint_mean" in days.columns:
+            t_in = _col(days, "setpoint_mean").fillna(sp_ref).to_numpy()
+            out = out - (t_in - sp_ref)
+    is_2p = d.get("model_form") == "2P" or v.get("balance_point") is None
+    if is_2p:
+        tb_eff = float(d.get("balance_point_prior") or EARLY_PRIOR_TB.get(result.kind, 60.0))
+        dd = sign * (tb_eff - out)
+    else:
+        dd = np.maximum(0.0, sign * (float(v["balance_point"]) - out))
     yhat = v["b0"] + v[_SLOPE_KEY[result.kind]] * dd
-    extra = _term_arrays(days, list(d["terms"]), float(d.get("setpoint_ref", 0.0)), float(d.get("humidity_ref", 0.0)))
-    for t in d["terms"]:
+    sun_col = d.get("sun_col") or "sun_kwh"
+    sun_ref = float(d.get("sun_ref") or 0.0)
+    extra = _term_arrays(
+        days, terms, float(d.get("setpoint_ref", 0.0)), float(d.get("humidity_ref", 0.0)),
+        float(d.get("wind_ref", 0.0)), sun_ref=sun_ref, sun_col=sun_col,
+    )
+    for t in terms:
         yhat = yhat + v[_TERM_KEY[t]] * (extra[t] * dd / 24.0 if t == "wind" else extra[t])
     return pd.Series(yhat, index=days.index, name="expected_runtime_min")

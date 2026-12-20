@@ -10,6 +10,7 @@
 <link rel="icon" href="/static/icon-192.png">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
 <meta name="color-scheme" content="light dark">
+<script>try{if(localStorage.getItem('hvac-explain-mode')==='tech')document.documentElement.dataset.explain='tech';}catch(e){}</script>
 <title>{{ title }} - HVAC Insight</title>
 <link rel="stylesheet" href="/static/app.css">
 {% block head %}{% endblock %}
@@ -19,13 +20,20 @@
 <a class="skip" href="#main">Skip to the page</a>
 <header class="top">
   <a class="brand" href="/">HVAC Insight</a>
+  <a id="nav-status" class="status-pill" href="/health" aria-label="Connection status" hidden><i class="dot" aria-hidden="true"></i><span id="nav-status-text"></span></a>
+  <div class="explain-toggle" role="group" aria-label="Explanation detail">
+    <button type="button" data-explain-set="plain" aria-pressed="true">Plain</button>
+    <button type="button" data-explain-set="tech" aria-pressed="false">Technical</button>
+  </div>
   <nav aria-label="Sections">{% for g in nav %}<a href="{{ g.pages[0][0] }}"{% if g.active and g.pages|length == 1 %} aria-current="page"{% endif %}{% if g.active %} class="active"{% endif %}>{{ g.label }}</a>{% endfor %}</nav>
   {% if systems and systems|length > 1 %}<label class="pick">Heat pump <select id="system-pick">{% for s in systems %}<option value="{{ s.id }}"{% if s.id == picked %} selected{% endif %}>{{ s.name }}</option>{% endfor %}</select></label>{% endif %}
+  {% if password_set %}<form class="signout" method="post" action="/logout"><button type="submit" class="small">Sign out</button></form>{% endif %}
 </header>
 {% for g in nav if g.active and g.pages|length > 1 %}<nav class="subnav" aria-label="{{ g.label }}">{% for href, label in g.pages %}<a href="{{ href }}"{% if href == path %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav>{% endfor %}
 <div class="frame">
 <aside id="rail" class="rail" aria-label="Outdoor temperature scale, °F"></aside>
 <main id="main" tabindex="-1">
+{% if demo %}<p class="demo-banner" role="note"><strong>Example data.</strong> These readings are made up; nothing here comes from your home, and nothing is recorded.</p>{% endif %}
 <div id="banner" class="banner" role="status" hidden></div>
 {% if unseen %}<p class="details">Heating heat-loss and typical-year heating figures are off: there is a heat source the app cannot see ({{ unseen }}). Cooling figures are not affected. <a href="/systems">Change this</a>.</p>{% endif %}
 {% block content %}{% endblock %}

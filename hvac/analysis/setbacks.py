@@ -30,11 +30,13 @@ Documented simplifications:
 * The simulated difference compares each event with its own window: three hours of warm-up at the pre-setback
   setpoint, then from the setback start to 24 hours later or the next event, whichever comes first. Weather,
   sun and wind are the recorded ones; only the setpoint differs.
-* Simulation intervals reflect uncertainty in the fitted parameters, not weather variation, and when the fit
-  is rebuilt from a stored result (``fit_from_result``) the parameters are drawn independently (the stored
-  result keeps intervals, not the covariance).
+* Simulation intervals reflect uncertainty in the fitted parameters, not weather variation. When the stored result
+  carries ``details["param_cov"]``, draws use the full parameter covariance; older results without it fall back to
+  diagonal intervals. Note: normal draws are clipped to the optimiser bounds, which can slightly truncate skewed tails.
 * ``measured`` is best used with a baseline model without a setpoint term (``fit_heating(days, extended=False)``),
   otherwise the model itself explains part of the setback effect.
+* Outputs are in **runtime minutes**, not energy (kWh): setback recovery occurs at colder outdoor temperatures and higher
+  compressor speed, so a runtime saving does not guarantee an equal energy saving.
 """
 from __future__ import annotations
 
@@ -357,15 +359,17 @@ def measured(days: pd.DataFrame, events: pd.DataFrame, cp: AnalysisResult, *, tz
         return res
 
     point = stat_of(frame)
-    boot = block_bootstrap(frame, stat_of, block="7D", n=n_boot, seed=seed)
+    from hvac.analysis.stats import bootstrap_interval, n_blocks
+    blocks = n_blocks(frame, "7D")
+    boot = block_bootstrap(frame, stat_of, block="7D", n=n_boot, seed=seed, min_blocks=4)
     values: dict[str, float | None] = {}
     intervals: dict[str, tuple[float, float]] = {}
     for c in good:
         key = c["key"]
         c["pct"] = float(point[key]) if np.isfinite(point[key]) else None
         try:
-            c["lo"], c["hi"] = interval(boot[key], CI_LEVEL)
-        except ValueError:
+            c["lo"], c["hi"] = bootstrap_interval(boot[key], c["pct"], blocks, CI_LEVEL)
+        except (ValueError, TypeError):
             c["lo"] = c["hi"] = None
         if c["pct"] is None:
             c["ok"] = False
@@ -413,19 +417,33 @@ def param_draws(fit_: RCFit, n: int, seed: int) -> list[RCFit]:
 
 
 def _event_runs(fit_: RCFit, x: RCInputs, wins: list[dict], mode: str) -> list[tuple[float, float]]:
-    """(runtime with the actual setpoints, runtime holding the pre-setback setpoint), minutes, per window."""
+    """(effective runtime with the actual setpoints, runtime holding the pre-setback setpoint), minutes, per window.
+
+    Applies a terminal stored-energy correction ``ΔE/Ca = (Ti_hold - Ti_set) + r_m * (Tm_hold - Tm_set)`` (sign
+    flipped for cooling) converted to runtime minutes via ``q(To_end)`` so an unrecovered thermal-mass deficit at
+    the end of a window is charged to the setback run rather than counted as free savings."""
     res = []
     c_off = fit_.params["c_off"]
+    r_m = float(fit_.params.get("r_m", 0.0)) if rc_model.STRUCTURES.get(fit_.structure, {}).get("mass") else 0.0
+    q0 = float(fit_.params["q0"])
+    q1 = float(fit_.params["q1"])
+    sign = 1.0 if mode == "heat" else -1.0
     for w in wins:
         sl = slice(w["i0"], w["i1"])
         a = w["sp_actual"]
         x0 = (w["from_sp"] - c_off, w["from_sp"] - c_off)
         common = (x.to[sl], x.wind[sl], x.sun[sl], x.period[sl])
         wet = None if x.out_w is None else x.out_w[sl]   # the recorded outdoor moisture: only a cooling fit uses it
-        ra = rc_model.simulate(fit_, *common, a, x0, mode, substeps=SUBSTEPS, out_w=wet).run[w["warm"]:].sum() * 5.0
-        rb = rc_model.simulate(fit_, *common, np.full(len(a), w["from_sp"]), x0, mode, substeps=SUBSTEPS,
-                               out_w=wet).run[w["warm"]:].sum() * 5.0
-        res.append((float(ra), float(rb)))
+        sim_a = rc_model.simulate(fit_, *common, a, x0, mode, substeps=SUBSTEPS, out_w=wet)
+        sim_b = rc_model.simulate(fit_, *common, np.full(len(a), w["from_sp"]), x0, mode, substeps=SUBSTEPS, out_w=wet)
+        ra = float(sim_a.run[w["warm"]:].sum() * 5.0)
+        rb = float(sim_b.run[w["warm"]:].sum() * 5.0)
+        de_over_ca = sign * ((float(sim_b.ti[-1]) - float(sim_a.ti[-1])) + r_m * (float(sim_b.tm[-1]) - float(sim_a.tm[-1])))
+        to_end = float(x.to[sl][-1])
+        q_end = abs(q0 + q1 * (to_end - 32.0))
+        if math.isfinite(de_over_ca) and math.isfinite(q_end) and q_end > 0.1:
+            ra += (de_over_ca / q_end) * 60.0
+        res.append((ra, rb))
     return res
 
 
@@ -511,8 +529,12 @@ def simulated(fit: RCFit, inputs: RCInputs, events: pd.DataFrame, *, tz: str = D
                 intervals[f"pct:{key}"] = (cell["lo"], cell["hi"])
     details = {
         "rows": cells, "bands": list(m.labels), "events_used": len(wins), "events_skipped": len(skipped), "draws": len(draws),
+        "unit": "runtime_min",
+        "terminal_energy_correction": True,
         "interval_basis": "model parameter draws" if draws else "none: the fitted model carries no parameter uncertainty",
-        "note": "negative = the setback used less runtime than holding the pre-setback setpoint over the same hours, recovery included",
+        "note": "negative = the setback used less runtime than holding the pre-setback setpoint over the same hours, "
+                "including recovery and a terminal stored-energy correction; unit is runtime minutes, not energy (kWh), "
+                "because recovery runs at colder outdoor temps and higher compressor speed",
     }
     return AnalysisResult(kind=kind, ok=bool(values), refusal=None if values else "no usable setback events", n=len(wins),
                           grade="insufficient", values=values, intervals=intervals, details=details)

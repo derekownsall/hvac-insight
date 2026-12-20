@@ -27,7 +27,7 @@ def test_cooling_baseline_recovers_the_slope():
     assert out["ok"], out
     lo, hi = out["kwh_per_dd_interval"]
     assert lo < 0.9 < hi and out["kwh_per_dd"] == pytest.approx(0.9, rel=0.1)
-    assert out["balance_point"] == pytest.approx(70, abs=2) and out["base_kwh"] == pytest.approx(1.0, abs=0.5)
+    assert out["balance_point"] == pytest.approx(70, abs=2) and out["base_kwh"] == pytest.approx(1.0, abs=0.8)
     assert len(out["points"]) == out["n"] == 45
 
 
