@@ -7,15 +7,15 @@
   if (!window.echarts) return;
   const css = getComputedStyle(document.documentElement);
   const v = (name, fallback) => (css.getPropertyValue(name) || '').trim() || fallback;
-  const ink = v('--ink', '#1E2A36'), ink2 = v('--ink-2', '#5B6878'), rule = v('--rule', '#CBD3DC');
-  const action = v('--action', '#2F6FA6'), surface = v('--surface', '#FFFFFF');
-  const font = v('--font', 'Bahnschrift, system-ui, sans-serif');
+  const ink = v('--ink', '#0B1220'), ink2 = v('--ink-2', '#556274'), rule = v('--rule', 'rgba(15,23,42,.08)');
+  const action = v('--action', '#0071E3'), surface = v('--raise', '#FFFFFF');
+  const font = v('--font', '-apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif');
   const axis = {
-    axisLine: { show: true, lineStyle: { color: ink2 } },
-    axisTick: { show: true, lineStyle: { color: ink2 } },
-    axisLabel: { color: ink, fontFamily: font, fontSize: 13 },
-    nameTextStyle: { color: ink2, fontFamily: font, fontSize: 13 },
-    splitLine: { show: true, lineStyle: { color: rule, width: 1 } },
+    axisLine: { show: true, lineStyle: { color: rule } },
+    axisTick: { show: false },
+    axisLabel: { color: ink2, fontFamily: font, fontSize: 12 },
+    nameTextStyle: { color: ink2, fontFamily: font, fontSize: 12, fontWeight: 600 },
+    splitLine: { show: true, lineStyle: { color: rule, width: 1, type: 'dashed' } },
     splitArea: { show: false },
   };
   // Chart pop-ups print raw floats otherwise (37.668218337839015). A chart that sets its own format keeps it.
@@ -38,8 +38,10 @@
     tooltip: {
       confine: true,
       backgroundColor: surface, borderColor: rule, borderWidth: 1,
+      padding: [10, 14],
+      extraCssText: 'border-radius:12px;box-shadow:0 12px 32px -12px rgba(0,0,0,.35);backdrop-filter:blur(12px);',
       textStyle: { color: ink, fontFamily: font, fontSize: 13 },
-      axisPointer: { lineStyle: { color: ink2 }, crossStyle: { color: ink2 } },
+      axisPointer: { lineStyle: { color: action, width: 1, type: 'dashed' }, crossStyle: { color: action } },
       valueFormatter: shown,
     },
     categoryAxis: Object.assign({}, axis, { splitLine: { show: false } }),

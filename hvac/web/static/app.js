@@ -267,6 +267,13 @@
       const s = j.state;
       showBanner(!s && j.banner && j.banner.level === 'info' ? null : j.banner);   // the first answer already says there is no data
       const status = document.getElementById('now-status');
+      const hero = document.querySelector('.today');
+      if (hero) {
+        if (!s || !s.fresh) hero.removeAttribute('data-run-state');
+        else if (s.running && s.mode_name === 'cool') hero.dataset.runState = 'cooling';
+        else if (s.running) hero.dataset.runState = 'heating';
+        else hero.dataset.runState = 'idle';
+      }
       status.className = '';
       if (!s) {
         status.className = 'waiting';
