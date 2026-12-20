@@ -535,6 +535,9 @@ select[multiple] { min-height: 6.5em; }
 html[data-explain="tech"] .explain-plain { display: none; }
 html[data-explain="tech"] .explain-tech { display: block; }
 html[data-explain="tech"] .explain-note::before { content: "Technical · "; font-weight: 700; color: var(--ink); }
+.g-tech { display: none; }
+html[data-explain="tech"] .g-plain { display: none; }
+html[data-explain="tech"] .g-tech { display: inline; }
 
 /* ---- Now chart range bar & unlocking soon ------------------------------------------------- */
 .day-bar { display: flex; justify-content: flex-end; margin: 8px 0 4px; }

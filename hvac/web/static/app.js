@@ -54,7 +54,15 @@
   const sentence = s => { s = String(s || '').trim(); if (!s) return s; s = s[0].toUpperCase() + s.slice(1); return /[.!?]$/.test(s) ? s : s + '.'; };
   const waiting = msg => h('p', { class: 'waiting' }, sentence(msg || 'not enough data yet'));
   const range = (iv, d, unit) => iv && fin(iv[0]) && fin(iv[1]) ? num(iv[0], d) + ' to ' + num(iv[1], d) + (unit ? ' ' + unit : '') : null;
-  const gradeOf = r => h('span', { class: 'grade grade-' + r.grade, title: 'model grade, fitted on ' + r.n }, 'grade ' + r.grade);
+  const CONF_LABEL = { A: 'high confidence', B: 'good confidence', C: 'rough estimate', D: 'low confidence', insufficient: 'low confidence' };
+  const gradeOf = r => {
+    const plain = CONF_LABEL[r.grade] || 'rough estimate';
+    const tech = r.grade === 'insufficient' ? 'fit: insufficient' : 'fit grade ' + r.grade;
+    return h('span', {
+      class: 'grade grade-' + r.grade,
+      title: 'How reliable this estimate is — not a grade of your house or heat pump (n = ' + r.n + ').',
+    }, h('span', { class: 'g-plain' }, plain), h('span', { class: 'g-tech' }, tech));
+  };
   // The heating and cooling baselines (cp_heat, cp_cool and their night-only forms) give an early estimate from 5 usable days
   // (render_result's `early`: days_have of days_needed) and a full result from 21.
   const EARLY_KINDS = ['cp_heat', 'cp_cool', 'cp_heat_night', 'cp_cool_night'];
