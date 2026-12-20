@@ -7,7 +7,7 @@
   <div class="details">
     <p id="perf-scatter-note"></p>
     <div class="explain-pair">
-      <p class="explain-plain">Each dot is one day. Colder days sit further left and use more run time. The line shows the usual pattern so you can spot unusually heavy or light days.</p>
+      <p class="explain-plain">Tap any dot to inspect that day on the timeline. Grey hollow dots are excluded days (gaps, config changes, or tags).</p>
       <p class="explain-tech explain-note">OLS with HAC (Newey-West bandwidth ⌊4(n/100)<sup>2/9</sup>⌋) and calendar-gap-aware lag-1 ρ. Balance point T<sub>b</sub> is selected on a 0.5 °F grid requiring ≥ 3 days on both the load and flat sides; otherwise the model falls back to a 2P linear fit. Uncertainty uses block-bootstrap draws re-running the grid search, with outlier-guarded MAD SD. VIF &gt; 10 drops collinear optional terms.</p>
     </div>
     <p>Days with data gaps, a configuration change or an accepted tag are left out of the fits. Days and months are in {{ tz }}.</p>

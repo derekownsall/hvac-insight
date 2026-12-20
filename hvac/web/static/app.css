@@ -66,6 +66,7 @@
 html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
 body {
   margin: 0;
+  overflow-x: clip;
   background-color: var(--ground);
   background-image:
     radial-gradient(900px 460px at 14% -4%, var(--glow-a), transparent 62%),
@@ -86,6 +87,16 @@ main:focus { outline: none; }
 .skip { position: absolute; left: -9999px; top: 0; }
 .skip:focus { left: 10px; top: 10px; z-index: 40; background: var(--raise); padding: 8px 14px; border-radius: 999px; box-shadow: var(--lift); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* Warning & note callouts (Performance, Equipment, etc.) */
+.more.status-caution, p.status-caution {
+  background: color-mix(in srgb, var(--caution) 10%, var(--tint));
+  border: 1px solid color-mix(in srgb, var(--caution) 28%, transparent);
+  border-left: 3px solid var(--caution);
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  padding: 10px 14px; margin: 10px 0; font-size: var(--s1); line-height: 1.5; max-width: 78ch;
+}
+.more.status-caution::before { font-weight: 700; }
 
 /* ---- header: floating frosted glass bar --------------------------------------------------- */
 .top {
@@ -558,29 +569,44 @@ html[data-explain="tech"] .explain-note::before { content: "Technical · "; font
 @media (max-width: 900px) { .cols { grid-template-columns: 1fr; gap: 0; } }
 @media (max-width: 760px) {
   :root { --rail-w: 0px; --radius: 18px; --radius-sm: 12px; }
-  .top { padding: calc(10px + env(safe-area-inset-top)) 14px 10px; gap: 8px 10px; flex-wrap: nowrap; align-items: center; }
-  .brand { font-size: 16px; }
-  .top nav {
-    position: fixed; left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom));
-    z-index: 30; width: auto; margin: 0; gap: 4px; overflow: visible;
-    justify-content: space-between; padding: 6px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--surface) 84%, transparent);
-    backdrop-filter: saturate(180%) blur(24px);
-    -webkit-backdrop-filter: saturate(180%) blur(24px);
-    border: 1px solid var(--border-strong);
-    box-shadow: 0 10px 36px -10px rgba(0, 0, 0, .45);
+  /* CRITICAL: no backdrop-filter on .top on mobile, or it becomes the containing block
+     for the position:fixed bottom dock (.top nav) and traps it over the header! */
+  .top {
+    padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+    gap: 8px; flex-wrap: nowrap; align-items: center;
+    background: var(--raise);
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+    box-shadow: 0 2px 12px -6px rgba(0, 0, 0, .4);
   }
-  .top nav a { flex: 1 1 0; text-align: center; padding: 10px 4px; font-size: 12.5px; border-radius: 999px; white-space: nowrap; }
+  .brand { font-size: 15px; white-space: nowrap; flex-shrink: 0; }
+  .status-pill { font-size: 11px; padding: 4px 8px; min-height: 28px; }
+  .explain-toggle { margin-left: auto; }
+  .explain-toggle button { min-height: 28px; padding: 4px 8px; font-size: 11px; }
+  .top nav {
+    position: fixed; left: 8px; right: 8px; bottom: calc(8px + env(safe-area-inset-bottom));
+    z-index: 50; width: auto; max-width: calc(100vw - 16px); margin: 0; gap: 2px; overflow: hidden;
+    justify-content: space-between; padding: 5px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--raise) 92%, transparent);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 10px 36px -8px rgba(0, 0, 0, .55);
+  }
+  .top nav a {
+    flex: 1 1 0; min-width: 0; text-align: center;
+    padding: 10px 2px; font-size: 11.5px; letter-spacing: -.01em;
+    border-radius: 999px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   .top nav a.active { box-shadow: none; background: var(--action-soft); color: var(--action); }
-  .subnav { flex-wrap: nowrap; overflow-x: auto; padding: 8px 14px 4px; scrollbar-width: none; }
-  .subnav a { white-space: nowrap; min-height: 36px; display: inline-flex; align-items: center; }
-  .frame { display: block; }
-  main { padding: 4px 12px calc(92px + env(safe-area-inset-bottom)); }
-  section { padding: 18px 16px 14px; margin: 12px 0 0; }
-  .today { padding: 20px 16px 16px; }
-  .rail { position: static; height: auto; min-height: 0; padding: 8px 14px 4px; border-bottom: 1px solid var(--border); }
-  .rail-scale { height: 38px; }
+  .subnav { flex-wrap: nowrap; overflow-x: auto; padding: 8px 12px 4px; scrollbar-width: none; max-width: 100vw; }
+  .subnav a { white-space: nowrap; min-height: 36px; display: inline-flex; align-items: center; padding: 5px 12px; }
+  .frame { display: block; width: 100%; max-width: 100vw; overflow-x: clip; }
+  main { padding: 4px 12px calc(92px + env(safe-area-inset-bottom)); max-width: 100vw; overflow-x: clip; }
+  section { padding: 18px 14px 14px; margin: 12px 0 0; max-width: 100%; overflow-x: clip; }
+  .today { padding: 18px 14px 14px; }
+  .rail { position: static; height: auto; min-height: 0; padding: 10px 14px 6px; border-bottom: 1px solid var(--border); overflow: hidden; }
+  .rail-scale { height: 42px; }
   .rail-bar { left: 0; right: 0; top: 4px; bottom: auto; width: auto; height: 6px; }
   .rail-tick { left: auto; top: 0; transform: translateX(-50%); }
   .rail-pin { left: auto; top: 0; width: 0; height: 14px; border-top: 0; border-left: 2px solid var(--ink); transform: translateX(-1px); }
@@ -589,27 +615,25 @@ html[data-explain="tech"] .explain-note::before { content: "Technical · "; font
   .rail-lead { display: none; }
   .rail-label { left: auto; right: auto; top: 18px; padding: 0; white-space: nowrap; }
   .rail-temp, .rail-text { display: inline; }
-  .rail-temp, .rail-label.kind-now .rail-temp { font-size: 12px; }
-  .reads { grid-template-columns: 1fr 1fr; gap: 10px; }
-  .reads > div { padding: 13px 14px; }
+  .rail-temp, .rail-label.kind-now .rail-temp { font-size: 11.5px; }
+  .reads { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; width: 100%; }
+  .reads > div { padding: 12px; min-width: 0; }
   .reads > div:last-child { grid-column: 1 / -1; }
-  .reads .num { font-size: 32px; }
-  #day-chart { height: 260px; }
+  .reads .num { font-size: 30px; }
+  #day-chart { height: 250px; }
   .card.wide { grid-column: auto; }
-  .figure, .chart { height: 280px; }
-  .figure.tall, .chart.tall { height: 420px; }
+  .figure, .chart { height: 260px; }
+  .figure.tall, .chart.tall { height: 400px; }
   h1.ask, h2.ask { font-size: var(--s3); }
   .answer { font-size: var(--s2); }
   .num { font-size: var(--s4); }
   section:first-of-type .answer .num { font-size: var(--s5); }
-  .status-pill { font-size: 11.5px; padding: 5px 9px; min-height: 32px; }
-  .explain-toggle button { min-height: 30px; padding: 5px 9px; font-size: 11.5px; }
-  button, .btn, .seg button, .waiting-group summary { min-height: 42px; display: inline-flex; align-items: center; }
+  button, .btn, .seg button, .waiting-group summary { min-height: 40px; display: inline-flex; align-items: center; }
   .chip button.small { min-height: 28px; padding: 0 8px; }
   .waiting-group summary { display: flex; width: 100%; }
-  .day-bar { justify-content: flex-start; }
+  .day-bar { justify-content: flex-start; width: 100%; }
   .day-bar .seg { width: 100%; }
-  .day-bar .seg button { flex: 1 1 0; justify-content: center; }
+  .day-bar .seg button { flex: 1 1 0; min-width: 0; justify-content: center; padding: 6px 8px; }
   .pick select, select, input, textarea { font-size: 16px; min-height: 44px; }
   .side { display: flex; flex-direction: column; }
   .cols > .side { order: -1; }
@@ -619,8 +643,13 @@ html[data-explain="tech"] .explain-note::before { content: "Technical · "; font
   .cl-item { flex-wrap: wrap; gap: 8px 12px; }
   .cl-item > .btn { margin-left: 38px; }
 }
-@media (max-width: 420px) {
-  .top { flex-wrap: wrap; gap: 6px 8px; }
+@media (max-width: 440px) {
+  .top { flex-wrap: nowrap; gap: 6px; padding-left: 10px; padding-right: 10px; }
+  .brand { font-size: 14px; gap: 6px; }
+  .brand::before { width: 8px; height: 8px; }
+  .status-pill { font-size: 10.5px; padding: 3px 7px; gap: 5px; }
+  .explain-toggle button { padding: 4px 7px; font-size: 10.5px; }
+  .top nav a { font-size: 11px; padding: 9px 1px; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
