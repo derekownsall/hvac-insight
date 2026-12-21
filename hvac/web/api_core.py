@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 import re
 import sqlite3
@@ -20,9 +21,9 @@ import pandas as pd
 from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from hvac import alerts, config, systems
+from hvac import alerts, config, cost, systems
 from hvac.analysis import changepoint, engine, humidity, rc_model, towt
-from hvac.analysis import coldlimit, hotlimit, power, ratings, solar
+from hvac.analysis import coldlimit, forecast_strip, hotlimit, power, ratings, solar
 from hvac.analysis.daily import DAY_COLUMNS
 from hvac.analysis.frames import (
     SAMPLE_COLUMNS,
@@ -378,6 +379,9 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
     out["unlocking"] = _unlocking_soon(conn, {"cp_heat": cp_heat, "expected": expected_res})
     out["yesterday_expected"] = _yesterday_expected(conn, now.tz_convert(tz).date(), expected_res)
     out["ratings"] = ratings.scorecard(conn)
+    fc7 = forecast_strip.forecast_7d(conn, now, tz.key)
+    out["forecast_7d"] = fc7
+    out["advisor"] = forecast_strip.preheat_advisor(conn, now, tz.key, fc7)
     measured = power.now_summary(conn, now, tz.key)
     if measured is not None:   # only with a power monitor
         out["power"] = measured
@@ -394,6 +398,102 @@ def api_now(request: Request):
 def api_ratings(request: Request):
     with db_session(request) as conn:
         return ratings.scorecard(conn)
+
+
+def build_report(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
+    """Data bundle for the 1-page printable House & Heat-Pump Report (/report and /api/report)."""
+    tz = get_tz(conn)
+    today = now.tz_convert(tz).date()
+    cp_heat = engine.latest(conn, "cp_heat")
+    ny = engine.latest(conn, "normal_year")
+    rc = engine.latest(conn, "rc_heat")
+    cold_info = coldlimit.now_summary(conn, now, tz.key)
+    lim = cold_info.get("limit") if isinstance(cold_info, dict) else None
+    rate = cost.per_running_hour(conn, today)
+    draw = cost.power_draw(conn)
+    price_info = cost.price(conn, today)
+    fc7 = forecast_strip.forecast_7d(conn, now, tz.key)
+    adv = forecast_strip.preheat_advisor(conn, now, tz.key, fc7)
+    sc = ratings.scorecard(conn)
+
+    normals = {}
+    try:
+        normals = json.loads(config.get_setting(conn, "normals_json") or "{}")
+    except ValueError:
+        normals = {}
+
+    year_hours = ny.values.get("heating_hours") if (ny is not None and ny.ok) else None
+    year_cost = (year_hours * rate["per_hour"]) if (year_hours is not None and rate is not None) else None
+
+    eq_parts = []
+    b47 = config.get_float(conn, "rated_btuh_47")
+    hspf2 = config.get_float(conn, "hspf2")
+    seer2 = config.get_float(conn, "seer2")
+    cop5 = config.get_float(conn, "cop_5f")
+    if b47:
+        eq_parts.append(f"{b47:,.0f} BTU/h @ 47 °F")
+    if hspf2:
+        eq_parts.append(f"HSPF2 {hspf2:g}")
+    if seer2:
+        eq_parts.append(f"SEER2 {seer2:g}")
+    if cop5:
+        eq_parts.append(f"COP 5 °F {cop5:g}")
+
+    span_row = conn.execute("SELECT MIN(date), MAX(date), COUNT(*) FROM day").fetchone()
+    data_span = f"{span_row[0]} to {span_row[1]} ({span_row[2]} days)" if span_row and span_row[0] else None
+
+    limit_kind = lim.get("limit_kind") if lim else None
+    limit_note = (
+        "Cannot-hold limit (measured)" if limit_kind == "cannot_hold"
+        else "Continuous-run threshold" if limit_kind == "continuous_run"
+        else "From thermal model" if (lim and lim.get("kind") == "cold_limit_phys")
+        else "Needs colder days"
+    )
+    sb = normals.get("station_bias") if isinstance(normals, dict) else None
+    tmy_cal = bool(isinstance(sb, dict) and sb.get("applied"))
+
+    return {
+        "generated_at": now.tz_convert(tz).strftime("%b %d, %Y %I:%M %p %Z").replace(" 0", " "),
+        "kpis": {
+            "hli": cp_heat.values.get("heat_loss_index") if (cp_heat is not None and cp_heat.ok) else None,
+            "hli_days": int(cp_heat.n) if (cp_heat is not None and cp_heat.ok) else None,
+            "cold_limit_f": lim.get("limit_f") if lim else None,
+            "cold_limit_note": limit_note,
+            "year_hours": year_hours,
+            "year_cost": year_cost,
+            "kw": rate["kw"] if rate else None,
+            "per_hour": rate["per_hour"] if rate else None,
+            "price": rate["price"] if rate else None,
+        },
+        "scorecard": [*(sc.get("equipment") or []), *(sc.get("house") or [])],
+        "forecast": fc7,
+        "advisor": adv,
+        "meta": {
+            "floor_area_sqft": config.get_float(conn, "floor_area_sqft"),
+            "station": config.get_setting(conn, "nws_station") or None,
+            "tmy_calibrated": tmy_cal,
+            "design_temp_99": normals.get("design_temp_99") if isinstance(normals, dict) else None,
+            "hdd65": normals.get("hdd65_annual") if isinstance(normals, dict) else None,
+            "equipment": " · ".join(eq_parts) if eq_parts else None,
+            "power_source": draw["source"] if draw else None,
+            "price_source": price_info["source"] if price_info else None,
+            "tau_h": rc.values.get("tau_h") if (rc is not None and rc.ok) else None,
+            "data_span": data_span,
+        },
+    }
+
+
+@router.get("/api/report")
+def api_report(request: Request):
+    with db_session(request) as conn:
+        return build_report(conn, now_utc(request))
+
+
+@router.get("/report")
+def page_report(request: Request):
+    with db_session(request) as conn:
+        data = build_report(conn, now_utc(request))
+    return request.app.state.templates.TemplateResponse(request, "report.html", {"r": data})
 
 
 @router.get("/api/status")

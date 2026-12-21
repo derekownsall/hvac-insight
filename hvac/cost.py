@@ -84,9 +84,31 @@ def _rated(conn: sqlite3.Connection) -> dict | None:
                       "unit often runs lower"}
 
 
+def _utility_estimated(conn: sqlite3.Connection) -> dict | None:
+    """Average heating kW regressed from utility daily kWh vs. thermostat heating hours, when stored."""
+    kw = config.get_float(conn, "utility_hp_kw")
+    if kw is None or not (0.3 <= kw <= 15.0):
+        return None
+    meta_raw = config.get_setting(conn, "utility_hp_kw_meta")
+    n_days, r2 = None, None
+    if meta_raw:
+        try:
+            meta = json.loads(meta_raw)
+            n_days = meta.get("n_days")
+            r2 = meta.get("r2")
+        except ValueError:
+            pass
+    detail = f"over {n_days} days (R² = {r2:.2f})" if n_days and r2 is not None else "from utility daily kWh"
+    return {
+        "kw": kw,
+        "rough": True,
+        "source": f"estimated from whole-home utility daily kWh vs. heating runtime {detail}",
+    }
+
+
 def power_draw(conn: sqlite3.Connection) -> dict | None:
     """``{"kw", "rough", "source"}`` while heating, or None."""
-    return _measured(conn) or _rated(conn)
+    return _measured(conn) or _utility_estimated(conn) or _rated(conn)
 
 
 def price(conn: sqlite3.Connection, day: date) -> dict | None:

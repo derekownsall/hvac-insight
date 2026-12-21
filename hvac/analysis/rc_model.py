@@ -1451,12 +1451,23 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
             not_identified.append("q_w")
         elif math.isfinite(sd):
             intervals["q_w"] = (th["q_w"] - CI_Z * sd, th["q_w"] + CI_Z * sd)
-    r_m, k_ua = th["r_m"], th["k_ua"]
-    grad = {"k_ua": -f.tau_h / k_ua}
-    if STRUCTURES[f.structure]["mass"]:
-        grad["r_m"] = 1.0 / k_ua
-    else:
-        grad = {"k_ua": -1.0 / k_ua**2}
+    theta_vec = np.array([th[name] for name in PARAM_NAMES], dtype="float64")
+    grad: dict[str, float] = {}
+    tau_vars = ("k_ua", "k_m", "r_m") if STRUCTURES[f.structure]["mass"] else ("k_ua",)
+    for name in tau_vars:
+        idx = P[name]
+        val = float(theta_vec[idx])
+        eps = 1e-6 * max(abs(val), 1.0)
+        if val - eps > 0:
+            tp, tm = theta_vec.copy(), theta_vec.copy()
+            tp[idx], tm[idx] = val + eps, val - eps
+            d_tau = (_tau(tp, f.structure) - _tau(tm, f.structure)) / (2.0 * eps)
+        else:
+            tp = theta_vec.copy()
+            tp[idx] = val + eps
+            d_tau = (_tau(tp, f.structure) - f.tau_h) / eps
+        if math.isfinite(d_tau):
+            grad[name] = float(d_tau)
     iv = _delta_interval(f.tau_h, grad, f)
     if iv is not None:
         intervals["tau_h"] = iv

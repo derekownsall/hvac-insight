@@ -191,7 +191,7 @@ async def api_import_smarthub(request: Request):
     text = data.decode("utf-8-sig", errors="replace")
     with db_session(request) as conn:
         try:
-            return smarthub.import_hourly_csv(conn, text)
+            return smarthub.import_any_csv(conn, text)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 

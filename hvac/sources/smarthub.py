@@ -166,6 +166,98 @@ def import_hourly_csv(conn: sqlite3.Connection, text: str, tz: str | None = None
     }
 
 
+def import_daily_csv(conn: sqlite3.Connection, text: str) -> dict:
+    """Parse a daily ``date,kwh`` utility CSV, regress against complete heating days, and persist ``utility_hp_kw``."""
+    import json
+
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    if len(lines) < 2:
+        raise ValueError("CSV has no data rows")
+    reader = csv.reader(io.StringIO("\n".join(lines)))
+    headers = next(reader, [])
+    date_i = _pick_col(headers, ("date", "day", "read date"))
+    kwh_i = _pick_col(headers, _KWH_COLS)
+    if date_i is None or kwh_i is None:
+        raise ValueError("daily CSV must contain date and kWh columns")
+
+    daily_map: dict[str, float] = {}
+    for rec in reader:
+        if len(rec) <= max(date_i, kwh_i):
+            continue
+        raw_d = rec[date_i].strip()
+        raw_k = rec[kwh_i].strip().replace(",", "")
+        try:
+            iso = pd.Timestamp(raw_d).date().isoformat()
+            val = float(raw_k)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(val) and 0.0 <= val <= 500.0:
+            daily_map[iso] = val
+    if not daily_map:
+        raise ValueError("no valid daily kWh rows found in CSV")
+
+    matched_kwh: list[float] = []
+    matched_h: list[float] = []
+    for d, raw_json, cov in conn.execute("SELECT date, data_json, coverage_pct FROM day ORDER BY date").fetchall():
+        if d not in daily_map or not cov or cov < 95.0 or not raw_json:
+            continue
+        try:
+            rec = json.loads(raw_json)
+        except ValueError:
+            continue
+        matched_kwh.append(daily_map[d])
+        matched_h.append(float(rec.get("runtime_heat_min") or 0.0) / 60.0)
+
+    est = None
+    if len(matched_kwh) >= 14:
+        y = np.asarray(matched_kwh, dtype=float)
+        h = np.asarray(matched_h, dtype=float)
+        if float(h.std()) >= 0.5:
+            X = np.column_stack([np.ones_like(h), h])
+            beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+            yhat = X @ beta
+            ss_res = float(np.sum((y - yhat) ** 2))
+            ss_tot = float(np.sum((y - y.mean()) ** 2))
+            r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+            hp_kw = float(beta[1])
+            baseload = max(float(beta[0]), 0.0)
+            est = {
+                "n_days": int(len(y)),
+                "baseload_kwh_day": round(baseload, 1),
+                "avg_hp_kw": round(max(hp_kw, 0.0), 2),
+                "r2": round(float(r2), 3),
+                "mean_kwh_day": round(float(y.mean()), 1),
+                "mean_heat_h_day": round(float(h.mean()), 2),
+            }
+            if 0.3 <= hp_kw <= 15.0 and r2 >= 0.15:
+                config.set_setting(conn, "utility_hp_kw", f"{hp_kw:.4f}")
+                config.set_setting(conn, "utility_hp_kw_meta", json.dumps(est))
+
+    dates = sorted(daily_map)
+    return {
+        "granularity": "daily",
+        "days": len(daily_map),
+        "start": dates[0],
+        "end": dates[-1],
+        "total_kwh": round(float(sum(daily_map.values())), 1),
+        "hp_estimate": est,
+    }
+
+
+def import_any_csv(conn: sqlite3.Connection, text: str, tz: str | None = None) -> dict:
+    """Auto-detect hourly vs. daily SmartHub / utility CSV and import it."""
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    if len(lines) >= 2:
+        sample = "\n".join(lines[:5]).lower()
+        has_time = any(tok in sample for tok in (":", "am", "pm", "hour", "datetime", "date/time", "timestamp"))
+        if not has_time:
+            return import_daily_csv(conn, text)
+    try:
+        return import_hourly_csv(conn, text, tz=tz)
+    except ValueError:
+        return import_daily_csv(conn, text)
+
+
 def scan_import_folder(conn: sqlite3.Connection, folder: Path) -> list[dict]:
     """Auto-import any ``*.csv`` dropped into ``folder`` and archive processed files to ``folder/done/``."""
     if not folder.is_dir():
