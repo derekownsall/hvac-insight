@@ -235,3 +235,22 @@ def test_whole_home_only_says_the_heat_pump_is_not_measured(conn):
     for part in ("load", "baseline", "rising"):
         assert r.details[part]["ok"] is False and "heat pump's own circuit" in r.details[part]["message"]
     assert r.details["standby"] == {} and r.details["bins"] == []
+
+
+def test_n6_baseline_excludes_aux_dominated_days(conn):
+    days = heating_days(24)
+    days["runtime_aux_min"] = 0.0
+    days.iloc[:6, days.columns.get_loc("runtime_aux_min")] = 45.0  # >= 15 min aux strip heat
+    # Seed 24 days of 24h heat_pump power readings in America/New_York
+    start_utc = int(pd.Timestamp("2027-01-01", tz=TZ).tz_convert("UTC").timestamp())
+    end_ts = pd.Timestamp("2027-01-26", tz=TZ).tz_convert("UTC")
+    sp.insert(conn, "heat_pump", flat(start_utc, 25 * 86400, 1000.0, step=300))
+
+    config.set_setting(conn, "backup_heat", "none")
+    kept_none = power._baseline_days(conn, days, TZ, end_ts)
+    assert kept_none["excluded_reason"].isna().sum() == 24
+
+    config.set_setting(conn, "backup_heat", "electric_strips")
+    kept_aux = power._baseline_days(conn, days, TZ, end_ts)
+    assert (kept_aux["excluded_reason"] == "backup_heat").sum() == 6
+    assert kept_aux["excluded_reason"].isna().sum() == 18

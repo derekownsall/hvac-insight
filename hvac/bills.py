@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import io
 import re
+import zlib
 from dataclasses import dataclass
 from datetime import date
 
@@ -47,11 +48,62 @@ class BillError(Exception):
 
 
 # ---- the PDF's text --------------------------------------------------------------------------------------------------
+def _guard_page_streams(page) -> None:
+    """Reject oversized or decompression-bomb PDF content streams before ``get_data()`` allocates full buffers."""
+    raw_contents = page.get("/Contents") if hasattr(page, "get") else None
+    if hasattr(raw_contents, "get_object"):
+        raw_contents = raw_contents.get_object()
+    if raw_contents is None:
+        return
+    if isinstance(raw_contents, list):
+        if len(raw_contents) > 128:
+            raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+        streams = [s.get_object() if hasattr(s, "get_object") else s for s in raw_contents]
+    else:
+        streams = [raw_contents]
+    total_raw = 0
+    total_unpacked = 0
+    for st in streams:
+        if hasattr(st, "get"):
+            declared = st.get("/Length")
+            if hasattr(declared, "get_object"):
+                declared = declared.get_object()
+            if isinstance(declared, (int, float)) and int(declared) > MAX_PAGE_CONTENT:
+                raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+        raw_data = getattr(st, "_data", None)
+        if not isinstance(raw_data, (bytes, bytearray)):
+            continue
+        total_raw += len(raw_data)
+        if total_raw > MAX_PAGE_CONTENT:
+            raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+        flt = st.get("/Filter") if hasattr(st, "get") else None
+        if hasattr(flt, "get_object"):
+            flt = flt.get_object()
+        filters = [str(f) for f in flt] if isinstance(flt, list) else ([str(flt)] if flt is not None else [])
+        if filters and filters[0] in ("/FlateDecode", "/Fl"):
+            try:
+                dec = zlib.decompressobj()
+                budget = MAX_PAGE_CONTENT + 1 - total_unpacked
+                out = dec.decompress(bytes(raw_data), max(1, budget))
+            except zlib.error:
+                raise BillError(f"This PDF could not be read; it may be damaged. {TYPE_THEM}") from None
+            if len(out) >= budget or dec.unconsumed_tail:
+                raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+            total_unpacked += len(out)
+
+
 def _page_text(page) -> str:
+    _guard_page_streams(page)
     content = page.get_contents()
     if content is None:
         return ""
-    if len(content.get_data()) > MAX_PAGE_CONTENT:
+    try:
+        unpacked = content.get_data()
+    except BillError:
+        raise
+    except Exception:
+        raise BillError(f"This PDF could not be read; it may be damaged. {TYPE_THEM}") from None
+    if len(unpacked) > MAX_PAGE_CONTENT:
         raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
     try:
         return page.extract_text(extraction_mode="layout") or ""  # keeps columns where the bill draws them

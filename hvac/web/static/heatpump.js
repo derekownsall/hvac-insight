@@ -14,6 +14,10 @@
 
   async function api(path, opts) {
     const r = await fetch(path, opts);
+    if (r.status === 401) {
+      location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search));
+      return new Promise(() => {});
+    }
     let body = null;
     try { body = await r.json(); } catch (e) { /* not JSON */ }
     if (!r.ok) throw new Error((body && body.detail) || ('HTTP ' + r.status));

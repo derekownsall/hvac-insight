@@ -151,3 +151,66 @@ def test_report_page_and_api(tmp_path):
     assert "House &amp; Heat-Pump Summary Report" in r_html.text
     assert "2000 sq ft" in r_html.text
     assert "/static/report.js" in r_html.text
+
+
+def test_n1_p14_forecast_bucketing_tb_gate_modulation_and_preheat_tau():
+    conn = _mem_conn()
+    config.set_setting(conn, "utility_hp_kw", "2.0")
+    config.set_setting(conn, "rated_btuh_17", "20000")
+    config.set_setting(conn, "rated_btuh_5", "18000")
+    config.set_setting(conn, "cop_5f", "2.0")
+
+    cp = AnalysisResult(
+        kind="cp_heat", ok=True, n=30, grade="B",
+        values={"heat_loss_index": 20.0, "balance_point": 58.0, "b0": 15.0, "sun_coef": -10.0},
+        details={"terms": ["sun"], "sun_col": "sun_kwh", "sun_ref": 2.0, "flat_region_observed": False},
+    )
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    now_s = int(now.timestamp())
+    engine._save(conn, "cp_heat", cp, now_s - 30 * 86400, now_s, now_s)
+
+    # Day 0 (Today, 2026-12-21 EST): cold 15 F; Day 1 (Tomorrow): mild 65 F >= Tb (must gate to 0.0 h, $0.00)
+    # Midnight end-of-hour 2026-12-22 05:00 UTC ends Day 0 (23:00-24:00 EST), NOT Day 1!
+    day0_start = int(datetime(2026, 12, 21, 6, 0, tzinfo=timezone.utc).timestamp())  # 01:00 EST end-of-hour
+    for h in range(24):
+        conn.execute(
+            "INSERT INTO weather (ts, resolution, source, temp, wind, ghi) VALUES (?, '1h', 'forecast', 15.0, 5.0, 0.0)",
+            (day0_start + h * 3600,),
+        )
+    for h in range(24):
+        conn.execute(
+            "INSERT INTO weather (ts, resolution, source, temp, wind, ghi) VALUES (?, '1h', 'forecast', 65.0, 5.0, 100.0)",
+            (day0_start + (24 + h) * 3600,),
+        )
+    conn.commit()
+
+    fc = forecast_strip.forecast_7d(conn, now, "America/New_York")
+    assert fc["ok"] is True
+    assert fc["days"][0]["date"] == "2026-12-21" and fc["days"][0]["low_f"] == pytest.approx(15.0)
+    assert fc["days"][1]["date"] == "2026-12-22" and fc["days"][1]["low_f"] == pytest.approx(65.0)
+    assert fc["days"][1]["heat_h"] == 0.0 and fc["days"][1]["est_cost"] == 0.0
+    # Inverter modulation: at 15 F (< 40 F reference), kW factor > 1.0 so cost > flat heat_h * 2.0 * 0.12
+    flat_cost = round(fc["days"][0]["heat_h"] * 2.0 * 0.12, 2)
+    assert fc["days"][0]["est_cost"] > flat_cost
+
+    # P-14: Low-mass home (tau_h = 3.0 < 5.0) skips afternoon pre-heat banking and advises holding steady instead
+    rc_low = AnalysisResult(kind="rc_heat", ok=True, n=20, grade="B", values={"tau_h": 3.0}, details={"structure": "2R2C"})
+    engine._save(conn, "rc_heat", rc_low, now_s - 20 * 86400, now_s, now_s)
+    snap_fc = {"ok": True, "cold_limit_f": 25.0, "days": [{"label": "Today", "low_f": 18.0, "high_f": 40.0}]}
+    adv_low = forecast_strip.preheat_advisor(conn, now, "America/New_York", snap_fc)
+    assert adv_low is not None and adv_low["level"] == "hold_steady" and "Hold steady" in adv_low["headline"]
+
+    # Cross-day warm Today (high 52, low 42 -> 10 F swing) followed by cold Tomorrow (high 34, low 27 -> 7 F swing)
+    # must NOT falsely trigger a >= 14 F diurnal-swing preheat from crossing Today's 52 F with Tomorrow's 27 F
+    rc_high = AnalysisResult(kind="rc_heat", ok=True, n=20, grade="B", values={"tau_h": 12.0}, details={"structure": "2R2C"})
+    engine._save(conn, "rc_heat", rc_high, now_s - 10 * 86400, now_s + 1, now_s + 1)
+    cross_fc = {
+        "ok": True,
+        "cold_limit_f": 24.0,
+        "days": [
+            {"label": "Today", "low_f": 42.0, "high_f": 52.0},
+            {"label": "Tomorrow", "low_f": 27.0, "high_f": 34.0},
+        ],
+    }
+    adv_cross = forecast_strip.preheat_advisor(conn, now, "America/New_York", cross_fc)
+    assert adv_cross is not None and adv_cross["level"] != "preheat"

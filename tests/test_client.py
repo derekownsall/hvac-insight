@@ -262,10 +262,10 @@ async def test_ws_handshake_errors(monkeypatch, tmp_path, status, exc):
     async def ws(request):
         return web.Response(status=status)
 
-    app = web.Application()
-    app.router.add_get("/websocket/", ws)
-    server = TestServer(app)
-    await server.start_server()
+    async def refresh(request):
+        return web.json_response({"status": 200, "data": {"accessToken": "new"}})
+
+    server = await _serve(monkeypatch, [("GET", "/websocket/", ws), ("POST", "/user/token/refresh", refresh)])
     monkeypatch.setattr(client, "WSS", str(server.make_url("/websocket/")).replace("http", "ws"))
     path = await _signed_in(tmp_path)
     try:
@@ -275,6 +275,37 @@ async def test_ws_handshake_errors(monkeypatch, tmp_path, status, exc):
             assert (type(info.value) is AuthError) == (exc is AuthError)
     finally:
         await server.close()
+
+
+@pytest.mark.parametrize("reject_status", [401, 403])
+async def test_ws_401_and_403_refresh_once_and_recover_without_lockout(monkeypatch, tmp_path, reject_status):
+    calls = {"ws": 0, "refresh": 0}
+
+    async def ws(request):
+        calls["ws"] += 1
+        if request.query["token"] == "t":
+            return web.Response(status=reject_status)
+        sock = web.WebSocketResponse()
+        await sock.prepare(request)
+        await sock.close()
+        return sock
+
+    async def refresh(request):
+        calls["refresh"] += 1
+        return web.json_response({"status": 200, "data": {"accessToken": "fresh-tok"}})
+
+    server = await _serve(monkeypatch, [("GET", "/websocket/", ws), ("POST", "/user/token/refresh", refresh)])
+    monkeypatch.setattr(client, "WSS", str(server.make_url("/websocket/")).replace("http", "ws"))
+    path = await _signed_in(tmp_path)
+    try:
+        async with aiohttp.ClientSession() as http:
+            c = CieloClient(http, path)
+            sock = await c.ws_connect()
+            await sock.close()
+            c._check_usable()
+    finally:
+        await server.close()
+    assert calls == {"ws": 2, "refresh": 1}
 
 
 async def test_ws_connection_refused_is_clouderror(monkeypatch, tmp_path):

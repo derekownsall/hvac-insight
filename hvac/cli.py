@@ -30,7 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 LOCKED_MESSAGE = (
     "HVAC Insight is running on this data folder; stop it first "
-    '(in a command prompt: schtasks /End /TN "HVAC Insight"), then run this command again.'
+    '(run `python -m hvac stop` or `schtasks /End /TN "HVAC Insight"`), then run this command again.'
 )
 
 
@@ -410,18 +410,40 @@ def _run(args: argparse.Namespace) -> int:
     return run_main(with_web=not args.no_web)
 
 
+def _stop(args: argparse.Namespace) -> int:
+    from hvac.runner import request_stop
+
+    state = request_stop(config.data_dir(), timeout_s=8.0)
+    if state == "not_running":
+        print("HVAC Insight is not running.")
+        return 0
+    if state == "stopped":
+        print("HVAC Insight stopped cleanly.")
+        return 0
+    print('HVAC Insight did not stop within 8 seconds (you can also run: schtasks /End /TN "HVAC Insight").')
+    return 1
+
+
 register("run", "run everything: collector, weather, jobs, dashboard", _run_args, _run)
+register("stop", "gracefully stop a running HVAC Insight instance on this data folder", None, _stop)
 
 
 def _install_startup_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--remove", action="store_true", help="remove the startup task instead")
+    p.add_argument("--at-boot", action="store_true",
+                   help="also start at Windows boot before sign-in (requires an Administrator prompt)")
 
 
 def _install_startup(args: argparse.Namespace) -> int:
     from hvac import autostart
 
     try:
-        print(autostart.remove() if args.remove else autostart.install())
+        if args.remove:
+            print(autostart.remove())
+        elif args.at_boot:
+            print(autostart.install(at_boot=True))
+        else:
+            print(autostart.install())
     except autostart.AutostartError as exc:
         print(exc)
         return 1
@@ -557,6 +579,8 @@ def _specs(args: argparse.Namespace) -> int:
 
 def _backup_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("file", nargs="?", help="the zip to write (default: hvac-backup-DATE-TIME.zip in this folder)")
+    p.add_argument("--full", action="store_true",
+                   help="keep device MACs, alert topics and local network URLs in the backup (for local recovery)")
 
 
 def _backup(args: argparse.Namespace) -> int:
@@ -566,12 +590,15 @@ def _backup(args: argparse.Namespace) -> int:
 
     out = Path(args.file or backup.default_name())
     try:
-        made = backup.write_backup(config.data_dir(), out)
+        made = backup.write_backup(config.data_dir(), out, full=args.full)
     except backup.BackupError as exc:
         print(f"backup failed: {exc}")
         return 1
     print(f"backup written: {out.resolve()} ({made['databases']} database(s), {made['attachments']} attachment(s))")
-    print("Sign-ins, tokens, passwords and the phone alert topic are not in it.")
+    if args.full:
+        print("Full local backup: device MACs, topics and local URLs were kept (sign-in files are still excluded).")
+    else:
+        print("Sign-ins, tokens, passwords and the phone alert topic are not in it.")
     return 0
 
 

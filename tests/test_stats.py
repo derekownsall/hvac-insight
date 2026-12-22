@@ -341,3 +341,10 @@ def test_ols_hac_t_intervals_are_wider():
     z_ci = np.asarray(ols_hac(y, X).conf_int(alpha=0.1))
     t_ci = np.asarray(ols_hac(y, X, use_t=True).conf_int(alpha=0.1))
     assert (t_ci[:, 1] - t_ci[:, 0] > z_ci[:, 1] - z_ci[:, 0]).all()
+
+
+def test_p10_changepoints_standardise_input_false():
+    # Pre-widened z-scores with amplitude 0.25 SD (tiny drift well below 1 effective SD) must NOT trigger when standardise_input=False
+    z_small = np.concatenate([np.zeros(40), np.full(40, 0.25)]) + np.random.default_rng(9).normal(0, 0.05, 80)
+    assert changepoints(z_small, threshold=0.8, standardise_input=True) != []
+    assert changepoints(z_small, threshold=0.8, standardise_input=False) == []

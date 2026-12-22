@@ -139,29 +139,92 @@ def _quantile_limit(temp: np.ndarray, run: np.ndarray) -> tuple[float, float, fl
     return float((1.0 - a) / b), float(a), float(b)
 
 
+def _detect_indoor_step(ti: np.ndarray) -> float:
+    """Auto-detect indoor sensor resolution (1.0 F for integer thermostats, else 0.1 F) from finite nonzero steps."""
+    yf = ti[np.isfinite(ti)]
+    if len(yf) == 0:
+        return 1.0
+    is_int = float(np.mean(np.abs(yf - np.round(yf)) < 1e-2)) > 0.95
+    diffs = np.abs(np.diff(yf))
+    nz = diffs[diffs > 1e-4]
+    if len(nz) == 0:
+        return 1.0 if is_int else 0.1
+    return 1.0 if (float(np.median(nz)) >= 0.8 or float(np.min(nz)) >= 0.8) else 0.1
+
+
 def _cannot_hold_flags(hours: pd.DataFrame, mode: str = "heat") -> pd.Series:
-    """True for hours where the unit ran virtually continuously (``run_frac >= 0.98``), indoor temp missed setpoint by
-    at least 1 F (below for heat, above for cool), and the setpoint was unchanged for the previous 3 hours."""
+    """1.0 for hours where the compressor could not hold setpoint, 0.0 where it held, and NaN where indoor_temp,
+    setpoint or run_frac is missing (or strip-assisted recovery obscures compressor capacity).
+
+    Requires ``run_frac >= 0.98``, setpoint unchanged for the previous 3 hours, indoor temperature not recovering over
+    the hour (``ti_end <= ti_start`` for heat, ``ti_end >= ti_start`` for cool), and either ``deficit >= max(2*delta_t, 1.0)``
+    or (in heating) sustained auxiliary heat ``aux_frac >= 0.25`` at ``run_frac >= 0.98`` with non-rising ``Ti``."""
     idx = pd.DatetimeIndex(hours.index)
     sp_col = "heat_sp" if mode == "heat" else "cool_sp"
     need = {"run_frac", "indoor_temp", sp_col}
     if len(hours) == 0 or not need <= set(hours.columns):
-        return pd.Series(False, index=idx, dtype=bool)
+        return pd.Series(np.nan, index=idx, dtype="float64")
     run = pd.to_numeric(hours["run_frac"], errors="coerce").to_numpy(dtype="float64")
-    ti = pd.to_numeric(hours["indoor_temp"], errors="coerce").to_numpy(dtype="float64")
+    ti_s = pd.Series(pd.to_numeric(hours["indoor_temp"], errors="coerce").to_numpy(dtype="float64"), index=idx)
+    ti = ti_s.to_numpy(dtype="float64")
     sp = pd.Series(pd.to_numeric(hours[sp_col], errors="coerce").to_numpy(dtype="float64"), index=idx)
     sp_v = sp.to_numpy(dtype="float64")
+
+    known_obs = np.isfinite(run) & np.isfinite(ti) & np.isfinite(sp_v)
+    delta_t = _detect_indoor_step(ti)
+    deficit_req = max(2.0 * delta_t, CANNOT_HOLD_DEFICIT_F)
+
     one = pd.Timedelta(hours=1)
     stable = np.isfinite(sp_v)
     for k in range(1, CANNOT_HOLD_STABLE_H + 1):
         prev = sp.reindex(idx - k * one).to_numpy(dtype="float64")
         stable &= np.isfinite(prev) & (np.abs(prev - sp_v) < 1e-6)
-    if mode == "heat":
-        missed = np.isfinite(ti) & np.isfinite(sp_v) & (ti <= sp_v - CANNOT_HOLD_DEFICIT_F)
+
+    ti_next = ti_s.reindex(idx + one).to_numpy(dtype="float64")
+    if "temp_steps" in hours.columns:
+        ti_end = ti_next.copy()
+        missing_next = ~np.isfinite(ti_end)
+        if np.any(missing_next):
+            steps_col = hours["temp_steps"].to_list()
+            for i in np.nonzero(missing_next)[0]:
+                lst = steps_col[i]
+                if lst:
+                    ti_end[i] = float(lst[-1][2])
+        ti_end = np.where(np.isfinite(ti_end), ti_end, ti)
     else:
-        missed = np.isfinite(ti) & np.isfinite(sp_v) & (ti >= sp_v + CANNOT_HOLD_DEFICIT_F)
-    flag = np.isfinite(run) & (run >= CANNOT_HOLD_RUN_FRAC) & missed & stable
-    return pd.Series(flag, index=idx, dtype=bool)
+        ti_end = np.where(np.isfinite(ti_next), ti_next, ti)
+
+    if mode == "heat":
+        ti_low = np.minimum(ti, ti_end)
+        missed = known_obs & (ti_low <= sp_v - deficit_req + 1e-9)
+        not_recovering = ti_end <= ti + 1e-6
+        if "aux_frac" in hours.columns:
+            aux = pd.to_numeric(hours["aux_frac"], errors="coerce").fillna(0.0).to_numpy(dtype="float64")
+        elif "aux_power" in hours.columns:
+            aux = pd.to_numeric(hours["aux_power"].astype("object"), errors="coerce").fillna(0.0).to_numpy(dtype="float64")
+        else:
+            aux = np.zeros(len(idx), dtype="float64")
+        aux_exhausted = known_obs & (run >= CANNOT_HOLD_RUN_FRAC) & (aux >= 0.25) & not_recovering & stable
+        flagged = (known_obs & (run >= CANNOT_HOLD_RUN_FRAC) & missed & not_recovering & stable) | aux_exhausted
+        # On 1 F integer sensors, 1*delta_t deficit at >= 98% duty is inside the rounding deadband (ambiguous).
+        quant_ambig = (
+            (delta_t >= 0.5) & known_obs & ~flagged & (run >= CANNOT_HOLD_RUN_FRAC)
+            & not_recovering & stable & (ti_low <= sp_v - delta_t + 1e-9)
+        )
+        # Strip-assisted recovery or strip-assisted holding does not count as compressor holding (0.0).
+        strip_obscured = (aux >= 0.05) & ~flagged
+        out = np.where(~known_obs | strip_obscured | quant_ambig, np.nan, np.where(flagged, 1.0, 0.0))
+    else:
+        ti_high = np.maximum(ti, ti_end)
+        missed = known_obs & (ti_high >= sp_v + deficit_req - 1e-9)
+        not_recovering = ti_end >= ti - 1e-6
+        flagged = known_obs & (run >= CANNOT_HOLD_RUN_FRAC) & missed & not_recovering & stable
+        quant_ambig = (
+            (delta_t >= 0.5) & known_obs & ~flagged & (run >= CANNOT_HOLD_RUN_FRAC)
+            & not_recovering & stable & (ti_high >= sp_v + delta_t - 1e-9)
+        )
+        out = np.where(~known_obs | quant_ambig, np.nan, np.where(flagged, 1.0, 0.0))
+    return pd.Series(out, index=idx, dtype="float64")
 
 
 def _logistic_limit(temp: np.ndarray, flagged: np.ndarray, direction: str = "cold") -> tuple[float, float, float] | tuple[None, str]:
@@ -251,10 +314,10 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
         lo, hi = np.percentile(draws, INTERVAL)
         intervals["continuous_run_f"] = (float(lo), float(hi))
 
-    # Cannot-hold logistic limit on heating hours with setpoint unchanged for 3h
+    # Cannot-hold logistic limit on qualifying heating hours with finite indoor/setpoint flags
     ch_flags_all = _cannot_hold_flags(hours, mode="heat")
-    ch_in_q = ch_flags_all.reindex(q.index, fill_value=False).to_numpy(dtype="float64")
-    ch_n = int((ch_in_q >= 0.5).sum())
+    ch_in_q = ch_flags_all.reindex(q.index).to_numpy(dtype="float64")
+    ch_n = int(np.sum(np.isfinite(ch_in_q) & (ch_in_q >= 0.5)))
     ch_temp_all = q["temp"].to_numpy()
     ch_res = _logistic_limit(ch_temp_all, ch_in_q, direction="cold")
     ch_limit: float | None = None
@@ -263,7 +326,9 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
         ch_limit = ch_res[0]
         limit = ch_limit
         limit_kind = "cannot_hold"
-        ch_days = pd.DatetimeIndex(q.index).tz_convert(tz).tz_localize(None).normalize()
+        ch_ok = np.isfinite(ch_temp_all) & np.isfinite(ch_in_q)
+        ch_t_fin, ch_y_fin = ch_temp_all[ch_ok], ch_in_q[ch_ok]
+        ch_days = pd.DatetimeIndex(q.index[ch_ok]).tz_convert(tz).tz_localize(None).normalize()
         ch_day_no = ((ch_days - ch_days.min()) // pd.Timedelta(days=1)).to_numpy() // BOOT_BLOCK_DAYS
         ch_bc, ch_bu = pd.factorize(ch_day_no)
         ch_rows = [np.nonzero(ch_bc == k)[0] for k in range(len(ch_bu))]
@@ -271,7 +336,7 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
         for _ in range(n_boot):
             pick = rng.integers(0, len(ch_rows), len(ch_rows))
             idx = np.concatenate([ch_rows[i] for i in pick])
-            got = _logistic_limit(ch_temp_all[idx], ch_in_q[idx], direction="cold")
+            got = _logistic_limit(ch_t_fin[idx], ch_y_fin[idx], direction="cold")
             if got[0] is not None:
                 ch_draws.append(got[0])
         if len(ch_draws) >= 0.5 * n_boot:
@@ -500,6 +565,38 @@ def _recent_hours(conn, now: pd.Timestamp, days: int = TRAIN_DAYS) -> pd.DataFra
     return hourly_frame(samples, weather, start, now, gaps=load_gaps(conn, start, now), known_until=samples.attrs.get("known_until"))
 
 
+def _initial_rc_state(
+    conn, fit: rc_model.RCFit, now: pd.Timestamp, tz: str, mode: str, ti_fallback: float
+) -> tuple[float, float]:
+    """Filtered (Ti, Tm) from the last 3 days of 5-minute data when recent samples and weather reach near ``now``;
+    falls back to ``(ti_fallback, ti_fallback)`` when unavailable."""
+    from hvac.analysis import engine
+
+    try:
+        first = conn.execute("SELECT MIN(ts) FROM sample").fetchone()[0]
+        first_ts = None if first is None else pd.Timestamp(int(first), unit="s", tz="UTC")
+        start_rc = max(now - pd.Timedelta(days=3), engine._baseline(conn, now, first_ts))
+        if start_rc >= now:
+            return (ti_fallback, ti_fallback)
+        samples = load_samples(conn, start_rc, now)
+        if len(samples) == 0:
+            return (ti_fallback, ti_fallback)
+        gaps = load_gaps(conn, start_rc, now)
+        w5 = load_weather(conn, start_rc - pd.Timedelta(hours=1), now + pd.Timedelta(hours=1), "5min")
+        if len(w5) == 0:
+            return (ti_fallback, ti_fallback)
+        x = rc_model.build_inputs(samples, w5, start_rc, now, tz, mode, gaps=gaps, known_until=samples.attrs.get("known_until"))
+        prep = rc_model._prepare(x)
+        if prep.n == 0 or (len(x) - 1 - int(prep.gidx[-1])) > 12:
+            return (ti_fallback, ti_fallback)
+        ti_f, tm_f = rc_model.last_state(fit, x)
+        if math.isfinite(ti_f) and math.isfinite(tm_f):
+            return (ti_f, tm_f)
+    except Exception:
+        log.debug("Failed to filter initial RC state; falling back to steady-state (Ti, Ti)", exc_info=True)
+    return (ti_fallback, ti_fallback)
+
+
 def build_forecast(conn, now, tz: str = DEFAULT_TZ, hours: pd.DataFrame | None = None) -> tuple[pd.DataFrame | None, str | None]:
     """(forecast table, None) for the next 7 days from the stored thermal model, the weather forecast and the
     thermostat's current state; (None, reason) when any of them is missing. ``hours``: the recent hourly frame
@@ -531,7 +628,8 @@ def build_forecast(conn, now, tz: str = DEFAULT_TZ, hours: pd.DataFrame | None =
         model = None  # the expected-runtime column stays empty; the thermal model alone drives the rest
     schedule = setpoint_from_history(hours, fh.index, current=float(row["heat_sp"]))
     ti = float(row["indoor_temp"]) - fit.params["c_off"]
-    return forecast(fit, model, fh, (ti, ti), schedule, start=now, tz=tz), None
+    x0 = _initial_rc_state(conn, fit, now, tz, "heat", ti)
+    return forecast(fit, model, fh, x0, schedule, start=now, tz=tz), None
 
 
 # ---------------------------------------------------------------------------------- the keep-up outlook (alert)

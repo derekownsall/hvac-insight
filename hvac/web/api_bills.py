@@ -180,7 +180,8 @@ def delete_bill(bill_id: int, request: Request):
 
 @router.post("/api/bills/smarthub")
 async def api_import_smarthub(request: Request):
-    """Import a Clark Energy SmartHub / utility hourly kWh CSV into whole_home power."""
+    """Import a usage export from your utility portal (e.g. SmartHub CSV) into whole_home power."""
+    import asyncio
     from hvac.sources import smarthub
 
     data = await request.body()
@@ -188,10 +189,21 @@ async def api_import_smarthub(request: Request):
         raise HTTPException(400, "empty CSV upload")
     if len(data) > 10 * 1024 * 1024:
         raise HTTPException(413, "CSV exceeds 10 MB limit")
-    text = data.decode("utf-8-sig", errors="replace")
-    with db_session(request) as conn:
-        try:
+    if b"\x00" in data[:4096]:
+        raise HTTPException(422, "CSV appears to be a binary file, not text")
+
+    lock = getattr(request.app.state, "smarthub_lock", None)
+    if lock is None:
+        lock = request.app.state.smarthub_lock = asyncio.Lock()
+
+    def _work() -> dict:
+        text = data.decode("utf-8-sig", errors="replace")
+        with db_session(request) as conn:
             return smarthub.import_any_csv(conn, text)
+
+    async with lock:
+        try:
+            return await run_in_threadpool(_work)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 

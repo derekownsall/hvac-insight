@@ -27,11 +27,16 @@ async def _read(ctx, system: dict) -> None:
         api = _ha_client(main, ctx.http)
     finally:
         main.close()
+    statuses = getattr(ctx, "system_statuses", None)
+    if statuses is None:
+        statuses = {}
+        ctx.system_statuses = statuses
     try:
         async with asyncio.TaskGroup() as tg:
             if system["source"] == "home_assistant":
                 token = ha.load_token(url, saved_url=url) if url else None
                 thermostat = ha.HomeAssistantThermostat(conn, ctx.http, url, token, system["entities"])
+                statuses[system["id"]] = thermostat.status
                 tg.create_task(thermostat.run(ctx.stop))
             elif system["source"] == "smarthvac":
                 from hvac.cloud.client import CieloClient
@@ -45,11 +50,13 @@ async def _read(ctx, system: dict) -> None:
                         return getattr(ctx.cielo_client, name)
 
                 collector = Collector(conn, _SharedClient(), system["device_mac"], record_every_s=POLL_RECORD_S)
+                statuses[system["id"]] = collector.status
                 tg.create_task(collector.run_polling(ctx.stop))
             if system["power_entity"] and api is not None:
                 tg.create_task(ha.HomeAssistantPower(conn, api, {"heat_pump": system["power_entity"]}).run(ctx.stop))
             tg.create_task(ctx.stop.wait())
     finally:
+        statuses.pop(system["id"], None)
         conn.close()
 
 

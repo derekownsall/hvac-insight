@@ -95,8 +95,10 @@ _SIMPLICITY = list(STRUCTURES)  # simplest first
 
 MOIST_MIN_KNOWN = 0.95          # q_w is fitted only if this share of the usable steps has a known outdoor moisture
 MOIST_MIN_SD = 0.5              # ... and it varies at least this much (g/kg): otherwise it cannot be told from q0
-MEAS_VAR = 1 / 12 + 0.05**2     # quantisation + sensor noise, degF^2, at every grid point
-STEP_VAR = 0.02                 # the midpoint observation at a 1 degF step
+SENSOR_NOISE_SD = 0.05          # irreducible sensor noise floor, degF
+MEAS_VAR = 1 / 12 + SENSOR_NOISE_SD**2  # default 1 degF quantisation + sensor noise, degF^2
+STEP_VAR = 0.02                 # the midpoint observation at a >= 0.5 degF step
+SHORT_BREAK_MAX_H = 3.0         # propagate deep mass Tm across segment breaks up to 3 hours
 QUANT_Z = 1.645                 # the quantisation-sensitivity term puts the other fit at the edge of the 90% interval
 FALLBACK_SD_FACTOR = 4.0        # sd inflation when that refit fails (the synthetic checks needed ~4-5x)
 BOOT_DRAWS = 30                 # week-block bootstrap refits when the Hessian is not positive definite
@@ -220,9 +222,49 @@ class RCInputs:
     setpoint: np.ndarray
     _cache: dict = field(default_factory=dict, repr=False, compare=False)
     out_w: np.ndarray | None = None   # outdoor moisture, g/kg, mean over the interval; NaN unknown
+    delta_t: float | None = None      # indoor temperature quantisation step (degF); None -> auto-detected
 
     def __len__(self) -> int:
         return len(self.index)
+
+
+def _detect_quant_step(y: np.ndarray) -> float:
+    """Auto-detect indoor thermometer quantisation step (1.0 F vs 0.1 F / 0.18 F) from finite readings."""
+    yf = np.asarray(y, dtype="float64")
+    yf = yf[np.isfinite(yf)]
+    if len(yf) == 0:
+        return 1.0
+    is_int = float(np.mean(np.abs(yf - np.round(yf)) < 1e-2)) > 0.95
+    diffs = np.abs(np.diff(yf))
+    nz = diffs[diffs > 1e-3]
+    if is_int and (len(nz) == 0 or float(np.percentile(nz, 25)) >= 0.8):
+        return 1.0
+    yf_c10 = ((yf - 32.0) / 1.8) * 10.0
+    is_c01 = float(np.mean(np.abs(yf_c10 - np.round(yf_c10)) < 5e-2)) > 0.90
+    is_f01 = float(np.mean(np.abs(yf * 10.0 - np.round(yf * 10.0)) < 5e-2)) > 0.90
+    if len(nz) == 0:
+        if is_int:
+            return 1.0
+        if is_c01 and not is_f01:
+            return 0.18
+        return 0.1
+    sub = nz[nz < 0.8]
+    if len(sub) == 0:
+        return 1.0
+    q = float(np.percentile(sub, 20))
+    if is_c01 and (not is_f01 or abs(q - 0.18) < abs(q - 0.1)):
+        return 0.18
+    if abs(q - 0.18) < 0.04:
+        return 0.18
+    if is_f01 or abs(q - 0.1) < 0.04:
+        return 0.1
+    if abs(q - 0.5) < 0.08:
+        return 0.5
+    return float(np.clip(q, 0.05, 1.0))
+
+
+def _meas_var_for_step(delta_t: float) -> float:
+    return float((delta_t ** 2) / 12.0 + SENSOR_NOISE_SD ** 2)
 
 
 def _period_of(index: pd.DatetimeIndex, tz) -> np.ndarray:
@@ -263,25 +305,33 @@ def build_inputs(
     wind = (col(here, "wind") + col(ahead, "wind")) / 2
     sun = np.column_stack([col(ahead, f"wall_{w}") for w in WALLS] + [col(ahead, "ghi")]) if n else np.empty((0, 5))
     mode_ok = grid["mode_name"].isin([mode, "off"]).to_numpy()
-    if "aux_power" in grid.columns:
+    if "aux_frac" in grid.columns:
+        aux_on = pd.to_numeric(grid["aux_frac"], errors="coerce").fillna(0.0).to_numpy(dtype="float64") > 0
+        mode_ok = mode_ok & ~aux_on  # treat aux/strip steps as unknown run (segment break)
+    elif "aux_power" in grid.columns:
         aux_col = grid["aux_power"]
         aux_on = pd.to_numeric(aux_col.astype("object"), errors="coerce").fillna(0.0).to_numpy(dtype="float64") > 0
         mode_ok = mode_ok & ~aux_on  # treat aux/strip steps as unknown run (segment break)
     run = np.where(mode_ok, grid["run_frac"].to_numpy(dtype="float64"), np.nan)
     y = pd.to_numeric(grid["indoor_temp"], errors="coerce").to_numpy(dtype="float64")
     sp = pd.to_numeric(grid["heat_sp" if mode == "heat" else "cool_sp"], errors="coerce").to_numpy(dtype="float64")
+    raw_steps = [abs(b - a) for lst in grid["temp_steps"] for _, a, b in lst if abs(b - a) > 1e-3] if n else []
+    delta_t = _detect_quant_step(y)
+    if raw_steps and delta_t < 0.5 and float(np.percentile(raw_steps, 20)) >= 0.8:
+        delta_t = 1.0
     steps: list[tuple[int, float]] = []
-    if n:
+    if n and delta_t >= 0.5:
         t0 = idx[0]
         for lst in grid["temp_steps"]:
             for ts, a, b in lst:
-                if abs(abs(b - a) - 1.0) > 1e-6:
-                    continue  # only whole-degree changes carry the midpoint information
+                if abs(abs(b - a) - delta_t) > 1e-2:
+                    continue  # only single-quantum changes on coarse (>= 0.5 F) sensors carry midpoint info
                 j = int(round((pd.Timestamp(ts).as_unit("ns") - t0) / STEP))
                 steps.append((min(max(j, 0), n - 1), (a + b) / 2))
     wet = lambda f: moisture_gkg(col(f, "temp"), col(f, "rh"), col(f, "pressure"))  # noqa: E731
     out_w = (wet(here) + wet(ahead)) / 2
-    return RCInputs(idx, to, wind, sun, run, _period_of(idx, tz) if n else np.empty(0, dtype=int), y, steps, mode, sp, out_w=out_w)
+    return RCInputs(idx, to, wind, sun, run, _period_of(idx, tz) if n else np.empty(0, dtype=int), y, steps, mode, sp,
+                    out_w=out_w, delta_t=delta_t)
 
 
 def slice_inputs(x: RCInputs, i0: int, i1: int) -> RCInputs:
@@ -290,7 +340,7 @@ def slice_inputs(x: RCInputs, i0: int, i1: int) -> RCInputs:
     return RCInputs(
         x.index[i0:i1], c(x.to), c(x.wind), c(x.sun), c(x.run), c(x.period), c(x.y),
         [(j - i0, v) for j, v in x.steps if i0 <= j < i1], x.mode, c(x.setpoint),
-        out_w=None if x.out_w is None else c(x.out_w),
+        out_w=None if x.out_w is None else c(x.out_w), delta_t=x.delta_t,
     )
 
 
@@ -374,10 +424,19 @@ def _prepare(x: RCInputs) -> _Prep:
         if 0 <= j < len(x) and where[j] >= 0:
             ys[where[j]] = mid
     y = x.y[gidx] if n else np.empty(0)
+    y_obs = y.copy()
+    if n:
+        # Segment-start readings initialize Ti = y_init - c_off; mask them in likelihood to avoid double-counting.
+        y_obs[first] = np.nan
+        # statsmodels univariate filter packs partial [NaN, ys] into slot 0; mask step midpoints where y_obs is NaN.
+        ys[np.isnan(y_obs)] = np.nan
+    dt_q = float(x.delta_t) if x.delta_t is not None else _detect_quant_step(x.y)
+    base_meas_var = _meas_var_for_step(dt_q)
     prep = _Prep(
         gidx=gidx, first=first, last=last, to=x.to[gidx], wind=x.wind[gidx], sun=x.sun[gidx] if n else np.empty((0, 5)),
         run=x.run[gidx], period=x.period[gidx], y=y, ys=ys, y_init=y_init, n_obs=int(np.isfinite(y).sum()),
-        mask=np.isfinite(np.column_stack([y, ys])).T, w=None if x.out_w is None else x.out_w[gidx],
+        mask=np.isfinite(np.column_stack([y_obs, ys])).T, meas_var=base_meas_var,
+        w=None if x.out_w is None else x.out_w[gidx],
     )
     x._cache["prep"] = prep
     return prep
@@ -461,13 +520,14 @@ def _kalman(theta: np.ndarray, structure: str, prep: _Prep) -> KalmanFilter:
     kf = prep.kfs.get(s)
     if kf is None:
         kf = KalmanFilter(k_endog=2, k_states=s, k_posdef=s)
-        kf.bind(np.column_stack([prep.y, prep.ys]))
+        y_kf = np.where(prep.first, np.nan, prep.y)
+        kf.bind(np.column_stack([y_kf, prep.ys]))
         kf.design = np.array([[1.0] + [0.0] * (s - 1)] * 2)[:, :, None]
-        kf.obs_cov = np.diag([prep.meas_var, STEP_VAR])[:, :, None]
         kf.selection = np.eye(s)[:, :, None]
         kf.filter_univariate = True
         kf.conserve_memory = _CONSERVE
         prep.kfs[s] = kf
+    kf.obs_cov = np.diag([prep.meas_var, STEP_VAR])[:, :, None]
     trans = np.zeros((s, s, n), order="F")
     inter = np.zeros((s, n), order="F")
     qc = np.zeros((s, s, n), order="F")
@@ -484,9 +544,27 @@ def _kalman(theta: np.ndarray, structure: str, prep: _Prep) -> KalmanFilter:
     ends = np.nonzero(prep.last)[0][:-1]  # every segment end but the final one resets into the next segment
     starts = np.nonzero(prep.first)[0][1:]
     if len(ends):
+        y_new = prep.y_init[starts] - c_off
         trans[:, :, ends] = 0.0
-        inter[:, ends] = (prep.y_init[starts] - c_off)[None, :]
+        inter[:, ends] = y_new[None, :]
         qc[:, :, ends] = p0[:, :, None]
+        if s == 2:
+            gap_steps = np.maximum(prep.gidx[starts] - prep.gidx[ends], 1)
+            gap_h = gap_steps * DT_H
+            short = gap_h <= SHORT_BREAK_MAX_H
+            if np.any(short):
+                se = ends[short]
+                yn = y_new[short]
+                gh = gap_h[short]
+                gs_short = gap_steps[short]
+                rate_m = float(theta[P["k_m"]]) / max(float(theta[P["r_m"]]), 1e-9)
+                alpha_m = np.exp(-rate_m * gh)
+                trans[1, 0, se] = 0.5 * (1.0 - alpha_m)
+                trans[1, 1, se] = alpha_m
+                inter[1, se] = 0.5 * (1.0 - alpha_m) * yn
+                q_proc = math.exp(theta[P["log_qproc"]])
+                qm = MASS_NOISE_FRACTION * q_proc
+                qc[1, 1, se] = np.minimum(INIT_COV[1], np.maximum(pq[2][se] * gs_short, qm * gh + 1e-6))
     kf.transition = trans
     kf.state_intercept = inter
     kf.state_cov = qc
@@ -787,7 +865,7 @@ def _quantisation_shift(x: RCInputs, structure: str, theta: np.ndarray, fit_offs
     ``theta`` (see the module note); None when the refit fails."""
     xc = slice_inputs(x, 0, len(x))
     prep = _prepare(xc)
-    prep.meas_var = MEAS_VAR * _hold_points(prep)
+    prep.meas_var = prep.meas_var * _hold_points(prep)
     alt = fit(xc, structure, n_starts=1, start=theta, compute_cov=False, fit_offset=fit_offset)
     if not alt.converged:
         return None
@@ -884,23 +962,25 @@ def _bootstrap_cov(x: RCInputs, structure: str, theta: np.ndarray, sp: _Space, a
 
 
 def _concat_blocks(x: RCInputs, blocks: list[tuple[int, int]]) -> RCInputs:
-    """Blocks of ``x`` joined end to end with one unknown interval between them (so the filter restarts)."""
-    pieces, steps, offset = [], [], 0
-    pad_i = lambda a, fill: np.concatenate([a, np.full((1,) + a.shape[1:], fill, dtype=float)])  # noqa: E731
+    """Blocks of ``x`` joined end to end with an unknown gap (> ``SHORT_BREAK_MAX_H``) between them so the filter
+    performs a full state reset at resampled week boundaries."""
+    steps, offset = [], 0
+    pad_n = int(SHORT_BREAK_MAX_H / DT_H) + 2
+    pad_i = lambda a, fill: np.concatenate([a, np.full((pad_n,) + a.shape[1:], fill, dtype=float)])  # noqa: E731
     names = ("to", "wind", "sun", "run", "period", "y", "setpoint") + (("out_w",) if x.out_w is not None else ())
     cols: dict[str, list] = {k: [] for k in names}
     for a, b in blocks:
         s = slice_inputs(x, a, b)
         for k in cols:
             arr = getattr(s, k)
-            cols[k].append(pad_i(arr.astype(float), np.nan) if k != "period" else np.concatenate([arr, [0]]))
+            cols[k].append(pad_i(arr.astype(float), np.nan) if k != "period" else np.concatenate([arr, np.zeros(pad_n, dtype=int)]))
         steps += [(j + offset, v) for j, v in s.steps]
-        offset += len(s) + 1
+        offset += len(s) + pad_n
     joined = {k: np.concatenate(v) for k, v in cols.items()}
     joined["period"] = joined["period"].astype(int)
     index = pd.date_range("2000-01-01", periods=offset, freq="5min", tz="UTC")
     return RCInputs(index, joined["to"], joined["wind"], joined["sun"], joined["run"], joined["period"], joined["y"],
-                    steps, x.mode, joined["setpoint"], out_w=joined.get("out_w"))
+                    steps, x.mode, joined["setpoint"], out_w=joined.get("out_w"), delta_t=x.delta_t)
 
 
 # ---------------------------------------------------------------------------------- filtering outputs

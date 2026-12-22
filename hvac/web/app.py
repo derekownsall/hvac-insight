@@ -56,6 +56,7 @@ log = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).parent
 DEFAULT_TZ = "America/New_York"
 JSON_BODY_LIMIT = 1024 * 1024                # every write except an attachment upload
+SMARTHUB_CSV_LIMIT = 10 * 1024 * 1024        # utility hourly/daily usage CSV export
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024          # one attachment
 UPLOAD_PATH = re.compile(r"^/api/(log/\d+/attachments|setup/import-csv|systems/\d+/import|sensors/import)$")
 UPLOAD_OVERHEAD = 1024 * 1024                # multipart framing allowed on top of the file itself
@@ -124,7 +125,7 @@ def render_result(result: AnalysisResult | None) -> dict:
 # what belongs to the home; everything else shows the heat pump picked at the top of the page
 _HOME_API = ("/api/settings", "/api/setup", "/api/systems", "/api/sensors", "/api/bills", "/api/house", "/api/health",
              "/api/alerts", "/api/log", "/api/attachments", "/api/tags")
-_PICKED_PAGES = ("/power",)   # pages whose first render reads the picked heat pump's data
+_PICKED_PAGES = ("/power", "/report")   # pages whose first render reads the picked heat pump's data
 
 
 def chosen_system(request: Request) -> int:
@@ -412,7 +413,11 @@ class _Guard:
                 h = MutableHeaders(scope=message)
                 h.setdefault("X-Content-Type-Options", "nosniff")
                 h.setdefault("Content-Security-Policy", _CSP)
-                h.setdefault("Referrer-Policy", "no-referrer")
+                if scope["path"].startswith("/api/"):
+                    h.setdefault("Cache-Control", "no-store")
+                    h.setdefault("Referrer-Policy", "same-origin")
+                else:
+                    h.setdefault("Referrer-Policy", "no-referrer")
                 if scope["path"].startswith("/static/"):
                     h.setdefault("Cache-Control", "no-cache")   # ask again each time, so an update is seen at once
             await send(message)
@@ -441,6 +446,8 @@ class _Guard:
             limit = MAX_UPLOAD_BYTES + UPLOAD_OVERHEAD if UPLOAD_PATH.match(scope["path"]) else JSON_BODY_LIMIT
             if scope["path"] == "/api/bills/read":   # a bill PDF (hvac.bills refuses anything over its own limit)
                 limit = bills.MAX_PDF_BYTES + UPLOAD_OVERHEAD
+            elif scope["path"] == "/api/bills/smarthub":
+                limit = SMARTHUB_CSV_LIMIT + UPLOAD_OVERHEAD
             declared = headers.get("content-length", "")
             if declared.isdigit() and int(declared) > limit:
                 await refuse(413, "request body too large")
@@ -603,9 +610,12 @@ async def web_job(ctx) -> None:
                   "page or with: python -m hvac settings set web_host 127.0.0.1", host)
         wanted, host = host, "127.0.0.1"
     app_instance = create_app(ctx)
+    trusted_proxies = os.environ.get("HVAC_TRUSTED_PROXIES", "").strip()
     cfg = uvicorn.Config(
         app_instance, host=host, port=port, log_config=None, access_log=False, lifespan="off", ws="none",
         timeout_graceful_shutdown=3,
+        proxy_headers=bool(trusted_proxies),
+        forwarded_allow_ips=trusted_proxies or "127.0.0.1",
     )
     server = _Server(cfg)
 

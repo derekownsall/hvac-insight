@@ -13,6 +13,11 @@
   const cap = s => s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
   const dayFmt = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
   const day = iso => { try { return dayFmt.format(new Date(String(iso).slice(0, 10) + 'T00:00:00Z')); } catch (e) { return iso; } };
+  const CONF_LABEL = { A: 'high confidence', B: 'good confidence', C: 'rough estimate', D: 'low confidence', insufficient: 'low confidence' };
+  const gradeOf = r => h('span', {
+    class: 'grade grade-' + r.grade,
+    title: 'How reliable this estimate is — not a grade of your house or heat pump (n = ' + r.n + ').',
+  }, h('span', { class: 'g-plain' }, CONF_LABEL[r.grade] || 'rough estimate'), h('span', { class: 'g-tech' }, r.grade === 'insufficient' ? 'fit: insufficient' : 'fit grade ' + r.grade));
   const charts = [];
   window.addEventListener('resize', () => charts.forEach(c => c.resize()));
 
@@ -65,9 +70,9 @@
     const out = [];
     const drop = [v.recovery_change_pct, v.q17_change_pct, v.cool_recovery_change_pct, v.cool_q95_change_pct].some(p => ok(p) && p <= -10);
     if (parts.length) {
-      out.push(h('p', { class: 'answer' }, (drop ? 'Possibly not: ' : 'Yes, as far as the data shows: ') + parts.join(', and ') + ' (grade ' + r.grade + ', ' + r.n + ' points).'));
+      out.push(h('p', { class: 'answer' }, (drop ? 'Possibly not: ' : 'Yes, as far as the data shows: ') + parts.join(', and ') + ' (', gradeOf(r), ', ' + r.n + ' points).'));
     } else {
-      out.push(h('p', { class: 'answer' }, 'Not known yet: there is no earlier period to compare against (grade ' + r.grade + ').'));
+      out.push(h('p', { class: 'answer' }, 'Not known yet: there is no earlier period to compare against (', gradeOf(r), ').'));
     }
     const facts = [];
     if (ok(v.recovery_latest)) facts.push(h('li', {}, 'Latest week: the house recovered ', span('num', num(v.recovery_latest, 2)), span('unit', ' °F an hour'), ' at 30 °F outdoors.'));
@@ -185,6 +190,7 @@
 
   async function main() {
     const r = await fetch('/api/equipment');
+    if (r.status === 401) { location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search)); return; }
     if (!r.ok) throw new Error('the equipment checks could not be read (HTTP ' + r.status + ')');
     const j = await r.json();
     document.getElementById('eq-status').replaceChildren(...status(j));
@@ -198,7 +204,7 @@
     if (heating) { recovery(j, heat); capacity(j, heat); cycles(j, heat); defrost(j); }
     if (cooling) { recovery(j, cool); capacity(j, cool); cycles(j, cool); }
   }
-  window.addEventListener('load', () => main().catch(err => {
+  main().catch(err => {
     document.getElementById('eq-status').replaceChildren(h('p', { class: 'status-problem' }, 'This page could not load: ' + err.message + '. Reload the page to try again.'));
-  }));
+  });
 })();

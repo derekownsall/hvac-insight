@@ -512,3 +512,16 @@ def test_two_overlapping_rebuilds_equal_one_over_the_union(conn, tmp_path):
     _put(conn, rows[8:])
     rebuild_cycles(conn, t(15, 10), t(23))
     assert _all_cycles(conn) == _all_cycles(other) and len(_all_cycles(conn)) == 4
+
+
+def test_p3_build_days_integrates_runtime_aux_min():
+    t = lambda h, m=0: T(2027, 1, 4, h, m)  # noqa: E731
+    s = samples_from([
+        (t(0), 0, None, {"aux": False}),
+        (t(8), 1, t(8), {"aux": False}),
+        (t(8, 20), 1, t(8), {"aux": True}),
+        (t(8, 50), 0, t(8, 50), {"aux": False}),
+    ], known_until=T(2027, 1, 5, 0))
+    row = build(s).loc[pd.Timestamp("2027-01-04")]
+    assert row["runtime_heat_min"] == pytest.approx(50.0)
+    assert row["runtime_aux_min"] == pytest.approx(30.0)

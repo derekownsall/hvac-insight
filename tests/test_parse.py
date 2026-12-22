@@ -144,3 +144,72 @@ def test_on_off_and_mac_normalisation_and_preset_order():
     changed = copy.deepcopy(dev)
     changed["presets"][0]["heatSetPoint"] = "99.0"
     assert config_snapshot(changed)["presets"] != config_snapshot(dev)["presets"]
+
+
+def test_removed_mac_matches_and_auto_mode_infers_direction():
+    from hvac.analysis.direction import effective_mode_name
+    from hvac.cloud.parse import is_offline
+
+    msg = _live()
+    msg["mac_address"] = "removed"
+    assert parse_live(msg, MAC, 100) is not None
+    msg["device_status"] = 0
+    assert is_offline("live", msg, MAC) is True
+
+    # SmartHVAC AUTO mode (3) active heating vs active cooling
+    auto_heat = _live()
+    auto_heat["action"]["mode"] = 3
+    auto_heat["action"]["equipment_status"] = 1
+    auto_heat["action"]["manual_settings"]["auto_heat_set_point"] = "68.0"
+    auto_heat["action"]["manual_settings"]["auto_cool_set_point"] = "75.0"
+    auto_heat["lat_env_var"]["temperature"] = "67.0"
+    sh = parse_live(auto_heat, MAC, 200)
+    assert sh is not None and sh.mode == 3
+    assert sh.heat_sp == 68.0 and sh.cool_sp == 75.0
+    assert effective_mode_name(sh.mode, sh.action_source) == "heat"
+
+    auto_cool = copy.deepcopy(auto_heat)
+    auto_cool["lat_env_var"]["temperature"] = "76.0"
+    sc = parse_live(auto_cool, MAC, 300)
+    assert sc is not None and effective_mode_name(sc.mode, sc.action_source) == "cool"
+
+    rec_auto = _record()
+    rec_auto["preferences"]["mode"] = 3
+    rec_auto["preferences"]["equipmentStatus"] = 1
+    rec_auto["preferences"]["manualSettings"]["autoHeatSetPoint"] = "68.0"
+    rec_auto["preferences"]["manualSettings"]["autoCoolSetPoint"] = "75.0"
+    rec_auto["latEnv"]["temp"] = 68.0
+    sr = parse_record(rec_auto, 400)
+    assert effective_mode_name(sr.mode, sr.action_source) == "heat"
+
+
+def test_cooling_equipment_status_2_normalizes_to_running_1():
+    from hvac.analysis.direction import effective_mode_name
+
+    # Real SmartHVAC MST04 cooling payload: mode=2, equipment_status=2, equipment_power="on"
+    cool_live = _live()
+    cool_live["action"]["mode"] = 2
+    cool_live["action"]["equipment_status"] = 2
+    cool_live["action"]["equipment_power"] = "on"
+    cool_live["action"]["equipment_stage"] = 1
+    sc = parse_live(cool_live, MAC, 500)
+    assert sc is not None
+    assert sc.mode == 2 and sc.equipment_status == 1 and sc.stage == 1
+    assert effective_mode_name(sc.mode, sc.action_source) == "cool"
+
+    # REST record cooling payload: mode=2, equipmentStatus=2, equipmentPower="on"
+    cool_rec = _record()
+    cool_rec["preferences"]["mode"] = 2
+    cool_rec["preferences"]["equipmentStatus"] = 2
+    cool_rec["preferences"]["equipmentPower"] = "on"
+    rc = parse_record(cool_rec, 600)
+    assert rc.mode == 2 and rc.equipment_status == 1
+
+    # AUTO mode (3) with hardware equipment_status=2 directly marks cooling
+    auto_cool_hw = _live()
+    auto_cool_hw["action"]["mode"] = 3
+    auto_cool_hw["action"]["equipment_status"] = 2
+    auto_cool_hw["lat_env_var"]["temperature"] = "70.0"
+    ac = parse_live(auto_cool_hw, MAC, 700)
+    assert ac is not None and ac.equipment_status == 1
+    assert effective_mode_name(ac.mode, ac.action_source) == "cool"

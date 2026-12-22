@@ -18,11 +18,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from dataclasses import replace
 import aiohttp
 
 from hvac import config
+from hvac.analysis.direction import AUTO, direction_of
 from hvac.cloud.client import AuthError, CieloClient, CloudError, ping, pong, redact
-from hvac.cloud.parse import Sample, config_snapshot, is_offline, parse_live, parse_record, same_state
+from hvac.cloud.parse import Sample, config_snapshot, is_offline, mac_matches, parse_live, parse_record, same_state
 
 log = logging.getLogger("hvac.collector")
 
@@ -161,6 +163,14 @@ def _check_config(conn: sqlite3.Connection, dev: dict, received_at: int) -> None
         )
 
 
+def _carry_auto_direction(sample: Sample, prev: Sample | None) -> Sample:
+    """When an AUTO-mode thermostat is idle, keep the last active heating/cooling direction."""
+    if sample.mode == AUTO and direction_of(sample.action_source) is None:
+        if prev is not None and direction_of(prev.action_source) is not None:
+            return replace(sample, action_source=prev.action_source)
+    return sample
+
+
 def ingest(conn: sqlite3.Connection, raw_id: int, source: str, payload, received_at: int, mac: str) -> None:
     """Parse one stored raw event into `sample` / `config_change` / `log_entry` (and the offline gaps)."""
     measured_now = source != "import"
@@ -181,10 +191,18 @@ def ingest(conn: sqlite3.Connection, raw_id: int, source: str, payload, received
     elif source == "record":
         if not isinstance(payload, dict) or not payload:
             return
-        if payload.get("macAddress") and mac and _norm_mac(payload["macAddress"]) != _norm_mac(mac):
+        if payload.get("macAddress") and mac and not mac_matches(payload["macAddress"], mac):
+            return
+        offline = is_offline(source, payload, mac)
+        if payload.get("heartbeat") is True:
+            if not offline and received_at >= MIN_PLAUSIBLE_TS and measured_now and offline_since(conn) is not None:
+                with conn:
+                    conn.execute("UPDATE gap SET end_ts = ? WHERE end_ts IS NULL AND cause = ? AND start_ts <= ?",
+                                 (received_at, OFFLINE_CAUSE, received_at))
+                    conn.execute("DELETE FROM gap WHERE end_ts IS NULL AND cause = ? AND start_ts > ?",
+                                 (OFFLINE_CAUSE, received_at))
             return
         dev = payload
-        offline = is_offline(source, payload, mac)
         sample = parse_record(dev, received_at)
     if not csv and received_at < MIN_PLAUSIBLE_TS:
         sample = None   # the PC clock was not set: the raw event is kept, but it cannot be placed in time
@@ -201,6 +219,8 @@ def ingest(conn: sqlite3.Connection, raw_id: int, source: str, payload, received
                          (OFFLINE_CAUSE, received_at))  # clock stepped back past the open gap's start
     if sample is not None:
         prev = _latest_sample(conn, received_at)
+        if not csv:
+            sample = _carry_auto_direction(sample, prev)
         stale = (
             prev is not None
             and prev.status_changed_ts is not None
@@ -240,6 +260,8 @@ class Collector:
         }
         self._cause = "unknown"
         self._last_event: int | None = None
+        self._last_config: dict[str, str] | None = None
+        self._last_full_record_ts: int | None = None
 
     # -- bookkeeping --
     def _note_error(self, exc: BaseException) -> None:
@@ -405,13 +427,28 @@ class Collector:
             config.set_setting(self.conn, "mrcool_devices", json.dumps(found))
             self.conn.commit()
 
+    def _stored_config(self) -> dict[str, str] | None:
+        if self._last_config is not None:
+            return self._last_config
+        raw_prev = config.get_setting(self.conn, "last_config_json")
+        if not raw_prev:
+            return None
+        try:
+            parsed = json.loads(raw_prev)
+        except ValueError:
+            return None
+        if isinstance(parsed, dict):
+            self._last_config = parsed
+            return parsed
+        return None
+
     async def poll_once(self) -> None:
         raw = await self.client.devices_raw()
         data = raw.get("data") if isinstance(raw, dict) else None
         devices = data.get("listDevices") if isinstance(data, dict) else None
         devices = devices if isinstance(devices, list) else []
         self._note_devices(devices)
-        if not self.mac:
+        if not self.mac or _norm_mac(self.mac) == "REMOVED":
             picked = self._pick_device(devices)
             if picked and picked.get("macAddress"):
                 self.mac = picked["macAddress"]
@@ -419,10 +456,37 @@ class Collector:
         mine = next(
             (d for d in devices if isinstance(d, dict) and _norm_mac(d.get("macAddress")) == _norm_mac(self.mac)),
             None,
-        ) if self.mac else None
+        ) if self.mac and _norm_mac(self.mac) != "REMOVED" else None
         if mine is None:
             self.status["last_error"] = "thermostat not found in the device list"
             return
+        ts = int(self.now())
+        online = not is_offline("record", mine, self.mac) and offline_since(self.conn) is None
+        prev_sample = _latest_sample(self.conn, ts) if online else None
+        parsed_sample = _carry_auto_direction(parse_record(mine, ts), prev_sample) if online else None
+        snap = config_snapshot(mine)
+        prev_cfg = self._stored_config()
+        recent_full = (
+            self._last_full_record_ts is not None
+            and 0 <= ts - self._last_full_record_ts < 3600
+        )
+        if (
+            online
+            and recent_full
+            and prev_sample is not None
+            and parsed_sample is not None
+            and same_state(parsed_sample, prev_sample)
+            and prev_cfg == snap
+        ):
+            compact = {
+                "macAddress": mine.get("macAddress") or self.mac,
+                "deviceStatus": mine.get("deviceStatus", 1),
+                "heartbeat": True,
+            }
+            self.handle("record", compact)
+            return
+        self._last_config = snap
+        self._last_full_record_ts = ts
         self.handle("record", mine)
 
     async def _poll_loop(self, stop: asyncio.Event) -> None:
@@ -459,9 +523,10 @@ def _spike_ts(t: str) -> int:
 
 def _find_mac(conn: sqlite3.Connection) -> str:
     mac = config.get_setting(conn, "device_mac")
-    if mac:
+    if mac and _norm_mac(mac) != "REMOVED":
         return mac
-    for row in conn.execute("SELECT source, payload_json FROM raw_event WHERE source IN ('record', 'import')"):
+    saw_removed = bool(mac)
+    for row in conn.execute("SELECT source, payload_json FROM raw_event WHERE source IN ('record', 'import') ORDER BY id DESC"):
         try:
             p = json.loads(row["payload_json"])
         except ValueError:
@@ -469,8 +534,11 @@ def _find_mac(conn: sqlite3.Connection) -> str:
         if row["source"] == "import" and isinstance(p, dict):
             p = p.get("data") if p.get("kind") in ("rest_device", "discover_device") else None
         if isinstance(p, dict) and p.get("macAddress"):
-            return p["macAddress"]
-    return ""
+            candidate = str(p["macAddress"])
+            if _norm_mac(candidate) != "REMOVED":
+                return candidate
+            saw_removed = True
+    return "removed" if saw_removed else ""
 
 
 def import_raw(conn: sqlite3.Connection, path: Path) -> int:

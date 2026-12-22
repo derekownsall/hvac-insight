@@ -12,23 +12,34 @@ it costing? It only reads. It never sends a command to your thermostat.
 
 <sub>All screenshots use simulated example data.</sub>
 
-The first page shows the last 24 hours at a glance: outside and inside temperature, and each time the heat pump ran.
+## Try it first
+
+```powershell
+python -m hvac demo
+```
+
+This opens the dashboard on a simulated home at <http://localhost:8766> (`--port` to change it), with a banner saying it is
+example data. Nothing is recorded, nothing is contacted, your own data is not opened, and the example is deleted when you
+press Ctrl+C.
 
 ## What it tells you
 
-- **Heat loss**, adjusted for outdoor temperature, sun, wind and your setpoints, with honest ranges
+- **Heat loss & balance point**, adjusted for outdoor temperature, sun, wind and your setpoints, with honest confidence ranges
+- **7-day heating & cost outlook + Pre-Heat Advisor**: predicted daily runtime, dollar cost, cold-snap warnings, and physics-based pre-heat vs. setback guidance
+- **House & Heat-Pump Scorecard**: benchmarks your equipment and envelope against ENERGY STAR, ACCA Manual S, and IECC (site-built) or HUD 24 CFR 3280 (manufactured home) standards
+- **1-page printable report (`/report`)**: clean summary sheet ready to print or save as PDF
 - **Before and after**: whether an improvement changed anything, and by how much
 - **Sun**: what the windows give you, using your house's real wall directions and the hills around it
-- **Equipment**: how the heat pump is holding up, and the temperature where it stops keeping up
+- **Equipment**: how the heat pump is holding up, cycling rate, defrost detection, and the temperature where it stops keeping up
 - **What-if**: what air sealing, insulation or a different schedule might save
 - **Cooling**: the same kinds of answers in summer (see below)
-- **Cost**: from your electric bill or a power monitor
+- **Cost**: from your electric bill PDFs, hourly/daily utility CSV exports (e.g. SmartHub), or a dedicated power monitor
 - **More than one heat pump**: one history each, and a heat loss for the whole home
-- **Phone alerts** (optional, through [ntfy](https://ntfy.sh)) when something looks wrong
-- **Plain / Technical toggle** in the top bar: everyday language by default, full thermodynamic equations and model details one tap away
-- **Mobile-first layout** with sticky header, 44 px tap targets, and quick 24 h / 48 h / 7 d switching
+- **Phone alerts & morning digest** (optional, through [ntfy](https://ntfy.sh)) plus optional dead-man's heartbeat monitoring
+- **Plain / Technical toggle**: everyday language by default, full thermodynamic equations and model details one tap away
+- **Mobile-first layout** with bottom navigation dock, sticky section bar, 44 px tap targets, and quick 24 h / 48 h / 7 d switching
 
-Each answer says how sure it is. Early estimates appear after 5 usable heating (or cooling) days; full results after 21.
+Each answer states its confidence. Early estimates appear after 5 usable heating (or cooling) days; full results after 21.
 
 ![How much heat the house loses](docs/screenshots/performance.jpg)
 
@@ -42,18 +53,10 @@ Each answer says how sure it is. Early estimates appear after 5 usable heating (
 | Did an improvement help | Did an improvement help |
 | Equipment losing capacity or recovering slowly | The same, while cooling |
 
-Cooling also covers month-by-month trends, the sun's effect, cost, day tags, phone alerts and whole-home figures for
-more than one heat pump.
-
 ![How well the house cools, on simulated summers](docs/screenshots/cooling.jpg)
 
 **None of the cooling side has been tried on real summer data yet.** It has only run on simulated houses, so treat its
-figures and alert thresholds with that in mind, and please report what looks wrong. What you need:
-
-- Your thermostat in **cool** mode, not auto, for the hot-weather limit, setbacks and alerts.
-- A few cooling days before the first estimates, and a second summer to compare one year with the next.
-- Your heat pump's cooling capacity and SEER2 (on **Your heat pump**) for a cost figure without a power monitor.
-- After updating, run `python -m hvac weather normals` once more so the hot design temperature appears.
+figures and alert thresholds with that in mind, and please report what looks wrong.
 
 ## What you can connect
 
@@ -61,26 +64,13 @@ figures and alert thresholds with that in mind, and please report what looks wro
 | --- | --- |
 | Thermostat | MRCOOL / SmartHVAC cloud, **Home Assistant** (most brands), or CSV files (including ecobee reports) |
 | Power monitor (optional) | Home Assistant power sensors, or a Shelly on your network |
-| Electric bills (optional) | upload the PDF; it is read on your computer and sent nowhere |
-| Room and outdoor thermometers (optional) | Home Assistant sensors, readings sent by your own program, or CSV files; they count in the heat-loss figures, rank your rooms and suggest a setting per zone |
+| Electric bills & utility usage (optional) | upload PDF bills (parsed locally, sent nowhere) and/or hourly or daily utility kWh CSVs (`data/imports/`) |
+| Room and outdoor thermometers (optional) | Home Assistant sensors, HTTP push (`POST /api/sensors/reading`), or CSV files |
 
 Heat pumps certified by ENERGY STAR can be looked up by model number, which fills in their capacity and efficiency
-ratings for you.
+ratings automatically.
 
 ![Choosing your connections](docs/screenshots/setup.jpg)
-
-## More than one heat pump
-
-Optional, on the **Heat pumps** page. Each further heat pump with its own thermostat is added there and keeps its own
-history, in its own file in the data folder; pick which one the pages show at the top. The whole-home heat loss is
-worked out from all of them together. Two outdoor units that switch on together from one thermostat are one entry with
-"units running together" set to 2, and several zone thermostats on one unit are one entry that lists them all.
-
-This has only been tested with simulated data, not a real home with two heat pumps.
-
-- A second MRCOOL thermostat is checked every two minutes, not streamed live.
-- Phone alerts still watch the first heat pump only.
-- Back up the whole data folder, not just `hvac.sqlite3`.
 
 ## Quick start
 
@@ -96,7 +86,7 @@ python -m venv .venv
 .venv\Scripts\python -m hvac run
 ```
 
-**macOS or Linux** (not yet tried; reports welcome)
+**macOS or Linux**
 
 ```sh
 git clone https://github.com/derekownsall/hvac-insight.git
@@ -106,65 +96,78 @@ python3 -m venv .venv
 .venv/bin/python -m hvac run
 ```
 
-**Docker** (not yet tried): `docker compose up -d`
+**Docker**: `docker compose up -d` (`./data` on the host is mounted at `/data`; sign in once with `docker compose run --rm hvac python -m hvac login`).
 
 Then open <http://localhost:8765> and:
 
-1. **Setup**: choose your thermostat. For MRCOOL / SmartHVAC, first sign in once from a terminal with
-   `python -m hvac login` (use the same `.venv` Python as above). The password is not saved.
-2. **Settings**: enter your latitude, longitude and time zone. MRCOOL users get the location automatically; check the time zone.
-3. **Your house** and **Your heat pump**: optional, a few minutes, and the answers get better.
-4. Leave it running. For typical-year figures, run `python -m hvac weather normals` once.
+1. **Setup**: choose your thermostat. For MRCOOL / SmartHVAC, sign in once from a terminal with `python -m hvac login` (the password is never saved).
+2. **Settings**: check your latitude, longitude, time zone, floor area (`floor_area_sqft`), and housing type (`site_built` or `manufactured_hud`).
+3. **Your house** and **Your heat pump**: optional, takes a few minutes, and sharpens solar and equipment figures.
+4. Run `python -m hvac weather normals` once to build the 30-year typical weather year.
 
-Step-by-step help for each connection is in [docs/connections.md](docs/connections.md).
+Step-by-step connection guides are in [docs/connections.md](docs/connections.md).
 
 ### Start automatically on Windows
 
 ```powershell
-.venv\Scripts\python -m hvac install-startup
+.venv\Scripts\python -m hvac install-startup             # starts at Windows sign-in (with 15-min watchdog)
+.venv\Scripts\python -m hvac install-startup --at-boot   # starts at boot before sign-in (run as Administrator)
+.venv\Scripts\python -m hvac install-startup --remove    # removes the scheduled task
+.venv\Scripts\python -m hvac stop                        # stops the running background instance cleanly
 ```
 
-Add `--remove` to undo it.
+## Dashboard password (optional)
+
+By default the dashboard listens on `127.0.0.1` only and has no password unless you set one. Before opening the dashboard on a shared network, you can set a password:
+
+```powershell
+.venv\Scripts\python -m hvac password        # set or change password (hidden prompt)
+.venv\Scripts\python -m hvac password --off  # remove password
+```
+
+In Docker: `docker compose run --rm hvac python -m hvac password`. A browser session lasts 30 days. Stateless sensor pushes to `POST /api/sensors/reading` can authenticate via `Authorization: Bearer <sensor_token>`. Because the built-in server speaks plain HTTP, never expose it directly to the public internet—use Tailscale (including `tailscale serve` HTTPS) for remote phone access.
 
 ## Power and cost
 
-With a power monitor, you see the energy actually used, what it cost, and how hard a variable-speed compressor works.
+With a power monitor (or utility CSV kWh regression + electric bills), you see the energy used, dollar cost per running hour, typical-year cost, and 7-day forecast cost.
 
 ![Measured electricity and cost](docs/screenshots/power.jpg)
 
-## What has and has not been tried
+## Backup and restore
 
-- **Tried on real equipment:** the MRCOOL / SmartHVAC connection, with one MST04 thermostat.
-- **Tested only against simulated data:** Home Assistant, Shelly, CSV import, the extra thermometers, the power analysis and
-  the bill reader.
-  If something breaks, please [open an issue](https://github.com/derekownsall/hvac-insight/issues).
-- **Cooling has not been tried on real summer data**, and the MRCOOL connection has only been seen reporting heat mode.
-- The **MRCOOL / SmartHVAC connection is unofficial** and may stop working at any time.
-- This project is not affiliated with or endorsed by MRCOOL or any other company named here.
+```powershell
+.venv\Scripts\python -m hvac backup                  # share-safe redacted backup zip
+.venv\Scripts\python -m hvac backup --full           # full unredacted local disaster-recovery backup
+.venv\Scripts\python -m hvac restore D:\hvac.zip     # stop the app first (--replace to overwrite)
+```
+
+While running, HVAC Insight also keeps rolling weekly local backups in `data/backups/`. The **Download a backup** button on Setup creates a redacted share-safe archive (stripping tokens, `web_auth.json`, Wi-Fi names, PINs, street addresses, and `ntfy_topic`).
 
 ## Privacy
 
-Your data stays in the project's `data` folder on your computer. The app contacts your thermostat or Home Assistant,
-Open-Meteo for weather (your location rounded to about 1 km), NOAA `aviationweather.gov` / NWS (`api.weather.gov`) for
-live airport temperature and dew point (plus IEM ASOS once for historical backfill; set `nws_station = off` to use
-Open-Meteo only), and, only when you press the button for it,
-OpenStreetMap (your address or location), the EU's PVGIS service (your location) and ENERGY STAR (a model number).
-Phone alerts go through ntfy if you turn them on.
+Your data stays in the project's `data` folder on your computer. Automatically, the app contacts only:
+- Your configured thermostat cloud or local Home Assistant / Shelly devices
+- **Open-Meteo** for weather and 7-day forecasts (your coordinates rounded to ~1 km; free tier is for [non-commercial use](https://open-meteo.com/en/terms))
+- **NOAA `aviationweather.gov` / NWS (`api.weather.gov`)** for official local airport METAR temperature and dew point, plus **IEM ASOS** (`mesonet.agron.iastate.edu`) for historical airport backfill (set `nws_station = off` in Settings to use Open-Meteo only)
+- **ntfy** (if you configure `ntfy_topic`) and your optional `heartbeat_url`
 
-The dashboard has **no login**, so by default it only answers on the computer it runs on. Do not expose it to the
-internet.
+Only when you explicitly click a lookup button does it query **OpenStreetMap / Nominatim / Overpass** (building outline), **EU PVGIS** (horizon shading), or **ENERGY STAR** (certified model lookup).
 
-It also refuses requests sent to a name it does not recognise. This computer's name, IP addresses and Tailscale
-`*.ts.net` names work as they are; if you reach it by another name and get "403", add the name with the
-`HVAC_ALLOWED_HOSTS` environment variable.
+Host-header checking blocks DNS-rebinding attacks (`localhost`, LAN IPs, and Tailscale `*.ts.net` names are permitted automatically; add custom hostnames via `web_allowed_hosts` or `HVAC_ALLOWED_HOSTS`).
 
-## More
+## What has and has not been tried
 
-- [Running it day to day](docs/operations.md): backups, a home server, alerts, known limits
-- [Design](docs/design.md): how the analyses work
-- [Contributing](CONTRIBUTING.md): adding your thermostat brand, running the tests
+- **Tried on real equipment:** the MRCOOL / SmartHVAC connection (unofficial cloud API; may change without notice).
+- **Tested on simulated data / automated tests:** Home Assistant, Shelly, CSV import, extra room sensors, dedicated circuit power monitors, multi-heat-pump aggregation, and summer cooling models. If something breaks, please [open an issue](https://github.com/derekownsall/hvac-insight/issues).
+- This project is not affiliated with or endorsed by MRCOOL or any other company named here.
+
+## Development & More
+
+- Run the test suite: `python -m pytest` (offline, no hardware needed)
+- [Operations guide](docs/operations.md): day-to-day commands, backups, Docker/Tailscale, alert reference
+- [Connections guide](docs/connections.md): SmartHVAC, Home Assistant, Shelly, room sensors, CSVs
+- [Design document](docs/design.md): physics, statistical models, and architecture
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Provided as is, without warranty. Ask a qualified technician before acting on anything
-that involves your equipment or your electrical panel.
+MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Provided as is, without warranty. Ask a qualified technician before acting on anything that involves your equipment or your electrical panel.

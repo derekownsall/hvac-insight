@@ -63,7 +63,11 @@ def test_without_a_password_nothing_changes(client, data_dir):
     for path in ("/", "/settings", "/api/settings", "/static/app.js"):
         r = client.get(path)
         assert r.status_code == 200, path
-        assert r.headers["referrer-policy"] == "no-referrer"
+        if path.startswith("/api/"):
+            assert r.headers["referrer-policy"] == "same-origin"
+            assert r.headers["cache-control"] == "no-store"
+        else:
+            assert r.headers["referrer-policy"] == "no-referrer"
     assert "Sign out" not in client.get("/").text
     assert client.get("/login").headers["location"] == "/"
     assert sign_in(client).headers["location"] == "/"
@@ -200,6 +204,25 @@ def test_a_program_can_sign_in_and_send_a_reading(client):
     assert client.post("/api/sensors/reading", json=body).status_code == 404   # signed in; no such thermometer yet
 
 
+def test_sensor_reading_bearer_token_allows_stateless_push(data_dir):
+    from hvac.sources import rooms
+
+    app = make_app(data_dir)
+    auth.set_password(PASSWORD)
+    conn = db.connect(data_dir / "hvac.sqlite3")
+    rooms.add(conn, "Den", "inside", "push")
+    config.set_setting(conn, "sensor_token", "esp32-secret-token-99")
+    conn.close()
+    c = client_for(app)
+    body = {"sensor": "den", "temperature": 67.2}
+    assert c.post("/api/sensors/reading", json=body).status_code == 401
+    assert c.post("/api/sensors/reading", json=body, headers={"Authorization": "Bearer wrong-token"}).status_code == 401
+    ok = c.post("/api/sensors/reading", json=body, headers={"Authorization": "Bearer esp32-secret-token-99"})
+    assert ok.status_code == 200 and ok.json()["stored"] is True
+    # The sensor token grants access ONLY to POST /api/sensors/reading, never other endpoints
+    assert c.get("/api/settings", headers={"Authorization": "Bearer esp32-secret-token-99"}).status_code == 401
+
+
 # ---- sessions end -------------------------------------------------------------------------------------
 def test_changing_the_password_ends_sessions_without_a_restart(client):
     auth.set_password(PASSWORD)
@@ -256,6 +279,20 @@ def test_repeated_wrong_passwords_are_slowed(client, monkeypatch):
     now[0] += auth.MAX_WAIT_S + 1
     assert sign_in(client).status_code == 303
     assert sign_in(client, OTHER).status_code == 401   # a success starts the count again
+
+
+def test_throttle_prunes_expired_entries_before_active_lockouts(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(auth, "_monotonic", lambda: now[0])
+    t = auth.Throttle()
+    for i in range(999):
+        assert t.attempt(f"10.0.{i // 250}.{i % 250}") == 0
+    now[0] = 2000.0  # > 900s idle for the 999 old entries
+    for _ in range(auth.FREE_TRIES):
+        assert t.attempt("attacker") == 0
+    assert t.attempt("attacker") > 0  # attacker is actively locked out
+    assert t.attempt("new-visitor") == 0  # triggers pruning of the 999 idle entries
+    assert t.attempt("attacker") > 0  # active lockout was preserved, not evicted!
 
 
 # ---- the command ----------------------------------------------------------------------------------------

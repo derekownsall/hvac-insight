@@ -314,13 +314,13 @@ class CieloClient:
         return await self._get(f"{API}/web/devices?limit=420")
 
     async def ws_connect(self) -> aiohttp.ClientWebSocketResponse:
-        await self.ensure_fresh()  # a token that is due was just refreshed, so a 401 here is a real rejection
+        await self.ensure_fresh()
         for attempt in range(2):
             token = self.s["access_token"]
             try:
                 return await self._ws_connect()
             except aiohttp.WSServerHandshakeError as exc:
-                if exc.status == 498 and attempt == 0:  # token expired or invalid: a new one, then one more try
+                if exc.status in (401, 403, 498) and attempt == 0:  # refresh once before blocking on 401/403
                     await self.refresh(seen_token=token)
                     continue
                 if exc.status in (401, 403):

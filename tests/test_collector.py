@@ -393,3 +393,60 @@ def test_status_message_carries_no_token(conn):
     col = Collector(conn, FakeClient(lambda: None), MAC)
     col._note_error(OSError("failed: wss://host/websocket/?sessionId=s1&token=secret99"))
     assert "secret99" not in col.status["last_error"]
+
+
+async def test_poll_once_writes_compact_heartbeat_and_replays_cleanly(conn):
+    from hvac import config
+
+    clock = Clock(T0)
+    rec = _record()
+    col = Collector(conn, FakeClient(lambda: None, lambda: {"data": {"listDevices": [rec]}}), MAC, now=clock)
+
+    # First poll writes full record; next 11 five-minute polls (< 3600s) write ~65-byte compact heartbeats
+    for i in range(13):
+        clock.t = T0 + i * 300
+        await col.poll_once()
+
+    rows = conn.execute("SELECT received_at, payload_json FROM raw_event ORDER BY id").fetchall()
+    assert len(rows) == 13
+    assert "equipmentSettings" in rows[0][1]
+    for r in rows[1:12]:
+        assert len(r[1]) < 120
+        parsed = json.loads(r[1])
+        assert parsed["heartbeat"] is True and parsed["macAddress"] == MAC
+    # At T0 + 3600 (i=12), a full record is stored again
+    assert "equipmentSettings" in rows[12][1]
+    assert n(conn, "sample") == 1
+    assert n(conn, "config_change") == 0
+    assert n(conn, "gap") == 0
+    saved_cfg = config.get_setting(conn, "last_config_json")
+    assert saved_cfg
+
+    # Replay must preserve the single sample, zero config_change rows, last_config_json, and zero gaps
+    assert replay(conn, now=T0 + 3700) == 13
+    assert n(conn, "sample") == 1
+    assert n(conn, "config_change") == 0
+    assert n(conn, "gap") == 0
+    assert config.get_setting(conn, "last_config_json") == saved_cfg
+
+
+def test_smarthvac_auto_mode_carries_direction_across_idle_samples(conn):
+    from hvac.analysis.frames import load_samples
+    from datetime import datetime, timezone
+
+    msg_on = _live()
+    msg_on["action"]["mode"] = 3
+    msg_on["action"]["equipment_status"] = 1
+    msg_on["action"]["manual_settings"]["auto_heat_set_point"] = "68.0"
+    msg_on["action"]["manual_settings"]["auto_cool_set_point"] = "75.0"
+    msg_on["lat_env_var"]["temperature"] = "67.0"
+    feed(conn, "live", msg_on, T0)
+
+    msg_idle = copy.deepcopy(msg_on)
+    msg_idle["action"]["equipment_status"] = 0
+    msg_idle["action"]["equipment_status_timestamp"] = T0 + 180
+    msg_idle["lat_env_var"]["temperature"] = "68.0"
+    feed(conn, "live", msg_idle, T0 + 200)
+
+    df = load_samples(conn, datetime.fromtimestamp(T0, timezone.utc), datetime.fromtimestamp(T0 + 300, timezone.utc))
+    assert list(df["mode_name"]) == ["heat", "heat"]

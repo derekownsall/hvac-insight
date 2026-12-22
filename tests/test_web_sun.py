@@ -113,12 +113,20 @@ def test_sun_page_with_empty_db(empty_path):
 
 
 def test_now_has_the_sun_saved_today(sun_db):
+    from zoneinfo import ZoneInfo
+
     now = T0 + timedelta(days=DAYS - 1, hours=21)  # late evening of a sunny day: the day's sun has come in
     j = make_client(sun_db, FakeCollector(), now=now).get("/api/now").json()
     sun = j["sun"]
     assert sun["sun_kwh"] is not None and sun["sun_kwh"] > 0
-    coef = engine.latest(db.connect(sun_db), "cp_heat").values["sun_coef"]
-    assert coef < 0 and sun["sun_saved_min"] == pytest.approx(-coef * sun["sun_kwh"])
+    conn = db.connect(sun_db)
+    try:
+        cp = engine.latest(conn, "cp_heat")
+        model_sun = solar.sun_for_model_kwh(conn, ZoneInfo("America/New_York"), now, cp)
+    finally:
+        conn.close()
+    coef = cp.values["sun_coef"]
+    assert coef < 0 and model_sun is not None and sun["sun_saved_min"] == pytest.approx(-coef * model_sun)
     empty = make_client(sun_db, FakeCollector(), now=T0 - timedelta(days=30)).get("/api/now").json()["sun"]
     assert empty["sun_saved_min"] is None
 

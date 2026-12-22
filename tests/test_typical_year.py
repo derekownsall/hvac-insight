@@ -219,3 +219,49 @@ def test_tmy_station_bias_correction_insufficient_and_sufficient_overlap():
     )
     assert adj.iloc[1]["temp"] == pytest.approx(70.0)
     assert adj.iloc[1]["dew_point"] == pytest.approx(50.0)
+
+
+async def test_p5_smooth_circular_station_bias_and_refresh_normals_consistency(tmp_path, monkeypatch):
+    import json
+    from hvac import config
+    from hvac.weather.store import upsert_weather
+
+    # Nov-Dec station overlap (+3.0 F) smoothly calibrates January (> 0 F) while decaying to 0.0 F in July (> 60 days away)
+    idx_nd = pd.date_range("2026-11-01", "2027-01-01", freq="1h", tz="UTC", inclusive="left")
+    ar_nd = pd.DataFrame({"temp": 35.0, "dew_point": 25.0}, index=idx_nd)
+    st_nd = pd.DataFrame({"temp": 38.0, "dew_point": 27.0}, index=idx_nd)
+    bias_df, meta = ty.compute_station_bias(st_nd, ar_nd, min_overlap=200, shrinkage_n=12)
+    assert bias_df is not None and meta["applied"] is True
+    assert bias_df.loc[(12, 6), "temp_bias"] > bias_df.loc[(1, 6), "temp_bias"] > 0.5
+    assert bias_df.loc[(7, 6), "temp_bias"] == pytest.approx(0.0)
+
+    # Smooth circular interpolation across Dec 31 -> Jan 1 (no sharp step jump at midnight Dec 31)
+    edge = pd.DataFrame(
+        {"temp": [30.0, 30.0], "dew_point": [20.0, 20.0], "rh": [65.0, 65.0]},
+        index=pd.DatetimeIndex(["2001-12-31T12:00:00Z", "2001-01-01T12:00:00Z"]),
+    )
+    adj_edge = ty.apply_station_bias(edge, bias_df)
+    assert abs(float(adj_edge.iloc[0]["temp"]) - float(adj_edge.iloc[1]["temp"])) < 0.15
+
+    # refresh_normals applies station bias before BOTH normals_json and typical_year so design_temp_99 & TMY agree
+    monkeypatch.setenv("HVAC_DATA", str(tmp_path))
+    conn = db.connect()
+    config.set_setting(conn, "lat", "38.0")
+    config.set_setting(conn, "lon", "-78.5")
+    config.set_setting(conn, "tz", "UTC")
+    # Seed 20 days of Jan overlap with +4.0 F station bias
+    idx_ov = pd.date_range("2002-01-01", periods=480, freq="1h", tz="UTC", name="ts")
+    upsert_weather(conn, pd.DataFrame({"temp": 40.0, "dew_point": 30.0}, index=idx_ov), "1h", "archive")
+    upsert_weather(conn, pd.DataFrame({"temp": 44.0, "dew_point": 32.0}, index=idx_ov), "1h", "station")
+
+    async def const_archive(http, lat, lon, start, end):
+        return synth(range(2001, 2004), const_temp=40.0)[["temp", "dew_point", "wind", "ghi", "precip", "snow_depth", "direct", "diffuse", "dni"]]
+
+    monkeypatch.setattr(ty.openmeteo, "fetch_archive", const_archive)
+    res = await ty.refresh_normals(conn, http=None)
+    stored_norm = json.loads(config.get_setting(conn, "normals_json"))
+    tmy = ty.load_typical_year(conn)
+    # January temperatures in TMY and annual HDD65 in normals_json both reflect the +station bias (< 25 * 365 = 9125)
+    assert float(tmy.loc["2001-01-15 12:00", "temp"]) > 41.0
+    assert stored_norm["hdd65_annual"] == pytest.approx(res["hdd65_annual"])
+    assert stored_norm["hdd65_annual"] < 25.0 * 365.0 - 40.0

@@ -81,6 +81,57 @@ def _norm_mac(v: Any) -> str:
     return str(v).upper().replace(":", "").replace("-", "") if v is not None else ""
 
 
+def mac_matches(msg_mac: Any, target_mac: str) -> bool:
+    """True when ``msg_mac`` matches ``target_mac``, treating a backup-redacted ``"removed"`` MAC as matching."""
+    nm = _norm_mac(msg_mac)
+    if not nm:
+        return False
+    if nm == "REMOVED":
+        return True
+    nt = _norm_mac(target_mac)
+    return nt == "REMOVED" or nm == nt
+
+
+def _norm_equipment_status(raw_status: int | None, raw_power: bool | None = None) -> tuple[int | None, str | None]:
+    """Normalize SmartHVAC ``equipment_status`` (0=idle, 1=heating, 2=cooling, >2=active) to ``0``/``1`` + direction."""
+    if raw_status is None:
+        if raw_power is True:
+            return 1, None
+        if raw_power is False:
+            return 0, None
+        return None, None
+    if raw_status <= 0:
+        return 0, None
+    if raw_status == 1:
+        return 1, "heat"
+    if raw_status == 2:
+        return 1, "cool"
+    return 1, None
+
+
+def _auto_action_source(
+    mode: int | None,
+    indoor_temp: float | None,
+    heat_sp: float | None,
+    cool_sp: float | None,
+    equipment_status: int | None,
+    aux_power: bool | None,
+    raw_action_source: str | None,
+    raw_direction: str | None = None,
+) -> str | None:
+    if mode == 3 and equipment_status == 1:
+        from hvac.analysis.direction import infer_auto_direction, mark
+
+        if raw_direction == "cool":
+            return mark("cool")
+        inferred = infer_auto_direction(indoor_temp, heat_sp, cool_sp, equipment_status, aux_power)
+        if inferred is not None:
+            return mark(inferred)
+        if raw_direction == "heat":
+            return mark("heat")
+    return raw_action_source
+
+
 def is_offline(source: str, msg: Any, mac: str) -> bool:
     """The cloud says the thermostat ``mac`` is not connected to it: ``deviceStatus`` (records) or
     ``device_status`` (websocket) is 0. An online thermostat reports 1. The rest of such a message is the last state
@@ -89,7 +140,7 @@ def is_offline(source: str, msg: Any, mac: str) -> bool:
         return False
     if source == "record":
         return _int(msg.get("deviceStatus")) == 0
-    if msg.get("message_type") != "StateUpdate" or _norm_mac(msg.get("mac_address")) != _norm_mac(mac):
+    if msg.get("message_type") != "StateUpdate" or not mac_matches(msg.get("mac_address"), mac):
         return False
     return _int(msg.get("device_status")) == 0
 
@@ -98,27 +149,40 @@ def parse_live(msg: dict, mac: str, received_at: int) -> Sample | None:
     """Sample from a websocket StateUpdate for ``mac``; None for anything else."""
     if not isinstance(msg, dict):
         return None
-    if msg.get("message_type") != "StateUpdate" or _norm_mac(msg.get("mac_address")) != _norm_mac(mac):
+    if msg.get("message_type") != "StateUpdate" or not mac_matches(msg.get("mac_address"), mac):
         return None
     action = msg.get("action")
     if not isinstance(action, dict) or "equipment_status" not in action:
         return None
     env = _dict(msg.get("lat_env_var"))
     manual = _dict(action.get("manual_settings"))
+    indoor_temp = _float(env.get("temperature"))
+    mode = _int(action.get("mode"))
+    auto_h = _float(manual.get("auto_heat_set_point")) if mode == 3 else None
+    auto_c = _float(manual.get("auto_cool_set_point")) if mode == 3 else None
+    heat_sp = auto_h if auto_h is not None else _float(manual.get("heat_set_point"))
+    cool_sp = auto_c if auto_c is not None else _float(manual.get("cool_set_point"))
+    equipment_status, raw_dir = _norm_equipment_status(
+        _int(action.get("equipment_status")), _on_off(action.get("equipment_power"))
+    )
+    aux_power = _on_off(action.get("aux_power"))
+    action_source = _auto_action_source(
+        mode, indoor_temp, heat_sp, cool_sp, equipment_status, aux_power, _str(action.get("action_source")), raw_dir
+    )
     return Sample(
         ts=received_at,
-        indoor_temp=_float(env.get("temperature")),
+        indoor_temp=indoor_temp,
         indoor_rh=_float(env.get("humidity")),
-        mode=_int(action.get("mode")),
-        heat_sp=_float(manual.get("heat_set_point")),
-        cool_sp=_float(manual.get("cool_set_point")),
-        equipment_status=_int(action.get("equipment_status")),
+        mode=mode,
+        heat_sp=heat_sp,
+        cool_sp=cool_sp,
+        equipment_status=equipment_status,
         stage=_int(action.get("equipment_stage")),
         fan_running=_on_off(action.get("fan_running")),
-        aux_power=_on_off(action.get("aux_power")),
+        aux_power=aux_power,
         preset_id=_int(action.get("active_preset_id")),
         hold_active=_flag(action.get("hold_settings_active")),
-        action_source=_str(action.get("action_source")),
+        action_source=action_source,
         status_changed_ts=_int(action.get("equipment_status_timestamp")),
     )
 
@@ -129,20 +193,33 @@ def parse_record(dev: dict, received_at: int) -> Sample:
     env = _dict(dev.get("latEnv"))
     pref = _dict(dev.get("preferences"))
     manual = _dict(pref.get("manualSettings"))
+    indoor_temp = _float(env.get("temp"))
+    mode = _int(pref.get("mode"))
+    auto_h = _float(manual.get("autoHeatSetPoint")) if mode == 3 else None
+    auto_c = _float(manual.get("autoCoolSetPoint")) if mode == 3 else None
+    heat_sp = auto_h if auto_h is not None else _float(manual.get("heatSetPoint"))
+    cool_sp = auto_c if auto_c is not None else _float(manual.get("coolSetPoint"))
+    equipment_status, raw_dir = _norm_equipment_status(
+        _int(pref.get("equipmentStatus")), _on_off(pref.get("equipmentPower"))
+    )
+    aux_power = _on_off(pref.get("auxPower"))
+    action_source = _auto_action_source(
+        mode, indoor_temp, heat_sp, cool_sp, equipment_status, aux_power, _str(pref.get("actionSource")), raw_dir
+    )
     return Sample(
         ts=received_at,
-        indoor_temp=_float(env.get("temp")),
+        indoor_temp=indoor_temp,
         indoor_rh=_float(env.get("humidity")),
-        mode=_int(pref.get("mode")),
-        heat_sp=_float(manual.get("heatSetPoint")),
-        cool_sp=_float(manual.get("coolSetPoint")),
-        equipment_status=_int(pref.get("equipmentStatus")),
+        mode=mode,
+        heat_sp=heat_sp,
+        cool_sp=cool_sp,
+        equipment_status=equipment_status,
         stage=_int(pref.get("equipmentStage")),
         fan_running=_on_off(pref.get("fanRunning")),
-        aux_power=_on_off(pref.get("auxPower")),
+        aux_power=aux_power,
         preset_id=_int(pref.get("activePresetId")),
         hold_active=_flag(pref.get("holdSettingsActive")),
-        action_source=_str(pref.get("actionSource")),
+        action_source=action_source,
         status_changed_ts=_int(pref.get("equipmentStatusTimestamp")),
     )
 

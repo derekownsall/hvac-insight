@@ -7,10 +7,39 @@
   let chart = null;
   let units = [];
 
+  const TZ = document.body.dataset.tz || 'UTC';
+  const offsetCache = new Map();
+  const partsFmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+  });
+  function wall(ms) {
+    const key = Math.floor(ms / 3600000);
+    let off = offsetCache.get(key);
+    if (off === undefined) {
+      const p = {};
+      for (const part of partsFmt.formatToParts(key * 3600000)) p[part.type] = +part.value;
+      off = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - key * 3600000;
+      offsetCache.set(key, off);
+    }
+    return ms + off;
+  }
+  function pickedSystem() {
+    const q = new URLSearchParams(location.search).get('system');
+    if (q && /^\d+$/.test(q)) return q;
+    const sel = document.getElementById('system-pick');
+    if (sel && /^\d+$/.test(sel.value)) return sel.value;
+    const m = /(?:^|;\s*)system=(\d+)/.exec(document.cookie || '');
+    return m ? m[1] : '1';
+  }
+
   async function call(path, body) {
     const options = body === undefined ? {} : { method: 'POST', body: body instanceof FormData ? body : JSON.stringify(body) };
     if (body !== undefined && !(body instanceof FormData)) options.headers = { 'Content-Type': 'application/json' };
     const r = await fetch(path, options);
+    if (r.status === 401) {
+      location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search));
+      return new Promise(() => {});
+    }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : 'request failed (' + r.status + ')');
     return j;
@@ -70,14 +99,14 @@
 
   async function draw(list) {
     const end = Date.now(), q = '?start=' + encodeURIComponent(new Date(end - 7 * 86400000).toISOString()) + '&end=' + encodeURIComponent(new Date(end).toISOString());
-    const d = await call('/api/timeline' + q + '&system=1');
+    const d = await call('/api/timeline' + q + '&system=' + encodeURIComponent(pickedSystem()));
     const rooms = d.rooms.filter(r => r.ts.length);
     $('rm-chart-box').hidden = !list.length || !rooms.length;
     if ($('rm-chart-box').hidden) return;
     if (!chart) { chart = echarts.init($('rm-chart')); window.addEventListener('resize', () => chart && chart.resize()); }
-    const zip = (t, v) => t.map((x, i) => [x, v[i]]);
+    const zip = (t, v) => t.map((x, i) => [wall(x), v[i]]);
     chart.setOption({
-      animation: false, legend: { top: 0, type: 'scroll' }, tooltip: { trigger: 'axis' },
+      useUTC: true, animation: false, legend: { top: 0, type: 'scroll' }, tooltip: { trigger: 'axis' },
       grid: { left: 44, right: 14, top: 40, bottom: 30 },
       xAxis: { type: 'time' }, yAxis: { type: 'value', scale: true, axisLabel: { formatter: '{value}°' } },
       series: [{ name: 'Thermostat', type: 'line', showSymbol: false, data: zip(d.series.ts, d.series.indoor) }]

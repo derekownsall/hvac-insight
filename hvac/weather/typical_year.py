@@ -24,6 +24,8 @@ from hvac.weather.fetcher import ensure_location, latest_device_record, weather_
 
 BIAS_MIN_OVERLAP_HOURS = 200
 BIAS_SHRINKAGE_N = 12
+BIAS_KERNEL_MAX_DAYS = 60.0
+_MONTH_CENTER_DOY = np.array([15.0, 45.0, 74.0, 105.0, 135.0, 166.0, 196.0, 227.0, 258.0, 288.0, 319.0, 349.0])
 
 # daily statistic -> weight in the Finkelstein-Schafer sum (weights add up to 1)
 FS_WEIGHTS = {
@@ -183,6 +185,32 @@ def load_typical_year(conn: sqlite3.Connection) -> pd.DataFrame:
     return frame
 
 
+def _smooth_unobserved_months(bias_series: pd.Series, count_series: pd.Series) -> pd.Series:
+    """Propagate shrunk bias from observed months to nearby unobserved months via a circular raised-cosine
+    day-of-year kernel that decays smoothly to 0.0 at >= BIAS_KERNEL_MAX_DAYS (60 days)."""
+    out = bias_series.copy()
+    for hour in range(24):
+        obs_months = [m for m in range(1, 13) if int(count_series.loc[(m, hour)]) > 0]
+        if not obs_months or len(obs_months) == 12:
+            continue
+        obs_centers = np.array([_MONTH_CENTER_DOY[m - 1] for m in obs_months], dtype="float64")
+        obs_vals = np.array([float(bias_series.loc[(m, hour)]) for m in obs_months], dtype="float64")
+        for m in range(1, 13):
+            if int(count_series.loc[(m, hour)]) > 0:
+                continue
+            cm = _MONTH_CENTER_DOY[m - 1]
+            diff = np.abs(cm - obs_centers)
+            dist = np.minimum(diff, 365.0 - diff)
+            w = np.where(dist < BIAS_KERNEL_MAX_DAYS, 0.5 * (1.0 + np.cos(np.pi * dist / BIAS_KERNEL_MAX_DAYS)), 0.0)
+            w_sum = float(w.sum())
+            if w_sum > 0:
+                decay = float(w.max())
+                out.loc[(m, hour)] = decay * float(np.dot(w, obs_vals) / w_sum)
+            else:
+                out.loc[(m, hour)] = 0.0
+    return out
+
+
 def compute_station_bias(
     station_hourly: pd.DataFrame,
     archive_hourly: pd.DataFrame,
@@ -240,6 +268,9 @@ def compute_station_bias(
     shrink_d = n_d / (n_d + float(shrinkage_n))
     bias_d = mean_d * shrink_d
 
+    bias_t = _smooth_unobserved_months(bias_t, n_t)
+    bias_d = _smooth_unobserved_months(bias_d, n_d)
+
     bias_df = pd.DataFrame(
         {"temp_bias": bias_t, "dew_point_bias": bias_d, "n": n_t, "n_dew": n_d},
         index=grid,
@@ -256,8 +287,35 @@ def compute_station_bias(
     return bias_df, meta
 
 
+def _interp_circular_bias(idx: pd.DatetimeIndex, bias_col: pd.Series) -> np.ndarray:
+    """Smoothly interpolate a (month, hour) bias table across circular day-of-year so month boundaries have no cliff."""
+    full_grid = pd.MultiIndex.from_product([range(1, 13), range(24)], names=["month", "hour"])
+    table = bias_col.reindex(full_grid).fillna(0.0).to_numpy(dtype="float64").reshape(12, 24)
+    xp = np.concatenate([[_MONTH_CENTER_DOY[-1] - 365.0], _MONTH_CENTER_DOY, [_MONTH_CENTER_DOY[0] + 365.0]])
+    # Map leap-year DOY into [1, 365] smoothly
+    is_leap = idx.is_leap_year
+    doy = idx.day_of_year.to_numpy(dtype="float64")
+    doy = np.where(is_leap & (doy > 60.0), doy - 1.0, np.minimum(doy, 365.0))
+    hours = idx.hour.to_numpy(dtype="int64")
+    res = np.zeros(len(idx), dtype="float64")
+    for h in range(24):
+        mask = hours == h
+        if not np.any(mask):
+            continue
+        col_h = table[:, h]
+        yp = np.concatenate([[col_h[-1]], col_h, [col_h[0]]])
+        x = doy[mask]
+        j = np.clip(np.searchsorted(xp, x, side="right") - 1, 0, len(xp) - 2)
+        span = np.maximum(xp[j + 1] - xp[j], 1e-9)
+        frac = np.clip((x - xp[j]) / span, 0.0, 1.0)
+        # Cosine-eased interpolation hits every month center (e.g. Jan 15, Jul 15) identically with zero slope jump
+        w = 0.5 * (1.0 - np.cos(np.pi * frac))
+        res[mask] = (1.0 - w) * yp[j] + w * yp[j + 1]
+    return res
+
+
 def apply_station_bias(tmy: pd.DataFrame, bias_df: pd.DataFrame | None) -> pd.DataFrame:
-    """Apply month x hour-of-day station-minus-archive bias to a typical-year frame.
+    """Apply smooth circular day-of-year x hour-of-day station-minus-archive bias to an hourly weather frame.
 
     Adjusts ``temp`` (and ``dew_point`` where bias samples exist), clips ``dew_point <= temp``,
     and recomputes ``rh`` consistently when both ``temp`` and ``dew_point`` are finite.
@@ -266,12 +324,10 @@ def apply_station_bias(tmy: pd.DataFrame, bias_df: pd.DataFrame | None) -> pd.Da
         return tmy.copy()
     out = tmy.copy()
     idx = out.index.tz_convert("UTC") if out.index.tz is not None else out.index.tz_localize("UTC")
-    keys = pd.MultiIndex.from_arrays([idx.month, idx.hour], names=["month", "hour"])
-    aligned = bias_df.reindex(keys)
-    if "temp" in out.columns:
-        out["temp"] = pd.to_numeric(out["temp"], errors="coerce") + aligned["temp_bias"].fillna(0.0).to_numpy()
-    if "dew_point" in out.columns and "dew_point_bias" in aligned.columns:
-        out["dew_point"] = pd.to_numeric(out["dew_point"], errors="coerce") + aligned["dew_point_bias"].fillna(0.0).to_numpy()
+    if "temp" in out.columns and "temp_bias" in bias_df.columns:
+        out["temp"] = pd.to_numeric(out["temp"], errors="coerce") + _interp_circular_bias(idx, bias_df["temp_bias"])
+    if "dew_point" in out.columns and "dew_point_bias" in bias_df.columns:
+        out["dew_point"] = pd.to_numeric(out["dew_point"], errors="coerce") + _interp_circular_bias(idx, bias_df["dew_point_bias"])
         both = out["temp"].notna() & out["dew_point"].notna()
         out.loc[both, "dew_point"] = np.minimum(out.loc[both, "dew_point"], out.loc[both, "temp"])
         if "rh" in out.columns:
@@ -317,11 +373,11 @@ async def refresh_normals(conn: sqlite3.Connection, http, first_year: int = 1991
     hourly = await openmeteo.fetch_archive(http, *point, date(first_year, 1, 1), date(last_year, 12, 31))
     hourly = sun.add_sun_columns(hourly, lat, lon, 60, *sun.house_geometry(conn))
     tz = config.get_setting(conn, "tz") or DEFAULT_TZ
-    frame, chosen = build_typical_year(hourly, tz)
     st_ov, ar_ov = _load_overlap_frames(conn)
     bias_df, bias_meta = compute_station_bias(st_ov, ar_ov)
     if bias_df is not None:
-        frame = apply_station_bias(frame, bias_df)
+        hourly = apply_station_bias(hourly, bias_df)
+    frame, chosen = build_typical_year(hourly, tz)
     result = normals(hourly, tz)
     result["station_bias"] = bias_meta
     store_typical_year(conn, frame, chosen, result)

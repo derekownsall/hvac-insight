@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -32,6 +33,17 @@ ARCHIVE_WINDOW_DAYS = 10
 DEFAULT_BACKFILL_DAYS = 30
 MAX_HOLD_S = 86400   # the longest a Retry-After is honoured
 LAST_OK_KEY = "weather_last_ok"        # setting: Unix time of the last successful fetch (shown on Health)
+_COORD_QUERY_RE = re.compile(r"(?i)\b(lat(?:itude)?|lon(?:gitude)?)=[^&\s'\")]+")
+_NWS_POINTS_RE = re.compile(r"(/points/)-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?")
+
+
+def scrub_location_text(exc: BaseException | str) -> str:
+    """Scrub ``latitude=``/``longitude=`` query parameters and ``/points/<lat>,<lon>`` paths before logging."""
+    text = str(exc)
+    text = _COORD_QUERY_RE.sub(r"\1=[redacted]", text)
+    return _NWS_POINTS_RE.sub(r"\1[redacted]", text)
+
+
 LAST_ERROR_KEY = "weather_last_error"  # setting: what the latest fetch failed with, empty after a success
 
 
@@ -230,7 +242,7 @@ class WeatherJobs:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.warning("weather station fetch failed: %s", exc)
+            log.warning("weather station fetch failed: %s", scrub_location_text(exc))
             try:
                 config.set_setting(self.conn, STATION_ERROR_KEY, f"{type(exc).__name__}")
             except Exception:
@@ -263,7 +275,7 @@ class WeatherJobs:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # network and parse problems must not stop the loop
-            log.warning("weather job %s failed: %s", name, exc)
+            log.warning("weather job %s failed: %s", name, scrub_location_text(exc))
             wait = _retry_after(exc, self.now_fn())
             if wait is not None:
                 self._hold[service] = self.now_fn() + wait

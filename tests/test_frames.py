@@ -361,3 +361,17 @@ def test_daily_summary_buckets_by_local_midnight_not_utc():
     out = frames.daily_summary(frame, "America/New_York")
     assert out.index.tolist() == [pd.Timestamp("2027-01-04")]
     assert out.loc[pd.Timestamp("2027-01-04"), "run_min"] == 120
+
+
+def test_p3_state_on_grid_integrates_aux_frac(conn):
+    rows = [
+        sample(ts(2027, 1, 4, 11, 50), status=0, aux_power=False),
+        sample(ts(2027, 1, 4, 12, 0), status=1, aux_power=False, changed=ts(2027, 1, 4, 12, 0)),
+        sample(ts(2027, 1, 4, 12, 15), status=1, aux_power=True, changed=ts(2027, 1, 4, 12, 0)),
+        sample(ts(2027, 1, 4, 12, 45), status=1, aux_power=False, changed=ts(2027, 1, 4, 12, 0)),
+        sample(ts(2027, 1, 4, 13, 0), status=0, aux_power=False, changed=ts(2027, 1, 4, 13, 0)),
+    ]
+    g = grid_for(conn, rows, utc(2027, 1, 4, 12), utc(2027, 1, 4, 13), known_until=utc(2027, 1, 4, 13))
+    assert "aux_frac" in g.columns
+    assert g["run_frac"].iloc[0] == pytest.approx(1.0)
+    assert g["aux_frac"].iloc[0] == pytest.approx(0.5)  # 30 min of aux inside the 60-min hour

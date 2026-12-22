@@ -25,6 +25,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -43,6 +44,10 @@ FAILED_ROW_EVERY_S = 3600  # an undeliverable alert is retried every run but wri
 
 HEAT_WINDOW_MIN = 45
 BEHIND_BY_F = 2.0
+RECOVERY_SUPPRESS_MIN = 90
+WEATHER_STALE_S = 6 * 3600
+ANALYSIS_STALE_S = 36 * 3600
+ANALYSIS_MIN_SAMPLE_SPAN_S = 3 * 86400
 SILENT_AFTER_S = 20 * 60
 PARSE_ERRORS_PER_HOUR = 10
 HUMID_HIGH, HUMID_HIGH_H = 60.0, 24
@@ -247,7 +252,15 @@ def _reannounce_unsent(conn: sqlite3.Connection, ctx: RuleContext) -> None:
             _set_active(conn, kind, False)
 
 
-async def evaluate(conn: sqlite3.Connection, ctx: RuleContext, http, outcomes: dict | None = None) -> list[Alert]:
+async def evaluate(
+    conn: sqlite3.Connection,
+    ctx: RuleContext,
+    http,
+    outcomes: dict | None = None,
+    *,
+    send_digest: bool = True,
+    system_name: str | None = None,
+) -> list[Alert]:
     """Run every rule; return the alerts announced (sent or muted) in this run. ``outcomes``: the result of
     ``compute_outcomes`` made elsewhere (the alert job computes in a worker thread so the collector's event loop
     is not held up); otherwise the rules run here."""
@@ -262,6 +275,8 @@ async def evaluate(conn: sqlite3.Connection, ctx: RuleContext, http, outcomes: d
         alerts, all_clear, resolve_failed = outcomes[rule.kind]
         if alerts is None:
             continue  # the rule crashed (logged)
+        if system_name and all_clear is not None:
+            all_clear = replace(all_clear, title=f"{system_name}: {all_clear.title}")
         active = _is_active(conn, rule.kind)
         if not alerts:
             if active:
@@ -291,15 +306,17 @@ async def evaluate(conn: sqlite3.Connection, ctx: RuleContext, http, outcomes: d
             continue  # same ongoing condition, or it only just cleared and came back
         delivered_any = False
         for alert in alerts:
-            if await _deliver(conn, ctx, http, alert, rule.kind):
-                announced.append(alert)
+            tagged = replace(alert, title=f"{system_name}: {alert.title}") if system_name else alert
+            if await _deliver(conn, ctx, http, tagged, rule.kind):
+                announced.append(tagged)
                 delivered_any = True
         if delivered_any:
             _set_active(conn, rule.kind, True)
             config.set_setting(conn, _late_key(rule.kind), "")
         elif rule.kind in LATE_KINDS and not config.get_setting(conn, _late_key(rule.kind)):
             config.set_setting(conn, _late_key(rule.kind), f"{now_s}|{alerts[0].message}")
-    await maybe_send_digest(conn, http, ctx.now)
+    if send_digest:
+        await maybe_send_digest(conn, http, ctx.now)
     return announced
 
 
@@ -307,6 +324,7 @@ async def evaluate(conn: sqlite3.Connection, ctx: RuleContext, http, outcomes: d
 def morning_digest(conn: sqlite3.Connection, now: datetime) -> Alert | None:
     """Build a concise morning summary of yesterday's runtime/cost and tonight's low, or None if no data."""
     from hvac import cost
+    from hvac.analysis import coldlimit
 
     tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
     local_now = now.astimezone(tz)
@@ -348,7 +366,7 @@ def morning_digest(conn: sqlite3.Connection, now: datetime) -> Alert | None:
                 line += f" ({kind_w} ~{float(lim['limit_f']):.0f} °F)"
             parts.append(line + ".")
     except Exception:
-        pass
+        log.debug("could not include cold-limit forecast in morning digest", exc_info=True)
 
     return Alert(
         kind="daily_digest",
@@ -360,7 +378,7 @@ def morning_digest(conn: sqlite3.Connection, now: datetime) -> Alert | None:
 
 
 async def maybe_send_digest(conn: sqlite3.Connection, http, now: datetime) -> bool:
-    """Send the daily morning digest once per local day after ``digest_hour`` (default 7 AM)."""
+    """Send the daily morning digest once per local day within ``[digest_hour, min(24, digest_hour + 4))``."""
     raw_hour = (config.get_setting(conn, "digest_hour") or "").strip().lower()
     if not raw_hour or raw_hour == "off":
         return False
@@ -378,7 +396,7 @@ async def maybe_send_digest(conn: sqlite3.Connection, http, now: datetime) -> bo
         return False
     tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
     local_now = now.astimezone(tz)
-    if local_now.hour < target_hour:
+    if not (target_hour <= local_now.hour < min(24, target_hour + 4)):
         return False
     today_iso = local_now.date().isoformat()
     if config.get_setting(conn, "digest_last_date") == today_iso:
@@ -391,6 +409,7 @@ async def maybe_send_digest(conn: sqlite3.Connection, http, now: datetime) -> bo
     sent = await send_ntfy(http, server, topic, alert, dashboard)
     if sent:
         config.set_setting(conn, "digest_last_date", today_iso)
+        _record(conn, alert, int(now.timestamp()), sent=True, muted=False)
     return sent
 
 
@@ -408,13 +427,22 @@ def build_context(conn: sqlite3.Connection, now: datetime, collector_status: dic
 
 
 async def run_once(
-    conn: sqlite3.Connection, http, collector_status: dict | None, now: datetime | None = None, conn_factory=None
+    conn: sqlite3.Connection,
+    http,
+    collector_status: dict | None,
+    now: datetime | None = None,
+    conn_factory=None,
+    *,
+    send_digest: bool = True,
+    system_name: str | None = None,
 ) -> list[Alert]:
     """One check. With ``conn_factory`` the rules (which read samples and the model cache) run in a worker thread
     on a connection of their own; only the sending happens on the event loop."""
     now = now or datetime.now(timezone.utc)
     if conn_factory is None:
-        return await evaluate(conn, build_context(conn, now, collector_status), http)
+        return await evaluate(
+            conn, build_context(conn, now, collector_status), http, send_digest=send_digest, system_name=system_name
+        )
     status = dict(collector_status or {})   # copied here: the collector keeps changing it on this thread
 
     def work() -> tuple[RuleContext, dict]:
@@ -427,7 +455,66 @@ async def run_once(
 
     # the context is built once, in the worker: reading two days of samples here would stall the collector
     built, outcomes = await asyncio.to_thread(work)
-    return await evaluate(conn, replace(built, conn=conn), http, outcomes=outcomes)
+    return await evaluate(
+        conn, replace(built, conn=conn), http, outcomes=outcomes, send_digest=send_digest, system_name=system_name
+    )
+
+
+def _valid_heartbeat_url(raw: str) -> str | None:
+    text = (raw or "").strip()
+    if not text or any(c.isspace() or ord(c) < 32 for c in text):
+        return None
+    parts = urlsplit(text)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    return text
+
+
+async def maybe_ping_heartbeat(conn: sqlite3.Connection, http) -> bool:
+    """Ping ``heartbeat_url`` with a lightweight GET when configured and neither ``connection_down`` nor
+    ``weather_stale`` is active."""
+    if http is None:
+        return False
+    url = _valid_heartbeat_url(config.get_setting(conn, "heartbeat_url"))
+    if not url:
+        return False
+    if _is_active(conn, "connection_down") or _is_active(conn, "weather_stale"):
+        return False
+    try:
+        async with http.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            return resp.status < 400
+    except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+        log.warning("heartbeat ping failed (%s)", type(exc).__name__)
+        return False
+
+
+async def check_secondary_systems(conn: sqlite3.Connection, http, ctx=None, now: datetime | None = None) -> list[Alert]:
+    """Run alert checks across secondary heat pumps (``systems.all_systems(conn)[1:]``)."""
+    from hvac import db, systems
+
+    now = now or datetime.now(timezone.utc)
+    announced: list[Alert] = []
+    statuses = getattr(ctx, "system_statuses", {}) if ctx is not None else {}
+    for s in systems.all_systems(conn)[1:]:
+        other = None
+        try:
+            other = systems.open_system(conn, s["id"])
+            sys_path = systems.path_of(conn, s["id"])
+            if s["source"] == "csv":
+                sec_status: dict = {"live": False}
+            else:
+                sec_status = dict(statuses.get(s["id"], {}))
+            factory = (lambda p=sys_path: db.connect(p)) if str(sys_path) and str(sys_path) != ":memory:" else None
+            got = await run_once(
+                other, http, sec_status, now=now, conn_factory=factory, send_digest=False, system_name=s["name"]
+            )
+            announced.extend(got)
+        except Exception:
+            log.warning("alert check failed for heat pump %s", s["id"], exc_info=True)
+        finally:
+            if other is not None:
+                other.close()
+    return announced
 
 
 async def alerts_job(ctx) -> None:
@@ -444,6 +531,8 @@ async def alerts_job(ctx) -> None:
             try:
                 status = ctx.collector.status if ctx.collector is not None else {}
                 await run_once(conn, ctx.http, status, conn_factory=ctx.conn_factory)
+                await check_secondary_systems(conn, ctx.http, ctx=ctx)
+                await maybe_ping_heartbeat(conn, ctx.http)
             except Exception:
                 log.exception("alert check failed; will try again in %d s", CHECK_EVERY_S)
     finally:
@@ -501,6 +590,35 @@ def _frame(ctx: RuleContext, hours: int) -> pd.DataFrame | None:
 
 
 # ---- rule: falling behind ----------------------------------------------------------------------------
+def _setpoint_rose_recently(ctx: RuleContext, end: pd.Timestamp) -> bool:
+    """True when ``heat_sp`` stepped up within the last ``RECOVERY_SUPPRESS_MIN`` minutes in ``ctx.samples_24h``."""
+    frame = ctx.samples_24h
+    if frame is None or len(frame) == 0 or "heat_sp" not in frame.columns:
+        return False
+    lookback = end - pd.Timedelta(minutes=RECOVERY_SUPPRESS_MIN)
+    prior = frame[frame.index <= lookback]
+    recent = frame[(frame.index > lookback) & (frame.index <= end)]
+    combined = pd.concat([prior.iloc[[-1]], recent]) if len(prior) else recent
+    sp = combined["heat_sp"].dropna()
+    if len(sp) < 2:
+        return False
+    return bool((sp.diff() > 1e-6).any())
+
+
+def _looks_like_defrost_dip(win: pd.DataFrame) -> bool:
+    """True when a brief mid-window indoor temperature dip or transient aux pulse looks like a defrost cycle."""
+    temps = win["indoor_temp"].to_numpy(dtype="float64")
+    if len(temps) >= 3:
+        trough = float(np.nanmin(temps))
+        if trough < min(float(temps[0]), float(temps[-1])) - 0.2 and float(temps[-1]) >= float(temps[0]) - 0.5:
+            return True
+    if "aux_power" in win.columns:
+        aux = win["aux_power"].fillna(False).astype(bool)
+        if bool(aux.any()) and not bool(aux.all()) and len(temps) >= 2 and float(temps[-1]) >= float(temps[0]) - 1.0:
+            return True
+    return False
+
+
 def falling_behind(ctx: RuleContext) -> list[Alert]:
     win = _window(ctx, ctx.samples_24h, HEAT_WINDOW_MIN)
     if win is None:
@@ -510,6 +628,8 @@ def falling_behind(ctx: RuleContext) -> list[Alert]:
     if not bool((heating & short).all()):
         return []
     end = pd.Timestamp(ctx.now)
+    if _setpoint_rose_recently(ctx, end) or _looks_like_defrost_dip(win):
+        return []
     t = np.append((win.index - win.index[0]).total_seconds().to_numpy() / 3600.0, (end - win.index[0]).total_seconds() / 3600.0)
     y = np.append(win["indoor_temp"].to_numpy(dtype="float64"), win["indoor_temp"].iloc[-1])
     slope = float(np.polyfit(t, y, 1)[0])  # degF per hour over the window
@@ -783,7 +903,7 @@ def wont_keep_up_cool(ctx: RuleContext) -> list[Alert]:
     from zoneinfo import ZoneInfo
 
     from hvac.analysis import hotlimit
-    from hvac.cloud.parse import mode_name
+    from hvac.analysis.direction import effective_mode_name
 
     kind = "wont_keep_up_cool"
     tz = ctx.settings.get("tz") or "America/New_York"
@@ -791,9 +911,10 @@ def wont_keep_up_cool(ctx: RuleContext) -> list[Alert]:
     outlook = None
     if heard is not None and heard >= int(ctx.now.timestamp()) - FRESH_S:
         row = ctx.conn.execute(
-            "SELECT mode FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1", (int(ctx.now.timestamp()),)
+            "SELECT mode, action_source FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1",
+            (int(ctx.now.timestamp()),),
         ).fetchone()
-        if row is not None and mode_name(row["mode"]) in ("heat", "off", "auto"):   # no cooling forecast in these
+        if row is not None and effective_mode_name(row["mode"], row["action_source"]) in ("heat", "off", "auto"):
             return []
         outlook = hotlimit.outlook_cached(ctx.conn, ctx.now, tz)
     if outlook is None:
@@ -1054,3 +1175,78 @@ def standby_rise(ctx: RuleContext) -> list[Alert]:
 register_rule("backup_heat_mild", backup_heat_mild, cooldown_s=7 * 24 * 3600)
 register_rule("short_cycling", short_cycling, cooldown_s=7 * 24 * 3600)
 register_rule("standby_rise", standby_rise, cooldown_s=7 * 24 * 3600)
+
+
+# ---- rules: weather and nightly analysis liveness -----------------------------------------------------
+_TAGS.update(weather_stale="warning,cloud", analysis_stale="warning,chart_with_downwards_trend")
+
+
+def weather_stale(ctx: RuleContext) -> list[Alert]:
+    """Alert when a location is set and no fresh weather row exists within the last 6 hours."""
+    lat = str(ctx.settings.get("lat") or "").strip()
+    lon = str(ctx.settings.get("lon") or "").strip()
+    if not lat or not lon:
+        return []
+    now_s = int(ctx.now.timestamp())
+    cutoff = now_s - WEATHER_STALE_S
+    limit = now_s + CLOCK_SLACK_S
+    fresh = ctx.conn.execute(
+        "SELECT 1 FROM weather WHERE "
+        "(source <> 'forecast' AND ts BETWEEN ? AND ?) "
+        "OR (source = 'forecast' AND ts BETWEEN ? AND ? AND fetched_at IS NOT NULL AND fetched_at >= ?) "
+        "LIMIT 1",
+        (cutoff, limit, cutoff, limit, cutoff),
+    ).fetchone()
+    if fresh is not None:
+        return []
+    newest = ctx.conn.execute(
+        "SELECT MAX(ts) FROM weather WHERE source <> 'forecast' AND ts <= ?", (limit,)
+    ).fetchone()
+    last_ts = newest[0] if newest is not None else None
+    if last_ts is not None:
+        hrs = max(6, (now_s - int(last_ts)) // 3600)
+        msg = f"No new weather observations have been stored for {hrs} hours. Check the internet connection or the Health page."
+    else:
+        msg = "No weather observations have been stored in the last 6 hours despite a configured location. Check the Health page."
+    return [Alert("weather_stale", "Weather data is stale", msg, priority=3, click_path="/health")]
+
+
+def analysis_stale(ctx: RuleContext) -> list[Alert]:
+    """Alert when ``last_analysis_run`` is older than 36 hours and > 3 days of samples exist."""
+    now_s = int(ctx.now.timestamp())
+    limit = now_s + CLOCK_SLACK_S
+    span_row = ctx.conn.execute("SELECT MIN(ts), MAX(ts) FROM sample WHERE ts <= ?", (limit,)).fetchone()
+    if span_row is None or span_row[0] is None or span_row[1] is None:
+        return []
+    if int(span_row[1]) - int(span_row[0]) <= ANALYSIS_MIN_SAMPLE_SPAN_S:
+        return []
+
+    raw_last = str(config.get_setting(ctx.conn, "last_analysis_run") or "").strip()
+    last_at: int | None = None
+    if raw_last:
+        if raw_last.isdigit():
+            last_at = int(raw_last)
+        else:
+            try:
+                parsed = json.loads(raw_last)
+                if isinstance(parsed, dict) and parsed.get("at") is not None:
+                    last_at = int(parsed["at"])
+            except (ValueError, TypeError):
+                pass
+    if last_at is None:
+        mf = ctx.conn.execute("SELECT MAX(created_at) FROM model_fit WHERE created_at <= ?", (limit,)).fetchone()
+        if mf is not None and mf[0] is not None:
+            last_at = int(mf[0])
+
+    if last_at is not None and now_s - last_at <= ANALYSIS_STALE_S:
+        return []
+    if last_at is None:
+        msg = "More than 3 days of thermostat readings are stored, but the nightly analysis has not completed yet."
+    else:
+        hrs = max(36, (now_s - last_at) // 3600)
+        msg = f"The nightly analyses have not run for {hrs} hours (they should run every night at 2 AM). Check the Health page."
+    return [Alert("analysis_stale", "Nightly analysis is stale", msg, priority=3, click_path="/health")]
+
+
+register_rule("weather_stale", weather_stale, cooldown_s=6 * 3600)
+register_rule("analysis_stale", analysis_stale, cooldown_s=24 * 3600)

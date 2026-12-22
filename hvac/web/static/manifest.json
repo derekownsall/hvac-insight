@@ -3,8 +3,8 @@
   "short_name": "Heat pump",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0E141B",
-  "theme_color": "#0E141B",
+  "background_color": "#06090F",
+  "theme_color": "#06090F",
   "icons": [
     {
       "src": "/static/icon-192.png",

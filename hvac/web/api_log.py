@@ -11,6 +11,7 @@ import logging
 import re
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -164,6 +165,7 @@ def _safe_name(raw: str | None) -> str:
 
 MAX_ATTACHMENTS_PER_ENTRY = 20
 MAX_TOTAL_ATTACHMENT_BYTES = 500 * 1024 * 1024
+_ATTACHMENT_LOCK = threading.Lock()
 _MAGIC_HEADERS = {
     ".png": (b"\x89PNG\r\n\x1a\n",),
     ".jpg": (b"\xff\xd8\xff",),
@@ -173,9 +175,18 @@ _MAGIC_HEADERS = {
 }
 
 
+def _matches_magic(ext: str, head: bytes) -> bool:
+    if ext == ".webp":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    expected = _MAGIC_HEADERS.get(ext)
+    if not expected:
+        return True
+    return any(head.startswith(m) for m in expected)
+
+
 @router.post("/api/log/{entry_id}/attachments", status_code=201)
 def upload_attachment(entry_id: int, request: Request, file: UploadFile):
-    with db_session(request) as conn:
+    with _ATTACHMENT_LOCK, db_session(request) as conn:
         _entry(conn, entry_id)
         cnt = int(conn.execute("SELECT COUNT(*) FROM attachment WHERE log_entry_id = ?", (entry_id,)).fetchone()[0])
         if cnt >= MAX_ATTACHMENTS_PER_ENTRY:
@@ -194,16 +205,15 @@ def upload_attachment(entry_id: int, request: Request, file: UploadFile):
         try:
             with stored.open("xb") as out:
                 while chunk := file.file.read(_CHUNK):
-                    if not head:
-                        head = chunk[:16]
+                    if len(head) < 16:
+                        head += chunk[: 16 - len(head)]
                     size += len(chunk)
                     if size > MAX_UPLOAD_BYTES:
                         raise HTTPException(413, f"file is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
                     if total + size > MAX_TOTAL_ATTACHMENT_BYTES:
                         raise HTTPException(507, "attachment storage quota reached (500 MB)")
                     out.write(chunk)
-            expected = _MAGIC_HEADERS.get(ext)
-            if expected and not any(head.startswith(m) for m in expected):
+            if not _matches_magic(ext, head):
                 # Downgrade mismatched extension to generic binary rather than serving misleading type
                 new_stored = stored.with_suffix(".bin")
                 stored.rename(new_stored)

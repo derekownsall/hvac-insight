@@ -8,7 +8,7 @@
 <section>
   <h2 class="ask">How do sunny and cloudy days compare?</h2>
   <div id="sun-pairs-summary" class="answer"></div>
-  <div id="sun-profile" class="figure"></div>
+  <div id="sun-profile" class="figure" role="img" aria-label="Hourly heating runtime on paired sunny versus overcast days"></div>
   <p id="sun-profile-note" class="details"></p>
   <div class="explain-pair">
     <p class="explain-plain">Each clear day (sunniest 30% of its month) is compared with the nearest overcast day (dullest 30%) at about the same outdoor temperature.</p>
@@ -19,7 +19,7 @@
 <section id="sun-summer" hidden>
   <h2 class="ask">How much does the sun add to summer cooling?</h2>
   <div id="sun-cool-summary" class="answer"></div>
-  <div id="sun-cool-profile" class="figure"></div>
+  <div id="sun-cool-profile" class="figure" role="img" aria-label="Hourly cooling runtime on paired sunny versus overcast days"></div>
   <p id="sun-cool-profile-note" class="details"></p>
   <div id="sun-cool-overshoot" class="answer"></div>
   <p class="details">Cooling days are paired the same way as heating days: a clear one with a nearby overcast one at about the same outdoor temperature. Only days when the heat pump cooled count, and humidity is not matched.</p>
@@ -27,7 +27,7 @@
 </section>
 <section>
   <h2 class="ask">Which walls let the sun in?</h2>
-  <div id="sun-walls" class="figure short"></div>
+  <div id="sun-walls" class="figure short" role="img" aria-label="Effective solar aperture by wall orientation"></div>
   <p id="sun-walls-note" class="details"></p>
   <p class="details">From the thermal model; only walls it can pin down are shown. Walls are named from inside looking out of the front; set which way the front faces in <a href="/settings">Settings</a>.</p>
 </section>

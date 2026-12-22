@@ -142,12 +142,35 @@ def between(conn: sqlite3.Connection, sensor_id: str, start: int, end: int) -> l
 
 
 async def poll_home_assistant(conn: sqlite3.Connection, client: ha.HomeAssistantClient, now: int) -> None:
-    """One reading from each Home Assistant sensor. A sensor that cannot be read is skipped."""
-    for s in sensors(conn):
-        if s["source"] != "home_assistant":
-            continue
+    """One reading from each Home Assistant sensor. A sensor that cannot be read is skipped.
+
+    When polling 3 or more entity IDs, fetch ``GET /api/states`` once per cycle and fall back to per-entity
+    requests if the bulk endpoint is unavailable (e.g. in minimal fake servers).
+    """
+    ha_sensors = [s for s in sensors(conn) if s["source"] == "home_assistant"]
+    if not ha_sensors:
+        return
+    needed = {s["entity"] for s in ha_sensors if s["entity"]} | {
+        s["humidity_entity"] for s in ha_sensors if s["humidity_entity"]
+    }
+    bulk_states: dict[str, dict] | None = None
+    if len(needed) >= 3:
         try:
-            state = await client.state(s["entity"])
+            bulk_states = {st["entity_id"]: st for st in await client.states()}
+        except ha.AuthFailed:
+            raise
+        except ha.HomeAssistantError:
+            bulk_states = None
+
+    for s in ha_sensors:
+        try:
+            if bulk_states is not None:
+                state = bulk_states.get(s["entity"])
+                if state is None:
+                    log.debug("sensor %s: %s not in /api/states", s["id"], s["entity"])
+                    continue
+            else:
+                state = await client.state(s["entity"])
             attributes = state.get("attributes") if isinstance(state, dict) else None
             unit = attributes.get("unit_of_measurement") if isinstance(attributes, dict) else None
             temp = ha._number(state.get("state")) if isinstance(state, dict) else None
@@ -157,7 +180,13 @@ async def poll_home_assistant(conn: sqlite3.Connection, client: ha.HomeAssistant
                 temp = temp * 9 / 5 + 32
             rh = None
             if s["humidity_entity"]:
-                humidity = await client.state(s["humidity_entity"])
+                if bulk_states is not None:
+                    humidity = bulk_states.get(s["humidity_entity"])
+                    if humidity is None:
+                        log.debug("sensor %s: %s not in /api/states", s["id"], s["humidity_entity"])
+                        continue
+                else:
+                    humidity = await client.state(s["humidity_entity"])
                 rh = ha._number(humidity.get("state")) if isinstance(humidity, dict) else None
         except ha.AuthFailed:
             raise

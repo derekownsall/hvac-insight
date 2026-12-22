@@ -29,7 +29,7 @@ DAY_COLUMNS = [
     "indoor_mean", "setpoint_mean", "out_mean", "out_min", "out_max", "out_weather_hours",
     "dT", "wind_mean", "sun_kwh",
     "wall_n_kwh", "wall_e_kwh", "wall_s_kwh", "wall_w_kwh", "sunshine_h", "snow_depth_mean",
-    "indoor_rh_mean", "coverage_pct", "season", "excluded_reason", "out_w",
+    "indoor_rh_mean", "coverage_pct", "season", "excluded_reason", "out_w", "runtime_aux_min",
 ]
 
 
@@ -164,6 +164,36 @@ def build_days(
         out[f"wall_{w}_kwh"] = agg(f"wall_{w}", "sum", 1 / 1000)
     out["sunshine_h"] = agg("sunshine_s", "sum", 1 / 3600)
     out["snow_depth_mean"] = agg("snow_depth", "mean")
+    # Integrate exact auxiliary heat minutes across known intervals of each local day
+    if "aux_power" in samples.columns and len(samples):
+        s_sorted = samples.sort_index(kind="stable")
+        st_t = secs(s_sorted.index)
+        st_eq = s_sorted["equipment_status"].astype("Float64").to_numpy(dtype="float64", na_value=np.nan)
+        st_sct = s_sorted["status_changed_ts"].astype("Float64").to_numpy(dtype="float64", na_value=np.nan)
+        st_aux = s_sorted["aux_power"].astype("boolean").fillna(False).to_numpy(dtype=bool)
+        tau = st_t.copy()
+        if len(st_t) > 1:
+            chg = (st_eq[1:] != st_eq[:-1]) & ~np.isnan(st_sct[1:])
+            tau[1:] = np.where(chg, np.clip(st_sct[1:], st_t[:-1], st_t[1:]), st_t[1:])
+        bp = np.unique(np.concatenate([tau, st_t, a, b, [first, ku], gs, ge]))
+        bp = bp[np.isfinite(bp)]
+        if len(bp) > 1:
+            mid = (bp[:-1] + bp[1:]) / 2
+            p_eq = np.searchsorted(tau, mid, side="right") - 1
+            p_aux = np.searchsorted(st_t, mid, side="right") - 1
+            seg_eq = np.where(p_eq >= 0, st_eq[np.clip(p_eq, 0, None)], np.nan)
+            seg_aux = np.where(p_aux >= 0, st_aux[np.clip(p_aux, 0, None)], False)
+            seg_known = (mid >= first) & (mid < ku) & (p_eq >= 0) & ~np.isnan(seg_eq)
+            if len(gs):
+                j_gap = np.searchsorted(gs, mid, side="left") - 1
+                in_gap = (j_gap >= 0) & (mid < ge[np.where(j_gap >= 0, j_gap, 0)])
+                seg_known &= ~in_gap
+            cum_aux = np.concatenate([[0.0], np.cumsum(np.where(seg_known & (seg_eq == 1) & seg_aux, np.diff(bp), 0.0))])
+            out["runtime_aux_min"] = (np.interp(b, bp, cum_aux) - np.interp(a, bp, cum_aux)) / 60.0
+        else:
+            out["runtime_aux_min"] = 0.0
+    else:
+        out["runtime_aux_min"] = agg("aux_frac", "sum", 60.0).fillna(0.0)
 
     # H5: classify heating/cooling by thermostat mode and absence of opposite runtime, not by runtime > 0.
     # Mode-off days are marked season="off" and excluded from baseline fits.

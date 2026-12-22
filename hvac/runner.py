@@ -7,30 +7,101 @@ and returns a coroutine that runs until `ctx.stop` is set. The dashboard is one 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 import signal
+import socket
 import sqlite3
 import sys
 import threading
 import time
 import traceback
+import warnings
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Any
 
 import aiohttp
+from aiohttp.abc import AbstractResolver
+from aiohttp.resolver import DefaultResolver
 
 from hvac import config, db
 
 log = logging.getLogger(__name__)
 
 RESTART_DELAY_S = 60.0   # a crashed job is restarted after this long
-STOP_GRACE_S = 10.0      # on stop, jobs get this long to finish before being cancelled
+STOP_GRACE_S = 8.0       # on stop, jobs get this long to finish before being cancelled (< Docker 10s SIGKILL)
+STOP_FILE = "hvac.stop"
+STOP_CHECK_S = 2.0
+ROLLOVER_COOLDOWN_S = 60.0
+MAINTENANCE_EVERY_S = 3600.0
 LOG_MAX_BYTES = 2 * 1024 * 1024
 LOG_BACKUPS = 4          # hvac.log plus 4 backups = 5 files of 2 MB
+_monotonic = time.monotonic
+
+_IMDS_V4 = ipaddress.ip_network("169.254.0.0/16")
+_IMDS_V6 = ipaddress.ip_address("fd00:ec2::254")
+
+
+def _is_imds_address(host: str) -> bool:
+    """True for cloud instance-metadata link-local addresses (allows LAN, loopback, and IPv6 mDNS)."""
+    raw = (host or "").strip().strip("[]").split("%", 1)[0]
+    if not raw:
+        return False
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in _IMDS_V4
+    return ip == _IMDS_V6
+
+
+class _SafeResolver(AbstractResolver):
+    """Wrap ``aiohttp.DefaultResolver`` to block cloud IMDS addresses while allowing LAN, loopback, and IPv6 mDNS."""
+
+    def __init__(self, inner: AbstractResolver | None = None) -> None:
+        self._inner = inner or DefaultResolver()
+
+    async def resolve(
+        self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_UNSPEC
+    ) -> list[dict[str, Any]]:
+        if _is_imds_address(host):
+            raise OSError(f"blocked cloud metadata address: {host}")
+        records = await self._inner.resolve(host, port=port, family=family)
+        for rec in records:
+            if _is_imds_address(str(rec.get("host", ""))):
+                raise OSError("blocked cloud metadata address")
+        return records
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+
+class _SafeConnector(aiohttp.TCPConnector):
+    """``TCPConnector`` that also blocks literal IMDS IPs before ``_resolve_host`` short-circuits."""
+
+    async def _resolve_host(self, host: str, port: int, traces: Any = None) -> list[Any]:
+        if _is_imds_address(host):
+            raise OSError(f"blocked cloud metadata address: {host}")
+        return await super()._resolve_host(host, port, traces=traces)
+
+
+def build_connector() -> aiohttp.TCPConnector:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return _SafeConnector(
+            resolver=_SafeResolver(),
+            ttl_dns_cache=300,
+            happy_eyeballs_delay=0.25,
+            enable_cleanup_closed=True,
+        )
 
 
 @dataclass
@@ -60,9 +131,20 @@ def registered_jobs() -> dict[str, JobFactory]:
 # ---- logging ---------------------------------------------------------------------
 class _LogHandler(RotatingFileHandler):
     """Windows cannot rename a file another program has open (someone watching the log). Then keep appending and
-    rotate later, instead of losing every line until it is closed."""
+    rotate later (with a 60-second retry cooldown), instead of thrashing syscalls on every line."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._next_rollover_try = 0.0
+
+    def shouldRollover(self, record) -> int:  # type: ignore[override]
+        if _monotonic() < self._next_rollover_try:
+            return 0
+        return super().shouldRollover(record)
 
     def doRollover(self) -> None:
+        if _monotonic() < self._next_rollover_try:
+            return
         if self.stream:
             self.stream.close()
             self.stream = None
@@ -71,8 +153,10 @@ class _LogHandler(RotatingFileHandler):
             os.replace(self.baseFilename, probe)   # try before the backups are shuffled
             os.replace(probe, self.baseFilename)
         except OSError:
+            self._next_rollover_try = _monotonic() + ROLLOVER_COOLDOWN_S
             self.stream = self._open()
             return
+        self._next_rollover_try = 0.0
         super().doRollover()
 
 
@@ -88,6 +172,8 @@ def setup_logging(log_dir: Path | None = None) -> RotatingFileHandler:
     root.addHandler(handler)
     if root.level == logging.NOTSET or root.level > logging.INFO:
         root.setLevel(logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     return handler
 
 
@@ -189,8 +275,48 @@ def _builtin_jobs() -> dict[str, JobFactory]:
     async def systems_job(ctx: AppContext) -> None:
         await system_readers.run(ctx)
 
-    return {"systems": systems_job, "sensors": sensors_job, "cycles": cycles_job, "collector": collector_job, "power": power_job, "weather": weather_job, "analysis": analysis_job,
-            "alerts": alerts_job}
+    async def maintenance_job(ctx: AppContext) -> None:
+        from hvac import backup
+        from hvac.sources import smarthub
+
+        def scan_imports() -> None:
+            folder = config.data_dir()
+            imp = folder / "imports"
+            if not imp.is_dir():
+                return
+            conn = ctx.conn_factory()
+            try:
+                smarthub.scan_import_folder(conn, imp)
+            except Exception:
+                log.warning("could not scan imports folder", exc_info=True)
+            finally:
+                conn.close()
+
+        def auto_backup() -> None:
+            try:
+                made = backup.maybe_auto_backup(config.data_dir())
+                if made is not None:
+                    log.info("wrote weekly local backup %s", made.name)
+            except Exception:
+                log.warning("could not write weekly local backup", exc_info=True)
+
+        await asyncio.to_thread(scan_imports)
+        try:
+            await asyncio.wait_for(ctx.stop.wait(), 60.0)
+            return
+        except TimeoutError:
+            pass
+        while not ctx.stop.is_set():
+            await asyncio.to_thread(scan_imports)
+            await asyncio.to_thread(auto_backup)
+            try:
+                await asyncio.wait_for(ctx.stop.wait(), MAINTENANCE_EVERY_S)
+            except TimeoutError:
+                pass
+
+    return {"systems": systems_job, "sensors": sensors_job, "cycles": cycles_job, "collector": collector_job,
+            "power": power_job, "weather": weather_job, "analysis": analysis_job, "alerts": alerts_job,
+            "maintenance": maintenance_job}
 
 
 def _web_jobs(with_web: bool) -> dict[str, JobFactory]:
@@ -259,6 +385,44 @@ def release_instance_lock(f) -> None:
     f.close()
 
 
+def request_stop(folder: Path, timeout_s: float = 8.0) -> str:
+    """Touch ``<folder>/hvac.stop`` and wait up to ``timeout_s`` for ``hvac.lock`` to be released.
+
+    Returns ``"not_running"``, ``"stopped"``, or ``"timeout"``.
+    """
+    folder = Path(folder)
+    sentinel = folder / STOP_FILE
+    probe = acquire_instance_lock(folder)
+    if probe is not None:
+        release_instance_lock(probe)
+        sentinel.unlink(missing_ok=True)
+        return "not_running"
+    sentinel.write_text(f"{os.getpid()}\n", encoding="ascii")
+    deadline = _monotonic() + timeout_s
+    while _monotonic() < deadline:
+        time.sleep(0.15)
+        probe = acquire_instance_lock(folder)
+        if probe is not None:
+            release_instance_lock(probe)
+            sentinel.unlink(missing_ok=True)
+            return "stopped"
+    return "timeout"
+
+
+async def _watch_stop_file(folder: Path, stop: asyncio.Event) -> None:
+    sentinel = Path(folder) / STOP_FILE
+    while not stop.is_set():
+        if sentinel.exists():
+            sentinel.unlink(missing_ok=True)
+            log.info("graceful stop requested via %s", STOP_FILE)
+            stop.set()
+            return
+        try:
+            await asyncio.wait_for(stop.wait(), STOP_CHECK_S)
+        except TimeoutError:
+            pass
+
+
 def _upgrade_stored_figures(conn) -> None:
     """Before the jobs start: redo stored figures an upgrade made out of date. A failure never stops the app."""
     from hvac.house import house
@@ -289,20 +453,28 @@ async def run_all(with_web: bool = True, install_signals: bool = True) -> int:
         logging.getLogger().removeHandler(handler)
         handler.close()
         return 1
+    (folder / STOP_FILE).unlink(missing_ok=True)
     stop = asyncio.Event()
     previous = _install_signal_handlers(asyncio.get_running_loop(), stop) if install_signals else []
     collector_conn = db.connect()
     try:
         _upgrade_stored_figures(collector_conn)
         timeout = aiohttp.ClientTimeout(total=30)
-        async with aiohttp.ClientSession(timeout=timeout) as http:
+        connector = build_connector()
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as http:
             collector = factory.build_thermostat(collector_conn, http)
             ctx = AppContext(conn_factory=db.connect, http=http, collector=collector, stop=stop,
                              connections=factory.snapshot(collector_conn))
             log.info("HVAC Insight started (data folder %s)", config.data_dir())
-            await run_jobs(ctx, {**_builtin_jobs(), **_web_jobs(with_web), **_JOBS})
+            watcher = asyncio.create_task(_watch_stop_file(folder, stop), name="stop-watcher")
+            try:
+                await run_jobs(ctx, {**_builtin_jobs(), **_web_jobs(with_web), **_JOBS})
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
             log.info("HVAC Insight stopped")
     finally:
+        (folder / STOP_FILE).unlink(missing_ok=True)
         for sig, old in previous:
             signal.signal(sig, old)
         collector_conn.close()

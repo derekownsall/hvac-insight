@@ -5,6 +5,7 @@ and cost-per-running-hour. Makes no network calls and writes nothing to the data
 """
 from __future__ import annotations
 
+import logging
 import math
 import sqlite3
 from datetime import timedelta
@@ -14,9 +15,11 @@ import numpy as np
 import pandas as pd
 
 from hvac import cost
-from hvac.analysis import changepoint, coldlimit, engine
+from hvac.analysis import changepoint, coldlimit, engine, expected
 from hvac.analysis.frames import as_utc_ts, local_day_bounds
 from hvac.weather.store import load_weather
+
+log = logging.getLogger(__name__)
 
 DEFAULT_TZ = "America/New_York"
 
@@ -38,13 +41,14 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
     start_utc, _ = local_day_bounds(today, tz)
     _, end_utc = local_day_bounds(today + timedelta(days=6), tz)
 
-    wx = load_weather(conn, start_utc, end_utc, "1h")
+    wx = load_weather(conn, start_utc, end_utc + timedelta(hours=1), "1h")
     if wx.empty or "temp" not in wx.columns:
         return {"ok": False, "days": [], "total_heat_h": None, "total_cost": None, "cost_basis": None,
                 "cold_limit_f": None, "cold_limit_kind": None}
 
     wx_local = wx.copy()
-    wx_local["_local_date"] = pd.DatetimeIndex(wx_local.index).tz_convert(tz).date
+    # Weather timestamps mark the END of [H-1h, H); shift by -1s so midnight belongs to the day that just ended.
+    wx_local["_local_date"] = (pd.DatetimeIndex(wx_local.index) - pd.Timedelta(seconds=1)).tz_convert(tz).date
 
     rows: list[dict] = []
     for offset in range(7):
@@ -58,6 +62,7 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
         ghi_s = g["ghi"].dropna() if "ghi" in g.columns else pd.Series(dtype="float64")
         ws_s = g["wall_s"].dropna() if "wall_s" in g.columns else pd.Series(dtype="float64")
         rh_s = g["rh"].dropna() if "rh" in g.columns else pd.Series(dtype="float64")
+        day_scale = 24.0 / len(temps) if len(temps) < 24 else 1.0
         rows.append({
             "date": d.isoformat(),
             "label": _day_label(d, today),
@@ -66,8 +71,8 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
             "high_f": round(float(temps.max()), 1),
             "out_mean": float(temps.mean()),
             "wind_mean": float(wind_s.mean()) if len(wind_s) else float("nan"),
-            "sun_kwh": float(ghi_s.sum()) / 1000.0 if len(ghi_s) else float("nan"),
-            "wall_s_kwh": float(ws_s.sum()) / 1000.0 if len(ws_s) else float("nan"),
+            "sun_kwh": (float(ghi_s.sum()) / 1000.0) * day_scale if len(ghi_s) else float("nan"),
+            "wall_s_kwh": (float(ws_s.sum()) / 1000.0) * day_scale if len(ws_s) else float("nan"),
             "out_rh_mean": float(rh_s.mean()) if len(rh_s) else float("nan"),
         })
 
@@ -87,15 +92,24 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
         sun_col = d_meta.get("sun_col") or "sun_kwh"
         if sun_col in df.columns and df[sun_col].isna().any():
             df[sun_col] = df[sun_col].fillna(float(d_meta.get("sun_ref") or 0.0))
+        tb = float(cp_heat.values.get("balance_point") or 60.0)
         try:
             preds = changepoint.predict(cp_heat, df)
             for i, val in enumerate(preds.tolist()):
-                if val is not None and math.isfinite(val):
+                if rows[i]["out_mean"] >= tb:
+                    est_mins[i] = 0.0
+                elif val is not None and math.isfinite(val):
                     est_mins[i] = float(min(1440.0, max(0.0, val)))
         except Exception:
-            pass
+            log.debug("forecast_7d changepoint prediction failed", exc_info=True)
 
     rate = cost.per_running_hour(conn, today)
+    rated_shape = expected._ratings(conn) if rate is not None else None
+    ref_shape_w = 0.0
+    if rated_shape is not None and rated_shape.get("kind") == "variable":
+        at40 = expected.at(rated_shape["points"], 40.0)
+        ref_shape_w = 0.5 * (at40[0] + at40[1])
+
     cold_info = coldlimit.now_summary(conn, now_ts, tz.key)
     lim = cold_info.get("limit") if isinstance(cold_info, dict) else None
     limit_f = float(lim["limit_f"]) if lim and lim.get("limit_f") is not None else None
@@ -108,7 +122,14 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
     has_cost = False
     for r, mins in zip(rows, est_mins):
         heat_h = round(mins / 60.0, 1) if mins is not None else None
-        day_cost = round((mins / 60.0) * rate["per_hour"], 2) if (mins is not None and rate is not None) else None
+        day_cost = None
+        if mins is not None and rate is not None:
+            per_hr = rate["per_hour"]
+            if ref_shape_w > 0 and rated_shape is not None:
+                at_t = expected.at(rated_shape["points"], float(r["out_mean"]))
+                w_t = 0.5 * (at_t[0] + at_t[1])
+                per_hr = rate["kw"] * (w_t / ref_shape_w) * rate["price"]
+            day_cost = round((mins / 60.0) * per_hr, 2)
         if mins is not None:
             total_min += mins
             has_est = True
@@ -161,10 +182,9 @@ def preheat_advisor(
         return None
 
     near = days[:2]
-    coldest = min(near, key=lambda d: d["low_f"])
-    warmest = max(near, key=lambda d: d["high_f"])
+    coldest = min(near, key=lambda d: float(d["low_f"]))
     low_f = float(coldest["low_f"])
-    high_f = float(warmest["high_f"])
+    high_f = float(coldest["high_f"])
     swing_f = max(0.0, high_f - low_f)
 
     # Do not show heating pre-heat advice in warm summer weather
@@ -182,7 +202,7 @@ def preheat_advisor(
     when_word = "tonight" if coldest["label"] == "Today" else "tomorrow night"
     tau_note_plain = (
         f" Your house holds heat for about {tau_h:.0f} hours (thermal coast time), so warmth banked in the afternoon lasts well into the night."
-        if tau_h is not None else ""
+        if tau_h is not None and tau_h >= 5.0 else ""
     )
     tau_note_tech = (
         f" RC thermal time constant τ = {tau_h:.1f} h."
@@ -191,6 +211,25 @@ def preheat_advisor(
 
     if limit_f is not None and low_f <= limit_f + 2.0:
         severe = low_f <= limit_f
+        if tau_h is not None and tau_h < 5.0:
+            return {
+                "level": "hold_steady",
+                "status": "problem" if severe else "caution",
+                "headline": f"Hold steady — skip overnight setback before {when_word}'s {low_f:.0f} °F freeze",
+                "plain": (
+                    f"Outside temperatures drop to {low_f:.0f} °F ({'below' if severe else 'right near'} your heat pump's "
+                    f"{limit_f:.0f} °F comfort limit). Because your home has a short thermal coast time ({tau_h:.1f} h), "
+                    f"afternoon pre-heating would fade before dawn — instead, hold your comfort setpoint steady and skip overnight setbacks."
+                ),
+                "tech": (
+                    f"Forecast T_min = {low_f:.1f} °F vs. cold limit {limit_f:.1f} °F (diurnal ΔT = {swing_f:.1f} °F from {high_f:.1f} °F). "
+                    f"Low thermal mass (τ = {tau_h:.1f} h < 5.0 h) cannot bank afternoon heat into pre-dawn hours; hold setpoint steady without setback."
+                ),
+                "tau_h": tau_h,
+                "target_low_f": low_f,
+                "target_high_f": high_f,
+                "swing_f": round(swing_f, 1),
+            }
         return {
             "level": "preheat",
             "status": "problem" if severe else "caution",
@@ -212,27 +251,35 @@ def preheat_advisor(
             "swing_f": round(swing_f, 1),
         }
 
-    if low_f <= 32.0 and swing_f >= 18.0:
-        return {
-            "level": "hold_steady",
-            "status": "caution",
-            "headline": f"Hold steady {when_word} — skip deep setbacks",
-            "plain": (
-                f"A big {swing_f:.0f} °F temperature drop (from {high_f:.0f} °F down to {low_f:.0f} °F) is coming. "
-                f"Letting the house cool overnight forces the heat pump to work hardest at dawn when outdoor air is coldest and least efficient — "
-                f"keeping a steady temperature (or a light 1 °F setback) saves energy."
-                + tau_note_plain
-            ),
-            "tech": (
-                f"Large diurnal swing ΔT = {swing_f:.1f} °F ({high_f:.1f} → {low_f:.1f} °F). Deep night setback concentrates recovery into minimum-COP "
-                f"pre-dawn hours and raises inverter draw."
-                + tau_note_tech
-            ),
-            "tau_h": tau_h,
-            "target_low_f": low_f,
-            "target_high_f": high_f,
-            "swing_f": round(swing_f, 1),
-        }
+    # Check each day's own diurnal swing (rather than crossing Today's high with Tomorrow's low)
+    freezing_days = [d for d in near if float(d["low_f"]) <= 32.0]
+    if freezing_days:
+        best_swing_day = max(freezing_days, key=lambda d: float(d["high_f"]) - float(d["low_f"]))
+        s_low = float(best_swing_day["low_f"])
+        s_high = float(best_swing_day["high_f"])
+        s_swing = max(0.0, s_high - s_low)
+        if s_swing >= 18.0:
+            s_when = "tonight" if best_swing_day["label"] == "Today" else "tomorrow night"
+            return {
+                "level": "hold_steady",
+                "status": "caution",
+                "headline": f"Hold steady {s_when} — skip deep setbacks",
+                "plain": (
+                    f"A big {s_swing:.0f} °F temperature drop (from {s_high:.0f} °F down to {s_low:.0f} °F) is coming. "
+                    f"Letting the house cool overnight forces the heat pump to work hardest at dawn when outdoor air is coldest and least efficient — "
+                    f"keeping a steady temperature (or a light 1 °F setback) saves energy."
+                    + tau_note_plain
+                ),
+                "tech": (
+                    f"Large diurnal swing ΔT = {s_swing:.1f} °F ({s_high:.1f} → {s_low:.1f} °F). Deep night setback concentrates recovery into minimum-COP "
+                    f"pre-dawn hours and raises inverter draw."
+                    + tau_note_tech
+                ),
+                "tau_h": tau_h,
+                "target_low_f": s_low,
+                "target_high_f": s_high,
+                "swing_f": round(s_swing, 1),
+            }
 
     margin = f" ({low_f - limit_f:+.0f} °F above your {limit_f:.0f} °F limit)" if limit_f is not None else ""
     return {

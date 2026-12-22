@@ -26,8 +26,7 @@ thermostat is not needed.
 
 **Non-goals (for now)**
 - Controlling the thermostat. The app is strictly **read-only** and never sends commands.
-- Measured electricity use and cost (needs a power monitor; section 11).
-- Several houses, a native mobile app, access from the public internet.
+- Several independent houses in one instance, a native mobile app, or direct exposure on the public internet.
 
 **Anti-goals**
 - Numbers presented as fact that rest on patchy data, wrong settings, unusual days or a poorly
@@ -37,14 +36,14 @@ thermostat is not needed.
 - Anything that changes the thermostat or the heat pump's behaviour.
 - Alert fatigue: alerts only for conditions that need a human, with cooldowns.
 
-## 3. What we know from the spike (C:\ThermostatSpike)
+## 3. Initial hardware findings (prototype spike)
 
-- Equipment: MRCOOL VersaPro Gen 2, 2 ton, 18.1 SEER2, variable-speed (inverter) heat pump,
-  **no backup heat strips**. Thermostat: MRCOOL Smart Thermostat MST04 (cloud type
+- Equipment: 2-ton, 18.1 SEER2 variable-speed (inverter) heat pump,
+  **no backup heat strips**. Thermostat: SmartHVAC thermostat (cloud type
   `THERMOSTAT-ECO`), configured as 1-stage heat pump with O/B valve, `auxHeatStages` 0. The
   thermostat switches the heat pump on and off; speed modulation inside the unit is invisible.
 - Data path: unofficial SmartHVAC / Cielo cloud (sign-in, device list, live websocket), proven in
-  `C:\ThermostatSpike\cielo.py`.
+  an initial standalone prototype script.
   - Live push (`StateUpdate`, snake_case `action` block) arrives within seconds of any change:
     `equipment_status` (1 = running), `equipment_power`, `equipment_stage`,
     `equipment_status_timestamp` (Unix s, UTC), `fan_running`, `fan_running_timestamp`,
@@ -343,8 +342,8 @@ Each alert links to the relevant dashboard page. Alerts can be muted per type.
   invoices, audit reports), auto-logged configuration changes.
 - **Data health** — coverage, gaps and causes, connection events, model grades, last raw
   message, replay status.
-- **Settings** — location, house orientation, heat-pump rated capacities, alert channel and
-  mutes, thresholds.
+- **Settings** — location, house orientation and housing type (`site_built` / `manufactured_hud`), heat-pump rated capacities, alert channel, daily digest hour, dead-man's heartbeat URL, sensor push token, and mutes.
+- **Additional screens shipped since Revision 1** — **Now** 7-day heating & cost forecast strip, Pre-Heat & Setback Advisor, and Standards Scorecard (ENERGY STAR / ACCA Manual S / IECC & HUD 24 CFR 3280); **Summary report** (`/report`, 1-page printable PDF view); **Setup** (`/setup`); **Your house** (`/house`); **Your heat pump** (`/heatpump`); **Heat pumps** (`/systems`); **Rooms** (`/rooms`); **Power and cost** (`/power`); **Electric bills & utility CSVs** (`/bills`); and global **Plain / Technical** explanation mode.
 
 Text sketch of **Now**:
 

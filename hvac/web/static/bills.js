@@ -17,8 +17,14 @@
   const day = iso => dayFmt.format(new Date(iso + 'T00:00:00Z'));
   const period = b => day(b.start_date) + ' to ' + day(b.end_date);
 
+  function redirectLogin() {
+    location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search));
+    return new Promise(() => {});
+  }
+
   async function api(path, opts) {
     const r = await fetch(path, opts);
+    if (r.status === 401) return redirectLogin();
     let body = null;
     try { body = await r.json(); } catch (e) { /* not JSON */ }
     if (!r.ok) throw new Error(r.status === 413 ? 'The file is larger than 10 MB.' : (body && body.detail) || ('HTTP ' + r.status));
@@ -51,20 +57,23 @@
     $('bl-notes').hidden = !res.notes.length;
   }
 
-  async function readPdf() {
-    const file = $('bl-file').files[0];
+  async function readPdf(e) {
+    const input = (e && e.target) || $('bl-file');
+    const file = input.files && input.files[0];
     if (!file) return;
-    $('bl-form').reset();
-    clearFound();
-    say('bl-save-msg', '');
-    if (file.size > MAX_BYTES) { say('bl-read-msg', 'The file is larger than 10 MB.', true); return; }
-    say('bl-read-msg', 'Reading the bill…');
     try {
+      $('bl-form').reset();
+      clearFound();
+      say('bl-save-msg', '');
+      if (file.size > MAX_BYTES) { say('bl-read-msg', 'The file is larger than 10 MB.', true); return; }
+      say('bl-read-msg', 'Reading the bill…');
       const res = await api('/api/bills/read', { method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: file });
       showFound(res);
       say('bl-read-msg', 'Check every number against the bill, correct what is wrong, then save. Nothing is saved yet.');
     } catch (err) {
       say('bl-read-msg', err.message, true);
+    } finally {
+      input.value = '';
     }
   }
 
@@ -171,24 +180,32 @@
     }
   }
 
-  async function importSmartHub() {
-    const input = $('bl-sh-file');
+  async function importSmartHub(e) {
+    const input = (e && e.target) || $('bl-sh-file');
     const file = input && input.files && input.files[0];
     if (!file) return;
-    if (file.size > 10 * 1024 * 1024) { say('bl-sh-msg', 'That CSV is over 10 MB.', true); return; }
-    say('bl-sh-msg', 'Importing hourly usage…');
     try {
+      if (file.size > 10 * 1024 * 1024) { say('bl-sh-msg', 'That CSV is over 10 MB.', true); return; }
+      say('bl-sh-msg', 'Importing usage CSV…');
       const r = await fetch('/api/bills/smarthub', { method: 'POST', headers: { 'Content-Type': 'text/csv' }, body: await file.arrayBuffer() });
+      if (r.status === 401) return redirectLogin();
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.detail || 'HTTP ' + r.status);
       const hp = j.hp_estimate;
-      let msg = 'Imported ' + j.hours + ' hours (' + num(j.total_kwh, 1) + ' kWh).';
-      if (hp) msg += ' Estimated heat-pump draw: ~' + num(hp.avg_hp_kw, 2) + ' kW (baseload ~' + num(hp.baseload_kw, 2) + ' kW, R² = ' + num(hp.r2, 2) + ', ' + hp.n_hours + ' matched hours).';
+      let msg;
+      if (j.granularity === 'daily') {
+        msg = 'Imported ' + j.days + ' days (' + j.start + ' to ' + j.end + ', ' + num(j.total_kwh, 0) + ' kWh).';
+        if (hp) msg += ' Estimated heating draw: ~' + num(hp.avg_hp_kw, 2) + ' kW (baseload ~' + num(hp.baseload_kwh_day, 1) + ' kWh/day, R² = ' + num(hp.r2, 2) + ' over ' + hp.n_days + ' days).';
+      } else {
+        msg = 'Imported ' + j.hours + ' hours (' + num(j.total_kwh, 1) + ' kWh).';
+        if (hp) msg += ' Estimated heat-pump draw: ~' + num(hp.avg_hp_kw, 2) + ' kW (baseload ~' + num(hp.baseload_kw, 2) + ' kW, R² = ' + num(hp.r2, 2) + ', ' + hp.n_hours + ' matched hours).';
+      }
       say('bl-sh-msg', msg);
-      input.value = '';
       await refresh();
     } catch (err) {
       say('bl-sh-msg', 'Could not import CSV: ' + err.message, true);
+    } finally {
+      if (input) input.value = '';
     }
   }
 

@@ -313,3 +313,50 @@ def test_engine_run_stores_sun_results(conn):
     assert out["solar"].ok, out["solar"].refusal
     assert out["solar"].details["walls_reason"]  # rc is stubbed to a refusal in this suite
     assert out["cp_heat_night"].ok, out["cp_heat_night"].refusal
+
+
+def test_p6_n7_cooling_uses_sun_kwh_and_heating_wall_s_kwh_scaling(conn):
+    import json
+    from datetime import datetime, timezone
+    from hvac.weather.store import upsert_weather
+
+    # N-7: cooling prefers horizontal sun_kwh even when wall_s_kwh is present
+    rng = np.random.default_rng(11)
+    n = 40
+    idx = pd.date_range("2027-07-01", periods=n, freq="D", name="date")
+    out = rng.uniform(62.0, 92.0, n)
+    sun_h = rng.uniform(2.0, 7.0, n)
+    wall_s = rng.uniform(1.0, 3.0, n)
+    cool_df = pd.DataFrame({
+        "runtime_heat_min": 0.0,
+        "runtime_cool_min": 10.0 + 14.0 * np.maximum(0.0, out - 68.0) + 12.0 * sun_h + rng.normal(0, 2.0, n),
+        "out_mean": out,
+        "sun_kwh": sun_h,
+        "wall_s_kwh": wall_s,
+        "season": "cooling",
+        "excluded_reason": pd.Series([None] * n, dtype="object"),
+        "coverage_pct": 100.0,
+    }, index=idx)
+    cp_cool = changepoint.fit_cooling(cool_df)
+    assert cp_cool.ok and cp_cool.details["sun_col"] == "sun_kwh"
+
+    # P-6: _season_card uses cp.details["sun_col"] (wall_s_kwh for heating), and sun_so_far_kwh + sun_saved_min scales accurately
+    heat_days, _, _ = build(60, sun=True, cloudy=ALTERNATING)
+    cp_heat = fit_heating(heat_days)
+    assert cp_heat.ok and cp_heat.details["sun_col"] == "wall_s_kwh"
+    card = solar._season_card(cp_heat, heat_days, "heating")
+    used = heat_days[(heat_days["season"] == "heating") & heat_days["excluded_reason"].isna()]
+    assert card["sun_col"] == "wall_s_kwh"
+    assert card["mean_sun_kwh"] == pytest.approx(float(used["wall_s_kwh"].mean()))
+    assert card["effect_min_per_day"] == pytest.approx(float(cp_heat.values["sun_coef"]) * card["mean_sun_kwh"])
+
+    wx_idx = pd.date_range("2027-01-15 13:00", periods=4, freq="1h", tz="UTC", name="ts")
+    wx = pd.DataFrame({"ghi": [200.0, 300.0, 400.0, 100.0], "wall_s": [500.0, 700.0, 900.0, 300.0], "temp": 30.0}, index=wx_idx)
+    upsert_weather(conn, wx, "1h", "obs")
+    now = datetime(2027, 1, 15, 18, 0, tzinfo=timezone.utc)
+    kwh = solar.sun_so_far_kwh(conn, TZ, now)
+    assert kwh == pytest.approx(1.0)  # horizontal GHI sum = 1000 Wh/m2 = 1.0 kWh/m2
+    assert json.loads(json.dumps({"sun": kwh}))["sun"] == pytest.approx(1.0)
+    saved = solar.sun_saved_min(cp_heat, kwh)
+    # wall_s sum = 2.4 kWh/m2, not 1.0 kWh/m2
+    assert saved == pytest.approx(-float(cp_heat.values["sun_coef"]) * 2.4)

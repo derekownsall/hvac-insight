@@ -19,6 +19,12 @@
   const day = iso => { try { return dayFmt.format(new Date(iso + 'T00:00:00Z')); } catch (e) { return iso; } };
   const span2 = p => p ? day(p[0]) + ' to ' + day(p[1]) : '';
   const seasonOf = j => j.season || (j.details && j.details.season) || 'heating';
+  const CONF_LABEL = { A: 'high confidence', B: 'good confidence', C: 'rough estimate', D: 'low confidence', insufficient: 'low confidence' };
+  const gradeOf = r => h('span', {
+    class: 'grade grade-' + r.grade,
+    title: 'How reliable this estimate is — not a grade of your house or heat pump (n = ' + r.n + ').',
+  }, h('span', { class: 'g-plain' }, CONF_LABEL[r.grade] || 'rough estimate'), h('span', { class: 'g-tech' }, r.grade === 'insufficient' ? 'fit: insufficient' : 'fit grade ' + r.grade));
+  const redirectLogin = () => { location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search)); return new Promise(() => {}); };
   const LABEL = {
     k_ua: 'Heat loss through walls and roof (k_ua)', k_inf: 'Air leakage per mph of wind (k_inf)', tau_h: 'Time constant, hours (tau_h)',
     q0: 'Heat-pump output (q0)', a_n: 'Sun through the north side (a_n)', a_e: 'Sun through the east side (a_e)',
@@ -135,15 +141,15 @@
     if (d.method === 'thermal model') rows.push(row('Thermal model (the headline)', j.values.savings_pct_model, j.intervals.savings_pct_model));
     rows.push(row('Statistical baseline (runtime against outdoor temperature, wind and sun)', j.values.savings_pct_statistical, j.intervals.savings_pct_statistical));
     const per = d.method === 'thermal model'
-      ? 'Per day: ' + num(j.values.model_actual_min_per_day, 0) + ' min of ' + season + ' against ' + num(j.values.model_expected_min_per_day, 0)
-        + ' min the old house would have needed, over ' + (d.model ? d.model.days : '–') + ' days.'
-      : 'Per day: ' + num(j.values.actual_min_per_day, 0) + ' min of ' + season + ' against ' + num(j.values.predicted_min_per_day, 0)
-        + ' min expected with the old house. Baseline grade ' + j.grade + ', ' + j.n + ' days before, ' + (d.usable_days ? d.usable_days.after_with_weather : '–') + ' after.';
+      ? ['Per day: ' + num(j.values.model_actual_min_per_day, 0) + ' min of ' + season + ' against ' + num(j.values.model_expected_min_per_day, 0)
+        + ' min the old house would have needed, over ' + (d.model ? d.model.days : '–') + ' days.']
+      : ['Per day: ' + num(j.values.actual_min_per_day, 0) + ' min of ' + season + ' against ' + num(j.values.predicted_min_per_day, 0)
+        + ' min expected with the old house. Baseline ', gradeOf(j), ', ' + j.n + ' days before, ' + (d.usable_days ? d.usable_days.after_with_weather : '–') + ' after.'];
     const ny = d.normal_year || {};
     return [
       h('table', { class: 'table' }, h('caption', {}, 'Both estimates of the saving (positive is less ' + season + '; ranges are 90% intervals)'),
         h('thead', {}, h('tr', {}, ['Estimate', 'Saving', 'Range'].map(x => h('th', { scope: 'col' }, x)))), h('tbody', {}, rows)),
-      h('p', {}, per),
+      h('p', {}, ...per),
       ok(j.values['normal_year_' + season + '_hours_change'])
         ? h('p', {}, 'The typical-year figure comes from ' + (ny.method === 'thermal model' ? 'both thermal models run through the typical weather year.' : 'the two periods’ statistical baselines.'))
         : h('p', { class: 'waiting' }, 'No typical-year figure: ' + (d.normal_year_note || 'not available') + '.'),
@@ -252,21 +258,27 @@
     const mine = ++seq;
     setRunning(true);
     const started = Date.now();
-    const busy = $('cmp-busy');
+    const busySay = $('cmp-busy-say') || $('cmp-busy');
+    const busyElapsed = $('cmp-busy-elapsed');
+    busySay.textContent = 'Comparing… this takes about 3 minutes for each season. You can leave this page open.';
+    if (busyElapsed) busyElapsed.textContent = '';
     const say = () => {
       const s = Math.round((Date.now() - started) / 1000);
-      busy.textContent = 'Comparing… this takes about 3 minutes for each season' + (s >= 5 ? ' (' + (s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s') + ' so far)' : '') + '. You can leave this page open.';
+      if (busyElapsed) {
+        busyElapsed.textContent = s >= 5 ? ' (' + (s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s') + ' so far)' : '';
+      }
     };
-    say();
     const tick = setInterval(say, 1000);
     try {
       let r = await fetch('/api/compare', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (r.status === 401) return redirectLogin();
       let j = await r.json();
       if (r.status !== 200 && r.status !== 202) throw new Error(typeof j.detail === 'string' ? j.detail : 'the server answered HTTP ' + r.status);
       while (r.status === 202) {
         await sleep(3000);
         if (mine !== seq) return;
         r = await fetch('/api/compare/jobs/' + encodeURIComponent(j.job));
+        if (r.status === 401) return redirectLogin();
         j = await r.json();
         if (r.status === 404) throw new Error(typeof j.detail === 'string' ? j.detail : 'this comparison is no longer available; run it again');
         if (r.status !== 200 && r.status !== 202) throw new Error(typeof j.detail === 'string' ? j.detail : 'the server answered HTTP ' + r.status);
@@ -279,12 +291,14 @@
       $('cmp-answer').append(h('p', { class: 'status-problem' }, 'The comparison could not run: ' + err.message + '. Check the dates and try again.'));
     } finally {
       clearInterval(tick);
+      if (busyElapsed) busyElapsed.textContent = '';
       if (mine === seq) setRunning(false);
     }
   }
 
   async function main() {
     const r = await fetch('/api/log');
+    if (r.status === 401) return redirectLogin();
     if (!r.ok) throw new Error('the house log could not be read (HTTP ' + r.status + ')');
     entries = (await r.json()).entries;
     const sel = $('cmp-entry');

@@ -15,6 +15,7 @@
   padding: 4px 0; border-bottom: 1px solid var(--rule, #CBD3DC); }
 .house-fronts { margin: 4px 0 8px; }
 .house-fronts .details { margin: 0 0 4px; }
+.house-zoom { margin: 4px 0 6px; }
 
 .figure.house-plan { height: auto; max-width: 560px; aspect-ratio: 1 / 1; }
 .figure.house-sky { height: auto; max-width: 760px; }
@@ -35,8 +36,8 @@
 
 .sky-grid { stroke: var(--rule, #CBD3DC); stroke-width: 1; }
 .sky-flat { stroke: var(--ink-2, #5B6878); stroke-width: 1; }
-.sky-tick { font-size: 12px; fill: var(--ink-2, #5B6878); font-variant-numeric: tabular-nums; }
-.sky-label { font-size: 12px; fill: var(--ink, #1E2A36); }
+.sky-tick { font-size: 15px; fill: var(--ink-2, #5B6878); font-variant-numeric: tabular-nums; }
+.sky-label { font-size: 15px; font-weight: 600; fill: var(--ink, #1E2A36); }
 .sky-sun { fill: none; stroke-width: 2; stroke-linejoin: round; }
 .sky-winter { stroke: var(--action, #2F6FA6); stroke-width: 2.5; }
 .sky-equinox { stroke: var(--ink-2, #5B6878); stroke-dasharray: 6 4; }
@@ -45,5 +46,6 @@
 
 @media (max-width: 760px) {
   .house-candidates li { flex-direction: column; gap: 4px; }
+  .sky-tick, .sky-label { font-size: 17px; }
 }
 .house-fronts [aria-pressed="true"] { background: var(--action, #2F6FA6); color: var(--ground, #EEF1F4); border-color: var(--action, #2F6FA6); }

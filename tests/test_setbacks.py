@@ -668,3 +668,25 @@ def test_api_without_cooling_data(db_setbacks, tmp_path):
     db.connect(path).close()
     j = make_client(path, FakeCollector()).get("/api/setbacks").json()
     assert j["seen"] == {"heat": False, "cool": False} and j["cooling"]["table"] == []
+
+
+def test_p8_simulated_assigns_real_grade_and_measured_disables_indoor_adjust():
+    x = canned_inputs(4, temp=40.0, sp_schedule=overnight)
+    sim = setbacks.simulated(canned_fit(), x, three_events(), tz=TZ, n_draws=20, rc_grade="A")
+    assert sim.ok and sim.grade in ("A", "B", "C") and sim.grade != "insufficient"
+    sim_capped = setbacks.simulated(canned_fit(), x, three_events(), tz=TZ, n_draws=20, rc_grade="C")
+    assert sim_capped.ok and sim_capped.grade == "C"
+
+    # When setback days have lower indoor_mean, fitting baseline with adjust_indoor=False preserves true measured savings
+    days, _, sb = day_frame(60, effect_pct=-10.0, out_lo=20.0, out_hi=44.0)
+    days["indoor_mean"] = np.where(sb, 65.5, 68.0)
+    days["setpoint_mean"] = np.where(sb, 65.5, 68.0)
+    ev = event_frame([
+        (pd.Timestamp(d, tz=TZ).tz_convert("UTC") + pd.Timedelta(hours=9),
+         pd.Timestamp(d, tz=TZ).tz_convert("UTC") + pd.Timedelta(hours=17), 68.0, 63.0, 4)
+        for d in days.index[sb]
+    ])
+    from hvac.analysis import changepoint
+    cp_no_adj = changepoint.fit_heating(days, extended=False, adjust_indoor=False)
+    res = setbacks.measured(days, ev, cp_no_adj, tz=TZ, n_boot=100)
+    assert res.ok and res.values["pct:all:all"] == pytest.approx(-10.0, abs=3.0)

@@ -364,7 +364,13 @@ def temperature_bins(hours: pd.DataFrame) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------------- energy baselines
-def _energy_baseline(days: pd.DataFrame, season: str) -> dict:
+def _energy_baseline(
+    days: pd.DataFrame,
+    season: str,
+    *,
+    hours: pd.DataFrame | None = None,
+    tz: str = "America/New_York",
+) -> dict:
     """kWh = base + slope * degree-days past a fitted balance point, on the usable days of ``season``."""
     need = ["out_mean", "kwh", "season", "excluded_reason"]
     cooling = season == "cooling"
@@ -378,10 +384,18 @@ def _energy_baseline(days: pd.DataFrame, season: str) -> dict:
         return refuse(f"only {n} usable {season} days of the {MIN_BASELINE_DAYS} needed (a day counts when the monitor covered it)")
     if cooling and extra["ran"] < MIN_COOLING_RUN_DAYS:
         return refuse(f"only {extra['ran']} of the measured days had any cooling; {MIN_COOLING_RUN_DAYS} are needed")
-    # outdoor moisture is a term of the cooling model (muggy days cost more at the same temperature)
-    columns = ["out_mean", "season", "excluded_reason"] + (["out_w"] if cooling and "out_w" in use.columns else [])
+    # Preserve weather/indoor covariates when available so wind, solar, snow, moisture and hourly degree-days are used
+    cov_candidates = [
+        "out_mean", "out_eff", "house_mean", "indoor_mean", "setpoint_mean",
+        "wind_mean", "sun_kwh", "wall_s_kwh", "snow_depth_mean", "season", "excluded_reason",
+    ] + (["out_w"] if cooling else [])
+    columns = [c for c in cov_candidates if c in use.columns]
     y = "runtime_cool_min" if cooling else "runtime_heat_min"
-    fit = (changepoint.fit_cooling if cooling else changepoint.fit_heating)(use[columns].assign(**{y: use["kwh"].astype("float64")}))
+    fit = (changepoint.fit_cooling if cooling else changepoint.fit_heating)(
+        use[columns].assign(**{y: use["kwh"].astype("float64")}),
+        hours=hours,
+        tz=tz,
+    )
     if not fit.ok:
         return refuse(str(fit.refusal).replace("runtime", "energy use"))
     interval = lambda k: list(fit.intervals[k]) if k in fit.intervals else None  # noqa: E731
@@ -396,16 +410,16 @@ def _energy_baseline(days: pd.DataFrame, season: str) -> dict:
     }
 
 
-def heating_baseline(days: pd.DataFrame) -> dict:
+def heating_baseline(days: pd.DataFrame, *, hours: pd.DataFrame | None = None, tz: str = "America/New_York") -> dict:
     """kWh = base + slope * degree-days below a fitted balance point. ``days``: ``out_mean``, ``kwh`` (NaN when the
     monitor did not cover the day), ``season``, ``excluded_reason``."""
-    return _energy_baseline(days, "heating")
+    return _energy_baseline(days, "heating", hours=hours, tz=tz)
 
 
-def cooling_baseline(days: pd.DataFrame) -> dict:
+def cooling_baseline(days: pd.DataFrame, *, hours: pd.DataFrame | None = None, tz: str = "America/New_York") -> dict:
     """The mirror: kWh = base + slope * degree-days above a fitted balance point, on cooling days. ``days`` as for
     ``heating_baseline``, plus ``runtime_cool_min`` and (when known) ``out_w``."""
-    return _energy_baseline(days, "cooling")
+    return _energy_baseline(days, "cooling", hours=hours, tz=tz)
 
 
 # ---------------------------------------------------------------------------------- rising draw
@@ -468,9 +482,43 @@ def rising_draw(hours: pd.DataFrame, tz: str) -> dict:
 
 
 # ---------------------------------------------------------------------------------- the registered analysis
+AUX_DOMINATED_MIN = 15.0
+
+
+def _aux_dominated_dates(conn: sqlite3.Connection, days: pd.DataFrame, tz: str, first, last) -> set[pd.Timestamp]:
+    """Local dates with >= AUX_DOMINATED_MIN minutes of auxiliary/backup heat when ``backup_heat != 'none'``."""
+    row = conn.execute("SELECT value FROM setting WHERE key = 'backup_heat'").fetchone()
+    backup = (row[0] if row is not None and row[0] is not None else "none").strip().lower()
+    if backup in ("", "none"):
+        return set()
+    dom: set[pd.Timestamp] = set()
+    if "runtime_aux_min" in days.columns:
+        aux_col = pd.to_numeric(days["runtime_aux_min"], errors="coerce").fillna(0.0)
+        dom.update(pd.DatetimeIndex(days.index[aux_col >= AUX_DOMINATED_MIN]).normalize())
+    tz_obj = _tz(tz)
+    s_ts = int(local_day_bounds(first, tz_obj)[0].timestamp())
+    e_ts = int(local_day_bounds(last, tz_obj)[1].timestamp())
+    per_day: dict[pd.Timestamp, float] = {}
+    for a_ts, b_ts in conn.execute(
+        "SELECT start_ts, COALESCE(end_ts, ?) FROM cycle WHERE aux = 1 AND start_ts < ? AND COALESCE(end_ts, ?) > ?",
+        (e_ts, e_ts, e_ts, s_ts),
+    ):
+        lo, hi = max(int(a_ts), s_ts), min(int(b_ts), e_ts)
+        if hi <= lo:
+            continue
+        d0 = pd.Timestamp(lo, unit="s", tz="UTC").tz_convert(tz_obj).tz_localize(None).normalize()
+        d1 = pd.Timestamp(max(lo, hi - 1), unit="s", tz="UTC").tz_convert(tz_obj).tz_localize(None).normalize()
+        for d in pd.date_range(d0, d1, freq="D"):
+            da, db = local_day_bounds(d.date(), tz_obj)
+            ov = max(0, min(hi, int(db.timestamp())) - max(lo, int(da.timestamp()))) / 60.0
+            per_day[d] = per_day.get(d, 0.0) + ov
+    dom.update(d for d, mins in per_day.items() if mins >= AUX_DOMINATED_MIN)
+    return dom
+
+
 def _baseline_days(conn: sqlite3.Connection, days: pd.DataFrame, tz: str, end: pd.Timestamp) -> pd.DataFrame:
-    """The engine's day rows with ``kwh``: the heat pump plus the air handler (backup heat strips are in it) when that
-    is measured too, only on days the monitor covered."""
+    """The engine's day rows with ``kwh``: the heat pump plus the air handler when measured, only on days the monitor
+    covered and without aux-dominated backup heat days when ``backup_heat != 'none'``."""
     if len(days) == 0:
         return days.assign(kwh=pd.Series(dtype="float64"))
     first, last = pd.Timestamp(days.index[0]).date(), pd.Timestamp(days.index[-1]).date()
@@ -483,7 +531,12 @@ def _baseline_days(conn: sqlite3.Connection, days: pd.DataFrame, tz: str, end: p
         total = kwh if total is None else total + kwh
     if total is None:
         return days.assign(kwh=np.nan)
-    return days.assign(kwh=total.reindex(pd.DatetimeIndex(days.index)).to_numpy())
+    out = days.assign(kwh=total.reindex(pd.DatetimeIndex(days.index)).to_numpy())
+    aux_days = _aux_dominated_dates(conn, out, tz, first, last)
+    if aux_days:
+        hit = pd.DatetimeIndex(out.index).normalize().isin(list(aux_days)) & out["excluded_reason"].isna().to_numpy()
+        out.loc[hit, "excluded_reason"] = "backup_heat"
+    return out
 
 
 def run_power(inp: EngineInput) -> AnalysisResult:
@@ -515,8 +568,8 @@ def run_power(inp: EngineInput) -> AnalysisResult:
         bins = temperature_bins(hours)
         load = load_distribution(ts, watts, max_w, start.timestamp(), end.timestamp())
         measured = _baseline_days(conn, inp.days, tz, end)
-        baseline = heating_baseline(measured)
-        baseline_cool = cooling_baseline(measured)
+        baseline = heating_baseline(measured, hours=inp.hours, tz=tz)
+        baseline_cool = cooling_baseline(measured, hours=inp.hours, tz=tz)
         rising = rising_draw(hours[hours["mode"] == "heat"], tz)
         rising_cool = rising_draw(hours[hours["mode"] == "cool"], tz)
         idle_hp = standby(ts, watts, threshold, since30, end)

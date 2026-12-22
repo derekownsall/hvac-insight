@@ -7,6 +7,7 @@ enough of them; else it is worked out from the certified ratings and marked ``ro
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from datetime import date
 
@@ -15,6 +16,8 @@ from hvac.analysis import engine
 from hvac.sources.base import CIRCUITS
 
 MIN_RUNNING_MINUTES = 60           # this much measured heating (or cooling) before the monitor replaces the estimate
+FULL_CONFIDENCE_MINUTES = 180      # >= 3 running hours + >= 10 F outdoor temperature range for non-rough status
+MIN_RUNNING_TEMP_SPAN_F = 10.0
 LOOK_BACK_S = 400 * 86400
 BTUH_PER_WATT = 3.412142
 
@@ -45,6 +48,29 @@ def _running(conn: sqlite3.Connection, mode: str) -> list[list[int]]:
     return out
 
 
+def _running_temp_span(conn: sqlite3.Connection, mode: str, running: list[list[int]], since: int) -> float | None:
+    """Observed outdoor temperature range (degF) across running cycles/weather, or None when no outdoor temps exist."""
+    row = conn.execute(
+        "SELECT MIN(out_temp), MAX(out_temp), COUNT(out_temp) FROM cycle "
+        "WHERE mode = ? AND COALESCE(aux, 0) = 0 AND end_ts IS NOT NULL AND end_ts > ? AND out_temp IS NOT NULL",
+        (mode, since),
+    ).fetchone()
+    if row is not None and row[2] and row[2] >= 1 and row[0] is not None and row[1] is not None:
+        return float(row[1] - row[0])
+    if not running:
+        return None
+    w_row = conn.execute(
+        "WITH run(a, b) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)) "
+        "SELECT MIN(w.temp), MAX(w.temp), COUNT(w.temp) FROM run "
+        "JOIN weather AS w ON w.resolution = '1h' AND w.ts >= MAX(run.a, ?) - 3600 AND w.ts <= run.b + 3600 "
+        "WHERE w.temp IS NOT NULL",
+        (json.dumps(running), since),
+    ).fetchone()
+    if w_row is not None and w_row[2] and w_row[2] >= 1 and w_row[0] is not None and w_row[1] is not None:
+        return float(w_row[1] - w_row[0])
+    return None
+
+
 def _measured(conn: sqlite3.Connection, mode: str = "heat") -> dict | None:
     """Mean kW of the heat pump (plus the air handler at the same minutes) over minutes of ``mode`` ("heat" or "cool")
     without backup heat."""
@@ -63,20 +89,43 @@ def _measured(conn: sqlite3.Connection, mode: str = "heat") -> dict | None:
     if watts <= 0:
         return None
     what = "outdoor unit and air handler" if indoor is not None else "heat pump circuit only"
-    return {"kw": watts / 1000, "rough": False,
+    t_span = _running_temp_span(conn, mode, running, since)
+    narrow = t_span is not None and t_span < MIN_RUNNING_TEMP_SPAN_F
+    short_with_wx = t_span is not None and count < FULL_CONFIDENCE_MINUTES
+    rough = bool(narrow or short_with_wx)
+    caveat = ""
+    if narrow:
+        caveat = f"; narrow {t_span:.0f} °F outdoor temperature range so far"
+    elif short_with_wx:
+        caveat = "; under 3 running hours so far"
+    return {"kw": watts / 1000, "rough": rough,
             "source": f"measured by the power monitor over {count / 60:.0f} hours of "
-                      f"{'heating' if mode == 'heat' else 'cooling'} ({what})"}
+                      f"{'heating' if mode == 'heat' else 'cooling'} ({what}){caveat}"}
 
 
 def _rated(conn: sqlite3.Connection) -> dict | None:
-    b47, b5 = config.get_float(conn, "rated_btuh_47"), config.get_float(conn, "rated_btuh_5")
+    b47 = config.get_float(conn, "rated_btuh_47")
+    b17 = config.get_float(conn, "rated_btuh_17")
+    b5 = config.get_float(conn, "rated_btuh_5")
     hspf2, cop5 = config.get_float(conn, "hspf2"), config.get_float(conn, "cop_5f")
     units = max(1.0, config.get_float(conn, "units") or 1.0)   # outdoor units that switch on together
-    b47, b5 = b47 and b47 * units, b5 and b5 * units
-    if b47 and hspf2 and hspf2 > 0:
-        kw, how = b47 / hspf2 / 1000, f"{b47:,.0f} BTU/h at 47 °F divided by HSPF2 {hspf2:g}"
+    if b47 and b17 and hspf2 and b47 > 0 and b17 > 0 and hspf2 > 0:
+        from hvac.analysis import expected
+
+        kind = expected.compressor(config.get_setting(conn, "compressor_staging"))
+        pts = expected.draw_points(
+            b47, b17, b5 if b5 and b5 > 0 else None, hspf2, cop5 if cop5 and cop5 > 0 else None, kind
+        )
+        low_w, full_w, _ = expected.at(pts, 32.0)
+        typical_w = (0.5 * (low_w + full_w) if kind == "variable" else full_w) * units
+        kw = typical_w / 1000.0
+        how = f"RESNET/AHRI performance curve ({b47 * units:,.0f} / {b17 * units:,.0f} BTU/h at 47/17 °F, HSPF2 {hspf2:g}) at 32 °F"
+    elif b47 and hspf2 and hspf2 > 0:
+        b47_u = b47 * units
+        kw, how = b47_u / hspf2 / 1000, f"{b47_u:,.0f} BTU/h at 47 °F divided by HSPF2 {hspf2:g}"
     elif b5 and cop5 and cop5 > 0:
-        kw, how = b5 / (cop5 * BTUH_PER_WATT) / 1000, f"{b5:,.0f} BTU/h at 5 °F at a COP of {cop5:g}"
+        b5_u = b5 * units
+        kw, how = b5_u / (cop5 * BTUH_PER_WATT) / 1000, f"{b5_u:,.0f} BTU/h at 5 °F at a COP of {cop5:g}"
     else:
         return None
     return {"kw": kw, "rough": True,
@@ -90,20 +139,26 @@ def _utility_estimated(conn: sqlite3.Connection) -> dict | None:
     if kw is None or not (0.3 <= kw <= 15.0):
         return None
     meta_raw = config.get_setting(conn, "utility_hp_kw_meta")
-    n_days, r2 = None, None
+    n_days, r2, kw_se = None, None, None
     if meta_raw:
         try:
             meta = json.loads(meta_raw)
             n_days = meta.get("n_days")
             r2 = meta.get("r2")
+            se_val = meta.get("hp_kw_se")
+            if isinstance(se_val, (int, float)) and math.isfinite(se_val) and se_val > 0:
+                kw_se = float(se_val)
         except ValueError:
             pass
     detail = f"over {n_days} days (R² = {r2:.2f})" if n_days and r2 is not None else "from utility daily kWh"
-    return {
+    out = {
         "kw": kw,
         "rough": True,
         "source": f"estimated from whole-home utility daily kWh vs. heating runtime {detail}",
     }
+    if kw_se is not None:
+        out["kw_se"] = kw_se
+    return out
 
 
 def power_draw(conn: sqlite3.Connection) -> dict | None:
@@ -192,5 +247,17 @@ def typical_year(conn: sqlite3.Connection, day: date) -> dict:
         return {"ok": False, "reason": result.details.get("heating_note") or "the typical-year analysis has no heating hours"}
     band = result.intervals.get("heating_hours")
     per_hour = draw["kw"] * p["price"]
-    return {"ok": True, "dollars": hours * per_hour, "hours": hours, "kwh": hours * draw["kw"], "rough": draw["rough"],
-            "interval": None if not band else [band[0] * per_hour, band[1] * per_hour]}
+    dollars = hours * per_hour
+    interval_out = None
+    if band:
+        lo_d, hi_d = band[0] * per_hour, band[1] * per_hour
+        kw_se = draw.get("kw_se")
+        if kw_se and kw_se > 0 and draw["kw"] > 0 and hours > 0:
+            rel_kw_hw = 1.645 * float(kw_se) / float(draw["kw"])
+            rel_lo = max(0.0, (hours - band[0]) / hours)
+            rel_hi = max(0.0, (band[1] - hours) / hours)
+            lo_d = max(0.0, dollars * (1.0 - math.hypot(rel_lo, rel_kw_hw)))
+            hi_d = dollars * (1.0 + math.hypot(rel_hi, rel_kw_hw))
+        interval_out = [lo_d, hi_d]
+    return {"ok": True, "dollars": dollars, "hours": hours, "kwh": hours * draw["kw"], "rough": draw["rough"],
+            "interval": interval_out}

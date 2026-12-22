@@ -84,10 +84,18 @@ thermostat's, on the Now page and the Rooms page.
 - **Home Assistant**: connect it on the Setup page first, then pick a temperature sensor (and humidity, if wanted).
 - **A program sends them**: `POST /api/sensors/reading` with `{"sensor": "den", "temperature": 66.5}` and, if wanted,
   `"unit": "C"`, `"humidity"`, `"time"` (with a zone). The app answers only the computer it runs on unless you have
-  shared it, so think before you do. If you set a dashboard password, the program must sign in first (see the README).
+  shared it, so think before you do. If you set a dashboard password, either pass `Authorization: Bearer <sensor_token>`
+  (set `sensor_token` on the Settings page) or sign in first (see the README).
 - **A CSV file**: a time column, a temperature column and optionally humidity.
 
 Put an outdoor thermometer in full shade. Removing a thermometer keeps its readings.
+
+## Utility usage CSVs (SmartHub / hourly or daily kWh)
+
+On the **Electric bills** page (`/bills`), besides uploading PDF bills, you can upload an hourly or daily kWh usage CSV exported from your electric utility portal (or drop CSV files into `data/imports/`, where HVAC Insight ingests them automatically and moves processed files to `data/imports/done/`).
+
+- **Hourly kWh CSVs** populate `whole_home` power history and regress hourly kWh against thermostat heating runtime to estimate your heat pump's effective kW draw.
+- **Daily kWh CSVs** (`date,kwh`) regress complete heating days against thermostat runtime to replace rough nameplate kW guesses with your unit's real modulated heating draw in cost projections.
 
 ## CSV import
 

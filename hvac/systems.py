@@ -146,12 +146,97 @@ def set_unseen(conn: sqlite3.Connection, text: str) -> None:
 
 
 # ---- one heat pump's database -------------------------------------------------------------------------------------------
+_SYNC_CACHE: dict[tuple[str, str], tuple] = {}
+
+
+def _home_sync_signature(main: sqlite3.Connection, system: dict, sys_path: Path) -> tuple:
+    """Cheap read-only signature of everything ``sync`` copies from ``main`` into ``other``."""
+    settings_sig = tuple(
+        main.execute("SELECT key, value FROM setting ORDER BY key").fetchall()
+    )
+    wx_agg = tuple(
+        main.execute("SELECT COUNT(*), MAX(fetched_at), MIN(ts), MAX(ts) FROM weather").fetchone()
+    )
+    wx_top = main.execute(
+        "SELECT ts, temp, ghi, wall_s FROM weather ORDER BY COALESCE(fetched_at, 0) DESC, ts DESC LIMIT 1"
+    ).fetchone()
+    ty_cnt = main.execute("SELECT COUNT(*) FROM typical_year").fetchone()[0]
+    ty_top = main.execute("SELECT ts, temp, wall_s FROM typical_year ORDER BY ts LIMIT 1").fetchone()
+    bill_sig = tuple(
+        main.execute(
+            "SELECT COUNT(*), COALESCE(SUM(round(COALESCE(total, 0) * 100)), 0), "
+            "COALESCE(SUM(confirmed), 0), MAX(added_at) FROM bill"
+        ).fetchone()
+    )
+    sensors_rows = tuple(
+        tuple(r)
+        for r in main.execute(
+            "SELECT id, name, place, source, entity, humidity_entity, zone, target_heat, target_cool, system "
+            "FROM room_sensor WHERE place = 'outside' OR system = ? ORDER BY id",
+            (system["id"],),
+        ).fetchall()
+    )
+    samples_sig = tuple(main.execute("SELECT COUNT(*), MAX(ts) FROM room_sample").fetchone())
+    sensor_sig = (sensors_rows, samples_sig)
+    log_sig = tuple(
+        tuple(r)
+        for r in main.execute(
+            "SELECT id, date, category, title, details FROM log_entry WHERE auto = 0 ORDER BY id"
+        ).fetchall()
+    )
+    tag_sig = tuple(
+        tuple(r)
+        for r in main.execute(
+            "SELECT date, tag, note, suggested, accepted FROM day_tag "
+            "WHERE suggested = 0 OR accepted IS NOT NULL ORDER BY date, tag"
+        ).fetchall()
+    )
+    sys_cfg = (
+        system["id"],
+        system["source"],
+        system["entities"],
+        system["device_mac"] or "",
+        system["power_entity"],
+        system["units"],
+        system["backup"],
+    )
+    try:
+        st = sys_path.stat()
+        sys_file_sig = (st.st_dev, st.st_ino, st.st_ctime_ns)
+    except OSError:
+        sys_file_sig = ()
+    return (
+        wx_agg[1],      # max_weather_fetched
+        wx_agg[0],      # weather_count
+        ty_cnt,         # ty_count
+        sensor_sig,     # sensor_sig
+        log_sig,        # log_sig
+        wx_agg[2:],
+        tuple(wx_top) if wx_top is not None else (),
+        tuple(ty_top) if ty_top is not None else (),
+        bill_sig,
+        tag_sig,
+        settings_sig,
+        sys_cfg,
+        sys_file_sig,
+    )
+
+
 def sync(main: sqlite3.Connection, other: sqlite3.Connection, system: dict) -> None:
     """Copy the shared settings, weather, typical year and bills into a heat pump's database."""
+    home_file = main_path(main)
+    sys_file = main_path(other)
+    cache_key = (str(home_file.resolve()), str(sys_file.resolve()))
+    sig = _home_sync_signature(main, system, sys_file)
+    if str(home_file) and str(sys_file) and _SYNC_CACHE.get(cache_key) == sig:
+        return
+
     wanted = {r[0]: r[1] for r in main.execute("SELECT key, value FROM setting")
               if r[0] in _SHARED or r[0].startswith(_SHARED_PREFIXES)}
+    raw_mac = system["device_mac"] or ""
     wanted.update(thermostat_source=system["source"], ha_climate_entity=system["entities"],
-                  device_mac=system["device_mac"] or "", ha_power_heat_pump=system["power_entity"],
+                  device_mac="" if raw_mac.lower() == "removed" else raw_mac,
+                  ha_power_heat_pump=system["power_entity"],
                   power_source="home_assistant" if system["power_entity"] else "none",
                   units=str(system["units"]), backup_heat=system["backup"])
     have = {r[0]: r[1] for r in other.execute("SELECT key, value FROM setting")}
@@ -160,7 +245,7 @@ def sync(main: sqlite3.Connection, other: sqlite3.Connection, system: dict) -> N
             if have.get(key) != value:
                 config.set_setting(other, key, value)
     other.commit()
-    other.execute("ATTACH DATABASE ? AS home", (str(main_path(main)),))
+    other.execute("ATTACH DATABASE ? AS home", (str(home_file),))
     try:
         with other:
             _copy_weather(other)
@@ -176,6 +261,8 @@ def sync(main: sqlite3.Connection, other: sqlite3.Connection, system: dict) -> N
         for day in sorted(changed):
             with other:
                 engine.day_changed(other, day)
+    if str(home_file) and str(sys_file):
+        _SYNC_CACHE[cache_key] = _home_sync_signature(main, system, sys_file)
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> list[str]:

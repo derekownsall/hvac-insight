@@ -12,6 +12,7 @@
    end once (skipped under prefers-reduced-motion). Loaded in <head>, so Rail.set works from any script.
    Also exposes window.Thermal: the colour of a temperature on the same scale, for charts. */
 'use strict';
+try { if (localStorage.getItem('hvac-explain-mode') === 'tech') document.documentElement.dataset.explain = 'tech'; } catch (e) {}
 (function () {
   // cold -> warm -> hot, one stop every 20 °F; above 75 °F it turns rose and crimson so hot days can be told apart
   const STOPS = ['#1B1446', '#7A1F7E', '#D9412B', '#F6A21E', '#FDF1B0', '#E0607A', '#7A0C2E'];

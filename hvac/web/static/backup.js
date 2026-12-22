@@ -9,6 +9,10 @@
     message.textContent = 'Making the backup. A long history can take a minute.';
     try {
       const response = await fetch('/api/setup/backup', { method: 'POST' });
+      if (response.status === 401) {
+        location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search));
+        return;
+      }
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.detail || 'error ' + response.status);

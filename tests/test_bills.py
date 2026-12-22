@@ -249,3 +249,24 @@ def test_a_password_protected_pdf():
 def test_a_pdf_with_only_an_owner_password_is_read():
     v = values(bills.extract(billpdf.encrypted(make_pdf(billpdf.SIMPLE), "")))
     assert v["kwh"] == 1210
+
+
+def test_flatedecode_decompression_bomb_is_refused():
+    import io
+    import zlib
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, NameObject, NumberObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612, height=792)
+    # 8 MB of spaces (> MAX_PAGE_CONTENT = 5 MB) compresses to ~8 KB via zlib
+    compressed = zlib.compress(b" " * (bills.MAX_PAGE_CONTENT + 3 * 1024 * 1024))
+    assert len(compressed) < 50_000
+    stream = DecodedStreamObject()
+    stream._data = compressed
+    stream[NameObject("/Filter")] = NameObject("/FlateDecode")
+    stream[NameObject("/Length")] = NumberObject(len(compressed))
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    buf = io.BytesIO()
+    writer.write(buf)
+    assert "too complex" in refusal(buf.getvalue())

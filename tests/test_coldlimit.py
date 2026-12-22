@@ -480,3 +480,74 @@ def test_an_early_heating_baseline_does_not_set_the_cold_limit_balance_point(con
     assert coldlimit.stored_balance_point(conn) is None
     r = coldlimit.run_empirical(inp)
     assert r.details["balance_point_f"] == coldlimit.DEFAULT_BALANCE_F and "early estimate" in r.details["balance_point_note"]
+
+
+# ---- peer-review fixes P-2 & N-8 ---------------------------------------------------------------------------
+def test_p2_cannot_hold_flags_nan_safety_resolution_and_aux():
+    idx = pd.date_range("2027-01-10", periods=11, freq="1h", tz="UTC")
+    # First 3 hours establish CANNOT_HOLD_STABLE_H = 3 steady setpoint history.
+    # 0.1 F resolution thermostat: >= 1.0 F deficit with non-rising Ti flags 1.0; rising Ti or NaN indoor/sp stays NaN/0.0
+    fine = pd.DataFrame({
+        "run_frac": [0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.4, 1.0],
+        "indoor_temp": [68.0, 68.0, 68.0, 66.8, 66.5, 66.2, np.nan, 67.6, 67.6, 68.0, 68.0],
+        "heat_sp": [68.0, 68.0, 68.0, 68.0, 68.0, 68.0, 68.0, 68.0, np.nan, 68.0, 68.0],
+        "aux_frac": [0.0, 0.0, 0.0, 0.0, 0.0, 0.40, 0.0, 0.35, 0.0, 0.0, 0.0],
+        "mode_name": "heat",
+    }, index=idx)
+    flags = coldlimit._cannot_hold_flags(fine, "heat")
+    assert flags.iloc[3] == 1.0                       # 1.2 F deficit and falling (66.8 -> 66.5) on 0.1 F sensor
+    assert flags.iloc[4] == 1.0                       # 1.5 F deficit and falling (66.5 -> 66.2)
+    assert np.isnan(flags.iloc[6])                    # NaN indoor_temp -> NaN (never False!)
+    assert flags.iloc[7] == 1.0                       # aux_frac >= 0.25 at run_frac >= 0.98 with non-rising Ti -> exhaustion
+    assert np.isnan(flags.iloc[8])                    # NaN setpoint -> NaN
+
+    # Strip-assisted rising recovery hour (aux_frac >= 0.25, Ti rising 66.0 -> 68.0) must be NaN, not 0.0 holding
+    rec = pd.DataFrame({
+        "run_frac": [0.4, 0.4, 0.4, 1.0, 0.5],
+        "indoor_temp": [68.0, 68.0, 68.0, 66.0, 68.0],
+        "heat_sp": [68.0, 68.0, 68.0, 68.0, 68.0],
+        "aux_frac": [0.0, 0.0, 0.0, 0.50, 0.0],
+        "mode_name": "heat",
+    }, index=idx[:5])
+    assert np.isnan(coldlimit._cannot_hold_flags(rec, "heat").iloc[3])
+
+    # 1.0 F integer thermostat requires >= 2.0 F deficit (66.0 vs 68.0), while steady 67.0 at 100% run is ambiguous (NaN)
+    coarse = pd.DataFrame({
+        "run_frac": [0.4, 0.4, 0.4, 1.0, 0.5, 1.0, 0.5],
+        "indoor_temp": [68.0, 68.0, 68.0, 67.0, 67.0, 66.0, 66.0],
+        "heat_sp": [68.0, 68.0, 68.0, 68.0, 68.0, 68.0, 68.0],
+        "mode_name": "heat",
+    }, index=idx[:7])
+    cflags = coldlimit._cannot_hold_flags(coarse, "heat")
+    assert np.isnan(cflags.iloc[3]) and cflags.iloc[4] == 0.0 and cflags.iloc[5] == 1.0 and cflags.iloc[6] == 0.0
+
+
+def test_p2_empirical_has_no_nan_to_false_selection_bias(cold_hours):
+    base = coldlimit.empirical(cold_hours, balance_point=60.0)
+    assert base.ok
+    # Append 250 qualifying dark cold hours with missing indoor_temp (NaN): cannot_hold fit must ignore them, not coerce to False
+    extra_idx = pd.date_range(cold_hours.index[-1] + pd.Timedelta(hours=1), periods=250, freq="1h", tz="UTC")
+    extra = pd.DataFrame({
+        "run_frac": 1.0,
+        "temp": -5.0,
+        "sun_elevation": -15.0,
+        "mode_name": "heat",
+        "indoor_temp": np.nan,
+        "heat_sp": 68.0,
+    }, index=extra_idx)
+    combined = pd.concat([cold_hours, extra])
+    r = coldlimit.empirical(combined, balance_point=60.0)
+    assert r.ok
+    assert r.values["cannot_hold_f"] == pytest.approx(base.values["cannot_hold_f"], abs=0.5)
+
+
+def test_n8_initial_rc_state_uses_kalman_last_state(db_mild):
+    conn = db.connect(db_mild)
+    try:
+        fit = canned_fit()
+        x0 = coldlimit._initial_rc_state(conn, fit, NOW_DB, "America/New_York", "heat", 68.0)
+        assert len(x0) == 2 and all(np.isfinite(x0))
+        # Deep thermal mass state differs from instantaneous rounded air reading after diurnal weather swings
+        assert x0[0] != x0[1]
+    finally:
+        conn.close()

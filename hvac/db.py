@@ -216,7 +216,14 @@ CREATE TABLE IF NOT EXISTS power (
 );
 CREATE INDEX IF NOT EXISTS idx_power_circuit_ts ON power(circuit, ts);
 CREATE INDEX IF NOT EXISTS idx_gap_start ON gap(start_ts);
+CREATE INDEX IF NOT EXISTS idx_gap_open ON gap(cause, start_ts) WHERE end_ts IS NULL;
 CREATE INDEX IF NOT EXISTS idx_model_fit_kind_id ON model_fit(kind, id);
+CREATE INDEX IF NOT EXISTS idx_weather_src_res_ts ON weather(source, resolution, ts);
+CREATE INDEX IF NOT EXISTS idx_alert_kind_ts ON alert(kind, ts);
+CREATE INDEX IF NOT EXISTS idx_alert_ts_id ON alert(ts DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_config_change_ts ON config_change(ts);
+CREATE INDEX IF NOT EXISTS idx_attachment_entry ON attachment(log_entry_id);
+CREATE INDEX IF NOT EXISTS idx_sample_raw ON sample(raw_event_id);
 """.replace("@W@", _WEATHER_SQL)
 
 
@@ -279,19 +286,17 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA cache_size=-16000")
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA foreign_keys=ON")
     if is_mem:
         migrate(conn)
     else:
         st = os.stat(resolved)
-        key = (resolved, SCHEMA_VERSION, st.st_dev, st.st_ino)
-        has_indexes = conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN "
-            "('idx_raw_event_received', 'idx_raw_event_device', 'idx_gap_start', 'idx_model_fit_kind_id')"
-        ).fetchone()[0] == 4
-        w_ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'weather'").fetchone()
-        has_station = w_ddl is not None and "'station'" in (w_ddl[0] or "")
-        if key not in _MIGRATED_PATHS or not has_indexes or not has_station:
+        key = (resolved, SCHEMA_VERSION, st.st_dev, st.st_ino, st.st_ctime_ns)
+        if key not in _MIGRATED_PATHS or st.st_size < 4096:
             migrate(conn)
-            _MIGRATED_PATHS.add(key)
+            st2 = os.stat(resolved)
+            _MIGRATED_PATHS.add((resolved, SCHEMA_VERSION, st2.st_dev, st2.st_ino, st2.st_ctime_ns))
     return conn

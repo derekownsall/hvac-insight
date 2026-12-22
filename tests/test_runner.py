@@ -153,14 +153,24 @@ def test_log_rotation_settings(log_file):
 
 # ---- startup at sign-in --------------------------------------------------------
 def test_task_xml_has_logon_trigger_and_restart():
-    xml = autostart.build_task_xml(r"C:\HvacInsight\.venv\Scripts\pythonw.exe", r"C:\HvacInsight", "PC\\Eric")
-    assert "<LogonTrigger>" in xml
-    assert "<UserId>PC\\Eric</UserId>" in xml
-    assert "<Interval>PT1M</Interval>" in xml and "<Count>3</Count>" in xml
+    xml = autostart.build_task_xml(r"C:\HvacInsight\.venv\Scripts\pythonw.exe", r"C:\HvacInsight", "PC\\User")
+    assert "<LogonTrigger>" in xml and "<BootTrigger>" not in xml
+    assert "<UserId>PC\\User</UserId>" in xml
+    assert "<LogonType>InteractiveToken</LogonType>" in xml
+    assert "<RunLevel>LeastPrivilege</RunLevel>" in xml
+    assert "<Interval>PT1M</Interval>" in xml and "<Count>999</Count>" in xml
     assert "<Command>C:\\HvacInsight\\.venv\\Scripts\\pythonw.exe</Command>" in xml
     assert "<Arguments>-m hvac run</Arguments>" in xml
     assert "<WorkingDirectory>C:\\HvacInsight</WorkingDirectory>" in xml
     assert "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in xml
+
+
+def test_task_xml_at_boot_uses_s4u_and_boot_trigger():
+    xml = autostart.build_task_xml(r"C:\HvacInsight\.venv\Scripts\pythonw.exe", r"C:\HvacInsight", "PC\\User", at_boot=True)
+    assert "<BootTrigger><Enabled>true</Enabled></BootTrigger>" in xml
+    assert "<LogonTrigger><Enabled>true</Enabled><UserId>PC\\User</UserId></LogonTrigger>" in xml
+    assert "<LogonType>S4U</LogonType>" in xml
+    assert "<RunLevel>HighestAvailable</RunLevel>" in xml
 
 
 def test_task_xml_escapes_user_name():
@@ -178,7 +188,7 @@ def test_install_writes_xml_and_calls_schtasks(tmp_path):
         return 0, "SUCCESS"
 
     msg = autostart.install(run=fake_run, workdir=tmp_path, python=tmp_path / "pythonw.exe",
-                            user="PC\\Eric", tmp_dir=tmp_path)
+                            user="PC\\User", tmp_dir=tmp_path)
     assert calls[0][:4] == ["schtasks", "/Create", "/TN", "HVAC Insight"]
     assert "/F" in calls[0]
     assert "HVAC Insight" in msg
@@ -188,7 +198,7 @@ def test_install_writes_xml_and_calls_schtasks(tmp_path):
 def test_install_reports_failure(tmp_path):
     with pytest.raises(autostart.AutostartError, match="access denied"):
         autostart.install(run=lambda cmd: (1, "access denied"), workdir=tmp_path,
-                          python=tmp_path / "pythonw.exe", user="PC\\Eric", tmp_dir=tmp_path)
+                          python=tmp_path / "pythonw.exe", user="PC\\User", tmp_dir=tmp_path)
 
 
 def test_remove_calls_schtasks_delete():
@@ -200,11 +210,12 @@ def test_remove_calls_schtasks_delete():
 
 def test_cli_install_startup_uses_autostart(monkeypatch, capsys):
     seen = []
-    monkeypatch.setattr(autostart, "install", lambda **kw: seen.append("install") or "installed it")
-    monkeypatch.setattr(autostart, "remove", lambda **kw: seen.append("remove") or "removed it")
+    monkeypatch.setattr(autostart, "install", lambda **kw: seen.append(("install", kw.get("at_boot", False))) or "installed it")
+    monkeypatch.setattr(autostart, "remove", lambda **kw: seen.append(("remove", False)) or "removed it")
     assert cli.main(["install-startup"]) == 0
+    assert cli.main(["install-startup", "--at-boot"]) == 0
     assert cli.main(["install-startup", "--remove"]) == 0
-    assert seen == ["install", "remove"]
+    assert seen == [("install", False), ("install", True), ("remove", False)]
     out = capsys.readouterr().out
     assert "installed it" in out and "removed it" in out
 
@@ -318,3 +329,58 @@ async def test_collector_job_builds_fresh_client_each_start(tmp_path, monkeypatc
     await job(ctx)
     await job(ctx)
     assert seen[0] is not seen[1] and "initial" not in seen
+
+
+def test_httpx_loggers_silenced_and_stop_grace_under_docker_kill(log_file):
+    assert runner.STOP_GRACE_S == 8.0
+    assert logging.getLogger("httpx").level >= logging.WARNING
+    assert logging.getLogger("httpcore").level >= logging.WARNING
+
+
+async def test_safe_resolver_blocks_cloud_imds_and_allows_lan_loopback_and_mdns():
+    class FakeInner:
+        def __init__(self, host_ip):
+            self.host_ip = host_ip
+
+        async def resolve(self, host, port=0, family=0):
+            return [{"hostname": host, "host": self.host_ip, "port": port, "family": family, "proto": 0, "flags": 0}]
+
+        async def close(self):
+            pass
+
+    for blocked in ("169.254.169.254", "169.254.0.1", "::ffff:169.254.169.254", "fd00:ec2::254"):
+        assert runner._is_imds_address(blocked) is True
+        with pytest.raises(OSError, match="metadata"):
+            await runner._SafeResolver(FakeInner(blocked)).resolve("evil.example", 80)
+        with pytest.raises(OSError, match="metadata"):
+            await runner._SafeResolver(FakeInner("93.184.216.34")).resolve(blocked, 80)
+
+    for allowed in ("127.0.0.1", "::1", "192.168.1.50", "10.0.0.5", "fe80::1234", "fe80::1234%eth0"):
+        assert runner._is_imds_address(allowed) is False
+        res = await runner._SafeResolver(FakeInner(allowed)).resolve("device.local", 8123)
+        assert res[0]["host"] == allowed
+
+
+async def test_stop_sentinel_gracefully_stops_runner_and_cli_stop(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HVAC_DATA", str(tmp_path))
+    monkeypatch.setattr(runner, "_JOBS", {})
+    monkeypatch.setattr(runner, "STOP_CHECK_S", 0.05)
+    started = asyncio.Event()
+
+    async def fake_builtin(ctx):
+        started.set()
+        await ctx.stop.wait()
+
+    monkeypatch.setattr(runner, "_builtin_jobs", lambda: {"fake": fake_builtin})
+    assert cli.main(["stop"]) == 0
+    assert "not running" in capsys.readouterr().out
+
+    task = asyncio.create_task(runner.run_all(with_web=False, install_signals=False))
+    await asyncio.wait_for(started.wait(), 5)
+    (tmp_path / "hvac.stop").write_text("stop\n", encoding="ascii")
+    assert await asyncio.wait_for(task, 5) == 0
+    assert not (tmp_path / "hvac.stop").exists()
+    for h in list(logging.getLogger().handlers):
+        if getattr(h, "baseFilename", "").endswith("hvac.log"):
+            logging.getLogger().removeHandler(h)
+            h.close()

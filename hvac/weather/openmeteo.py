@@ -5,6 +5,7 @@ timestamp is the END of its interval; see `sun.add_sun_columns`.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import date, timedelta
 
@@ -67,10 +68,31 @@ _ABBREVIATIONS = (("Mt ", "Mount "), ("Mt. ", "Mount "), ("St ", "Saint "), ("St
                   ("Ft ", "Fort "), ("Ft. ", "Fort "))
 
 
+_RETRY_STATUSES = {429, 500, 502, 503, 504}
+RETRY_BACKOFF_S = 1.0
+
+
 async def _get_json(http, url: str, params: dict) -> dict:
-    async with http.get(url, params=params) as resp:
-        resp.raise_for_status()
-        return await resp.json()
+    for attempt in range(3):
+        async with http.get(url, params=params) as resp:
+            status = getattr(resp, "status", 200)
+            if status in _RETRY_STATUSES and attempt < 2:
+                delay = RETRY_BACKOFF_S * (2 ** attempt)
+                headers = getattr(resp, "headers", None) or {}
+                ra = headers.get("Retry-After") if hasattr(headers, "get") else None
+                if ra is not None:
+                    try:
+                        ra_val = float(ra)
+                        if ra_val > 30.0:
+                            resp.raise_for_status()
+                        delay = max(delay, min(ra_val, 30.0))
+                    except (TypeError, ValueError):
+                        pass
+                await asyncio.sleep(delay)
+                continue
+            resp.raise_for_status()
+            return await resp.json()
+    raise RuntimeError("unreachable")
 
 
 def to_frame(payload: dict, block: str) -> pd.DataFrame:

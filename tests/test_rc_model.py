@@ -493,3 +493,47 @@ def test_build_inputs_breaks_on_aux_power(tmp_path_factory):
     }, index=pd.date_range(start - pd.Timedelta(hours=2), end + pd.Timedelta(hours=2), freq="5min", tz="UTC"))
     x_aux = rc.build_inputs(samples, w_5m, start, end, TZ, "heat")
     assert np.isnan(x_aux.run).sum() > np.isnan(x.run).sum()
+
+
+def test_p11_quant_step_detection_segment_start_mask_and_short_break_tm(tmp_path_factory):
+    # 1. P-16 alias intact + auto-detection of 1.0 F, 0.1 F, and 0.18 F (0.1 C) sensors
+    assert rc.CI_LEVEL == rc.CI_Z
+    assert rc._detect_quant_step(np.array([67.0, 67.0, 68.0, 69.0, 68.0])) == pytest.approx(1.0)
+    assert rc._detect_quant_step(np.array([67.1, 67.2, 67.3, 67.5, 67.4])) == pytest.approx(0.1)
+    c_temps = np.array([19.5, 19.6, 19.7, 19.8, 19.9, 20.0]) * 1.8 + 32.0
+    assert rc._detect_quant_step(c_temps) == pytest.approx(0.18)
+
+    # 2. Sub-0.5 F sensors set meas_var = delta_t^2 / 12 + 0.05^2 and suppress STEP_VAR=0.02 midpoint steps
+    house, res, x = scenario(tmp_path_factory, 2, seed=9)
+    fine_samples = res.samples.copy()
+    fine_samples["indoor_temp"] = np.round(res.truth["Ti"].reindex(fine_samples.index, method="nearest").to_numpy(), 1)
+    start, end = pd.Timestamp(fine_samples.index[0]), pd.Timestamp(fine_samples.index[-1])
+    w_5m = pd.DataFrame(
+        {"temp": 35.0, "wind": 4.0, "ghi": 0.0, "wall_n": 0.0, "wall_e": 0.0, "wall_s": 0.0, "wall_w": 0.0},
+        index=pd.date_range(start - pd.Timedelta(hours=2), end + pd.Timedelta(hours=2), freq="5min", tz="UTC"),
+    )
+    x_fine = rc.build_inputs(fine_samples, w_5m, start, end, TZ, "heat")
+    assert x_fine.delta_t == pytest.approx(0.1)
+    assert x_fine.steps == []
+    prep_fine = rc._prepare(x_fine)
+    assert prep_fine.meas_var == pytest.approx((0.1 ** 2) / 12.0 + 0.05 ** 2)
+    # Segment-start initial observations are masked in prep.mask so they are not double-counted in log-likelihood
+    assert not prep_fine.mask[:, prep_fine.first].any()
+
+    # 3. Short break (<= 3 h) propagates deep thermal mass Tm instead of resetting Tm = Ti, while long break (> 3 h) resets
+    th = truth_params(house)
+    short_x = rc.slice_inputs(x, 0, 200)
+    short_x.y[:] = 68.0
+    short_x.y[105:] = 62.0   # abrupt air drop across a 30-min (6-step) break
+    short_x.run[99:105] = np.nan
+    prep_s = rc._prepare(short_x)
+    kf_s = rc._kalman(th, "2R2C_wind", prep_s)
+    ends_s = np.nonzero(prep_s.last)[0][:-1]
+    assert len(ends_s) == 1 and kf_s.transition[1, 1, ends_s[0]] > 0.5  # deep mass state propagated
+
+    long_x = rc.slice_inputs(x, 0, 200)
+    long_x.run[80:130] = np.nan  # 250-min (> 3 h) break -> full reset
+    prep_l = rc._prepare(long_x)
+    kf_l = rc._kalman(th, "2R2C_wind", prep_l)
+    ends_l = np.nonzero(prep_l.last)[0][:-1]
+    assert len(ends_l) == 1 and kf_l.transition[1, 1, ends_l[0]] == 0.0

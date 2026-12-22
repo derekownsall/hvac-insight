@@ -17,27 +17,52 @@ from collections.abc import Callable
 from dataclasses import asdict
 
 from hvac import collector, config
-from hvac.cloud.parse import Sample
+from hvac.cloud.parse import Sample, same_state
 
 log = logging.getLogger("hvac.sources")
 
 # power(circuit): the outdoor unit / heat pump, the indoor air handler, or the whole house
 CIRCUITS = ("heat_pump", "air_handler", "whole_home")
+HEARTBEAT_EVERY_S = 290  # keep <= 300 s between stored raw_event / power heartbeats (< 600 s gap cutoff)
 
 
 def store_sample(conn: sqlite3.Connection, provider: str, sample: Sample, received_at: int) -> int:
     """Raw event first, then the sample row (only if the state changed). Returns the raw event id."""
+    ts_i = int(received_at)
+    if provider != "csv" and collector.offline_since(conn) is None:
+        prev = collector._latest_sample(conn, ts_i)
+        if prev is not None and same_state(sample, prev):
+            last_raw = conn.execute(
+                "SELECT id, received_at, payload_json FROM raw_event WHERE source = 'live' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if last_raw is not None and 0 <= ts_i - int(last_raw["received_at"]) < HEARTBEAT_EVERY_S:
+                try:
+                    lp = json.loads(last_raw["payload_json"])
+                except ValueError:
+                    lp = None
+                if isinstance(lp, dict) and lp.get("provider") == provider:
+                    return int(last_raw["id"])
     payload = {"provider": provider, "sample": asdict(sample)}
-    raw_id = collector.store_raw(conn, "live", payload, received_at)
-    collector.ingest(conn, raw_id, "live", payload, received_at, "")
+    raw_id = collector.store_raw(conn, "live", payload, ts_i)
+    collector.ingest(conn, raw_id, "live", payload, ts_i, "")
     return raw_id
 
 
 def write_power(conn: sqlite3.Connection, ts: int, circuit: str, watts: float) -> None:
     if circuit not in CIRCUITS:
         raise ValueError(f"unknown circuit {circuit!r}")
+    ts_i, w_f = int(ts), float(watts)
+    prev = conn.execute(
+        "SELECT ts, watts FROM power WHERE circuit = ? ORDER BY ts DESC, rowid DESC LIMIT 1",
+        (circuit,),
+    ).fetchone()
+    if prev is not None and prev[1] is not None:
+        dt = ts_i - int(prev[0])
+        prev_w = float(prev[1])
+        if 0 <= dt < HEARTBEAT_EVERY_S and abs(w_f - prev_w) < max(10.0, 0.02 * abs(prev_w)):
+            return
     with conn:
-        conn.execute("INSERT INTO power(ts, circuit, watts) VALUES (?,?,?)", (int(ts), circuit, float(watts)))
+        conn.execute("INSERT INTO power(ts, circuit, watts) VALUES (?,?,?)", (ts_i, circuit, w_f))
 
 
 # What the power poller last made of each circuit, kept in the database so the pages can say why one gives nothing.

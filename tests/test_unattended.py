@@ -405,17 +405,28 @@ async def test_a_run_stopped_partway_is_caught_up_at_the_next_start(tmp_path, mo
 # ---- 9: log rotation, rebuild of further heat pumps --------------------------------------------------------
 @pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to rename an open file")
 def test_log_lines_survive_while_another_program_has_the_log_open(tmp_path, monkeypatch):
+    import os
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(runner, "_monotonic", lambda: clock["t"])
     monkeypatch.setattr(runner, "LOG_MAX_BYTES", 2000)
+    replace_calls = []
+    real_replace = os.replace
+    monkeypatch.setattr(runner.os, "replace", lambda a, b: (replace_calls.append(1), real_replace(a, b))[1])
     handler = runner.setup_logging(tmp_path)
     log = logging.getLogger("rot")
     try:
         for i in range(100):
             log.info("line %04d %s", i, "x" * 60)
         with open(tmp_path / "hvac.log", encoding="utf-8"):
+            before_locked = len(replace_calls)
             for i in range(100, 200):
                 log.info("line %04d %s", i, "x" * 60)
+            # Cooldown prevents retrying os.replace on every single line while locked:
+            assert len(replace_calls) - before_locked == 1
             kept = (tmp_path / "hvac.log").read_text(encoding="utf-8")
         assert all(f"line {i:04d}" in kept for i in range(100, 200))
+        clock["t"] += runner.ROLLOVER_COOLDOWN_S + 1.0
         log.info("line after %s", "x" * 60)
         assert (tmp_path / "hvac.log").stat().st_size <= 2000
         backups = "".join(p.read_text(encoding="utf-8") for p in tmp_path.glob("hvac.log.*"))

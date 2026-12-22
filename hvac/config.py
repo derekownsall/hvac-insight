@@ -41,6 +41,7 @@ DEFAULTS: dict[str, str] = {
     "lon": "",
     "elevation_m": "",
     "floor_area_sqft": "",
+    "housing_type": "site_built",       # site_built | manufactured_hud
     "location_name": "",
     "nws_station": "",
     "nws_station_name": "",
@@ -69,6 +70,8 @@ DEFAULTS: dict[str, str] = {
     "web_port": "8765",
     "web_allowed_hosts": "",            # further host names the dashboard answers to (comma separated)
     "alerts_muted": "",
+    "heartbeat_url": "",                # optional dead-man's switch URL pinged when healthy
+    "sensor_token": "",                 # optional bearer token for stateless /api/sensors/reading pushes
     "device_mac": "",
     # connections (hvac.sources); tokens are files in the data folder, never settings
     "thermostat_source": "smarthvac",   # smarthvac | home_assistant | csv

@@ -9,6 +9,10 @@
     const options = body === undefined ? {} : { method: 'POST', body: body instanceof FormData ? body : JSON.stringify(body) };
     if (body !== undefined && !(body instanceof FormData)) options.headers = { 'Content-Type': 'application/json' };
     const r = await fetch(path, options);
+    if (r.status === 401) {
+      location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search));
+      return new Promise(() => {});
+    }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : 'request failed (' + r.status + ')');
     return j;

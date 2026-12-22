@@ -45,7 +45,7 @@
         <span id="su-token-hint" class="hint"></span></label>
       <p><button type="button" id="su-find" class="btn">Find my devices</button></p>
       <label class="su-field su-need-thermostat">Thermostat <select name="ha_climate_entity" multiple size="4"></select>
-        <span class="hint">Several zone thermostats on one heat pump: hold Ctrl (or Cmd) and pick each.</span></label>
+        <span class="hint">Several zone thermostats on one heat pump: tap each one to select multiple zones.</span></label>
       <label class="su-field su-need-power">Heat pump (outdoor unit) power <select name="ha_power_heat_pump"></select></label>
       <label class="su-field su-need-power">Air handler power <select name="ha_power_air_handler"></select></label>
       <label class="su-field su-need-power">Whole home power <select name="ha_power_whole_home"></select></label>
@@ -110,7 +110,7 @@
   <p><button type="button" id="backup-download" class="btn">Download a backup</button></p>
   <p id="backup-msg" role="status"></p>
 </section>
-<script src="/static/setup.js"></script>
-<script src="/static/imports.js"></script>
-<script src="/static/backup.js"></script>
+<script src="/static/setup.js" defer></script>
+<script src="/static/imports.js" defer></script>
+<script src="/static/backup.js" defer></script>
 {% endblock %}

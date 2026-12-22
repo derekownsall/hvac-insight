@@ -153,3 +153,25 @@ def test_a_reading_can_be_given_a_time_but_not_one_in_the_future(client, conn):
     assert client.post("/api/sensors/reading", json=body | {"time": earlier}).status_code == 200
     assert client.post("/api/sensors/reading", json=body | {"time": (NOW + timedelta(days=1)).isoformat()}).status_code == 422
     assert [r[0] for r in readings(conn, "den")] == [T - 300]
+
+
+async def test_poll_home_assistant_batches_states_for_3_or_more_entities_with_fallback(conn):
+    for name, ent in (("Room A", "sensor.a"), ("Room B", "sensor.b"), ("Room C", "sensor.c")):
+        rooms.add(conn, name, "inside", "home_assistant", entity=ent)
+
+    bulk_payload = [
+        {"entity_id": "sensor.a", "state": "68.0", "attributes": {"unit_of_measurement": "°F"}},
+        {"entity_id": "sensor.b", "state": "69.0", "attributes": {"unit_of_measurement": "°F"}},
+        {"entity_id": "sensor.c", "state": "70.0", "attributes": {"unit_of_measurement": "°F"}},
+    ]
+    http_bulk = FakeHTTP({f"{HA}/api/states": bulk_payload})
+    await rooms.poll_home_assistant(conn, ha.HomeAssistantClient(http_bulk, HA, TOKEN), T)
+    assert http_bulk.urls == [f"{HA}/api/states"]
+    assert readings(conn, "room_a") == [(T, 68.0, None)]
+    assert readings(conn, "room_c") == [(T, 70.0, None)]
+
+    # Fallback when /api/states is unavailable (404) in a minimal fake server
+    http_per = FakeHTTP({f"{HA}/api/states/{s['entity_id']}": s | {"state": "72.0"} for s in bulk_payload})
+    await rooms.poll_home_assistant(conn, ha.HomeAssistantClient(http_per, HA, TOKEN), T + 60)
+    assert f"{HA}/api/states/sensor.a" in http_per.urls
+    assert readings(conn, "room_a")[-1] == (T + 60, 72.0, None)

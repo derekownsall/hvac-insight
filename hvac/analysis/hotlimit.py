@@ -180,8 +180,8 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
         intervals["continuous_run_f"] = (float(lo), float(hi))
 
     ch_flags_all = coldlimit._cannot_hold_flags(hours, mode="cool")
-    ch_in_q = ch_flags_all.reindex(q.index, fill_value=False).to_numpy(dtype="float64")
-    ch_n = int((ch_in_q >= 0.5).sum())
+    ch_in_q = ch_flags_all.reindex(q.index).to_numpy(dtype="float64")
+    ch_n = int(np.sum(np.isfinite(ch_in_q) & (ch_in_q >= 0.5)))
     ch_temp_all = q["temp"].to_numpy()
     ch_res = coldlimit._logistic_limit(ch_temp_all, ch_in_q, direction="hot")
     ch_limit: float | None = None
@@ -190,7 +190,9 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
         ch_limit = ch_res[0]
         limit = ch_limit
         limit_kind = "cannot_hold"
-        ch_days = pd.DatetimeIndex(q.index).tz_convert(tz).tz_localize(None).normalize()
+        ch_ok = np.isfinite(ch_temp_all) & np.isfinite(ch_in_q)
+        ch_t_fin, ch_y_fin = ch_temp_all[ch_ok], ch_in_q[ch_ok]
+        ch_days = pd.DatetimeIndex(q.index[ch_ok]).tz_convert(tz).tz_localize(None).normalize()
         ch_day_no = ((ch_days - ch_days.min()) // pd.Timedelta(days=1)).to_numpy() // coldlimit.BOOT_BLOCK_DAYS
         ch_bc, ch_bu = pd.factorize(ch_day_no)
         ch_rows = [np.nonzero(ch_bc == k)[0] for k in range(len(ch_bu))]
@@ -198,7 +200,7 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
         for _ in range(n_boot):
             pick = rng.integers(0, len(ch_rows), len(ch_rows))
             idx = np.concatenate([ch_rows[i] for i in pick])
-            got = coldlimit._logistic_limit(ch_temp_all[idx], ch_in_q[idx], direction="hot")
+            got = coldlimit._logistic_limit(ch_t_fin[idx], ch_y_fin[idx], direction="hot")
             if got[0] is not None:
                 ch_draws.append(got[0])
         if len(ch_draws) >= 0.5 * n_boot:
@@ -450,7 +452,8 @@ def build_forecast(conn, now, tz: str = DEFAULT_TZ, hours: pd.DataFrame | None =
         model = None
     schedule = setpoint_from_history(hours, fh.index, current=float(row["cool_sp"]))
     ti = float(row["indoor_temp"]) - fit.params["c_off"]
-    return forecast(fit, model, fh, (ti, ti), schedule, start=now, tz=tz), None
+    x0 = coldlimit._initial_rc_state(conn, fit, now, tz, "cool", ti)
+    return forecast(fit, model, fh, x0, schedule, start=now, tz=tz), None
 
 
 # ---------------------------------------------------------------------------------- the keep-up outlook (alert)

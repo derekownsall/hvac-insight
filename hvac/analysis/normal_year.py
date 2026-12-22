@@ -55,7 +55,7 @@ import pandas as pd
 
 from hvac.analysis import changepoint, rc_model as rc
 from hvac.analysis.humidity import moisture_gkg
-from hvac.analysis.stats import AnalysisResult, interval
+from hvac.analysis.stats import AnalysisResult, bootstrap_interval, interval
 from hvac.weather.typical_year import load_typical_year
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -106,6 +106,10 @@ def typical_days(typical: pd.DataFrame, tz: str) -> pd.DataFrame:
         out[f"wall_{w}_kwh"] = agg(f"wall_{w}", "sum", 1 / 1000)
     out["out_w"] = pd.Series(_outdoor_moisture(typical), index=typical.index).groupby(dates).mean()
     out.index.name = "date"
+    if "temp" in typical.columns and len(typical):
+        t_series = pd.to_numeric(typical["temp"], errors="coerce")
+        by_day = {d: s.dropna().to_numpy(dtype="float64") for d, s in t_series.groupby(dates)}
+        out.attrs["hourly_temps"] = [by_day.get(d, np.empty(0, dtype="float64")) for d in out.index]
     return out
 
 
@@ -174,12 +178,35 @@ def _early_note(result: AnalysisResult, what: str) -> str:
 
 
 def _season_minutes(days: pd.DataFrame, values: dict, details: dict, kind: str) -> tuple[np.ndarray, np.ndarray]:
-    """(predicted minutes per day clipped at 0, in-season mask) for one coefficient set."""
+    """(predicted minutes per day clipped at 0, in-season mask) for one coefficient set.
+    Uses hourly degree-hours from ``days.attrs['hourly_temps']`` when available for Jensen-safe parity."""
     model = AnalysisResult(kind=kind, ok=True, values=values, details=details)
     frame = _cap_covariates(days.assign(setpoint_mean=float(details.get("setpoint_ref") or 0.0)), details)
     pred = changepoint.predict(model, frame).to_numpy(dtype="float64")
     out = days["out_mean"].to_numpy(dtype="float64")
     tb = _effective_tb(values, details, kind)
+    is_2p = (details or {}).get("model_form") == "2P" or values.get("balance_point") is None
+    hourly_temps = days.attrs.get("hourly_temps")
+    if not is_2p and hourly_temps is not None and len(hourly_temps) == len(days):
+        sign = 1.0 if kind == "cp_heat" else -1.0
+        dd_daily = np.maximum(0.0, sign * (tb - out))
+        dd_hr = np.array(
+            [float(np.mean(np.maximum(0.0, sign * (tb - th)))) if len(th) else dd_daily[i]
+             for i, th in enumerate(hourly_temps)],
+            dtype="float64",
+        )
+        delta_dd = dd_hr - dd_daily
+        slope_key = changepoint._SLOPE_KEY[kind]
+        slope = float(values.get(slope_key) or 0.0)
+        adj = slope * delta_dd
+        terms = list((details or {}).get("terms") or ())
+        if "wind" in terms and values.get("wind_coef") is not None:
+            wind_ref = float((details or {}).get("wind_ref") or 0.0)
+            w_arr = pd.to_numeric(frame["wind_mean"], errors="coerce").to_numpy(dtype="float64") - wind_ref
+            adj = adj + float(values["wind_coef"]) * w_arr * delta_dd / 24.0
+        # When balance_point_observed is False, changepoint.predict clamped dd_daily <= 0 to 0.0;
+        # keep weather-only adjustments off on out_mean >= tb (or <= tb) out-of-season days.
+        pred = pred + adj
     season = out < tb if kind == "cp_heat" else out > tb
     return pred, season
 
@@ -238,8 +265,9 @@ def _model_hours(days: pd.DataFrame, result: AnalysisResult, kind: str) -> tuple
     info["bootstrap_n"] = expected
     if draws and len(draws) >= MIN_DRAW_SHARE * expected:
         hs = [_total_hours(days, d, result.details, kind)[0] for d in draws]
+        blocks = int((result.details or {}).get("bootstrap_blocks") or 0)
         try:
-            band = interval(hs, changepoint.CI_LEVEL)
+            band = bootstrap_interval(hs, hours, blocks, changepoint.CI_LEVEL) if blocks >= 2 else interval(hs, changepoint.CI_LEVEL)
         except ValueError:
             band = None
     elif draws:
@@ -437,15 +465,46 @@ def rate(
     )
 
 
+def _fallback_stored_cp(inp: EngineInput, kind: str) -> AnalysisResult | None:
+    """Most recent stored full ``cp_heat`` / ``cp_cool`` whose window started at or after ``inp.baseline_start``."""
+    from hvac.analysis import engine
+    from hvac.analysis.frames import as_utc_ts
+
+    if engine.unseen_refusal(inp.conn, kind) is not None:
+        return None
+    base_ts = as_utc_ts(inp.baseline_start)
+    end_ts = as_utc_ts(inp.end)
+    for ws, we, res in reversed(engine.history(inp.conn, kind)):
+        if pd.isna(ws) or pd.isna(we):
+            continue
+        if ws >= base_ts and we <= end_ts and _usable_model(res):
+            return res
+    latest_w = engine.latest_window(inp.conn, kind)
+    if latest_w is not None:
+        ws, we, res = latest_w
+        if (pd.isna(ws) or ws >= base_ts) and (pd.isna(we) or we <= end_ts) and _usable_model(res):
+            return res
+    return None
+
+
 def normal_year(inp: EngineInput) -> AnalysisResult:
-    """Engine analysis (kind ``normal_year``): fit the heating and cooling baselines on the window, rate them on
-    the stored typical year and, when a thermal model exists, simulate it through the same year."""
+    """Engine analysis (kind ``normal_year``): fit the heating and cooling baselines on the window (falling back to
+    stored full seasonal baselines after the latest config change when out of season), rate them on the stored typical
+    year and, when a thermal model exists, simulate it through the same year."""
     tz = inp.settings.get("tz") or "America/New_York"
     typical = load_typical_year(inp.conn)
     if len(typical) == 0:
         return AnalysisResult.refuse(KIND, "there is no typical weather year yet; run `python -m hvac weather normals` to build it")
     heat = changepoint.fit_heating(inp.days, hours=inp.hours, tz=tz)
+    if not _usable_model(heat):
+        stored_heat = _fallback_stored_cp(inp, "cp_heat")
+        if stored_heat is not None:
+            heat = stored_heat
     cool = changepoint.fit_cooling(inp.days, hours=inp.hours, tz=tz)
+    if not _usable_model(cool):
+        stored_cool = _fallback_stored_cp(inp, "cp_cool")
+        if stored_cool is not None:
+            cool = stored_cool
     if not heat.ok and not _usable_model(cool):
         return rate(heat, cool, typical, tz)   # refused: nothing to simulate
     simulated: dict[str, tuple[float | None, str | None]] = {}

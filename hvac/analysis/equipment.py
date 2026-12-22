@@ -450,18 +450,23 @@ def trend_alarms(series: pd.Series, *, baseline: int = BASELINE_WEEKS, hazard: f
     z = (x - m) / sd
     big = min_rel_change * max(abs(m), 1e-9)
     T = len(x)
-    for c in stats.changepoints(z, threshold=threshold, hazard=hazard, lag=lag):
-        if c > T - 1 - lag:
+    seen_c: list[int] = []
+    for c_raw in stats.changepoints(z, threshold=threshold, hazard=hazard, lag=lag, standardise_input=False):
+        if c_raw > T - 1 - lag:
             continue  # too little evidence yet
-        if c == 0:
-            continue
-        before = float(x[max(0, c - baseline):c].mean())
-        shift = float(x[c:c + 2 * lag].mean() - before)
-        if abs(shift) < big or abs(shift) < PERSIST_SD * sd or not _holds((x[c:c + PERSIST_WEEKS] - before) / sd, shift):
-            continue
-        out["bocpd"].append(s.index[c])
-        out["bocpd_detected"].append(s.index[min(c + lag, T - 1)])
-        out["bocpd_direction"].append("up" if shift > 0 else "down")
+        # bocpd aggregates run lengths starting within +-3 steps of c_raw, so a sharp step can peak up to 3 points early
+        for c in range(max(1, c_raw), min(c_raw + 3, T - 1 - lag) + 1):
+            if any(abs(c - prev) <= lag for prev in seen_c):
+                break
+            before = float(x[max(0, c - baseline):c].mean())
+            shift = float(x[c:c + 2 * lag].mean() - before)
+            if abs(shift) < big or abs(shift) < PERSIST_SD * sd or not _holds((x[c:c + PERSIST_WEEKS] - before) / sd, shift):
+                continue
+            seen_c.append(c)
+            out["bocpd"].append(s.index[c])
+            out["bocpd_detected"].append(s.index[min(c + lag, T - 1)])
+            out["bocpd_direction"].append("up" if shift > 0 else "down")
+            break
     for i in _merge_close([baseline + a for a in stats.cusum(z[baseline:], k=CUSUM_K, h=CUSUM_H)], CUSUM_MERGE):
         recent = z[max(0, i - 2):i + 1].mean()
         if abs(recent) < MIN_SD_CHANGE or abs(recent) * sd < big:
@@ -626,7 +631,68 @@ def _cool_band_of(value: float) -> str | None:
     return next((label for label, lo, hi in COOL_BANDS if lo <= value < hi), None)
 
 
-def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict, *, mode: str = "heat") -> dict:
+PART_LOAD_DUTY_BAND = (0.20, 0.80)
+MIN_PART_LOAD_HOURS = 5
+
+
+def _active_cycling_rate(
+    starts_s: np.ndarray,
+    ends_s: np.ndarray,
+    mode: str,
+    hours: pd.DataFrame | None = None,
+) -> float | None:
+    """Starts per clock hour over part-load hours (20-80% duty), falling back to starts per active hour (duty > 0)."""
+    if len(starts_s) == 0:
+        return None
+    start_hours_s = (np.floor(starts_s / 3600.0) * 3600.0).astype("int64")
+    if hours is not None and len(hours) > 0 and "run_frac" in hours.columns:
+        h = hours
+        if "mode_name" in h.columns:
+            h = h[h["mode_name"] == mode]
+        rf = pd.to_numeric(h["run_frac"], errors="coerce")
+        h_valid = h[rf.notna()]
+        rf_valid = rf[rf.notna()].to_numpy(dtype="float64")
+        if len(h_valid) > 0:
+            h_sec = (np.floor(secs(h_valid.index) / 3600.0) * 3600.0).astype("int64")
+            in_band = (rf_valid >= PART_LOAD_DUTY_BAND[0]) & (rf_valid <= PART_LOAD_DUTY_BAND[1])
+            if int(in_band.sum()) >= MIN_PART_LOAD_HOURS:
+                band_set = set(h_sec[in_band].tolist())
+                n_starts = sum(1 for sh in start_hours_s.tolist() if sh in band_set)
+                return float(n_starts / len(band_set))
+            act = rf_valid > 0
+            if int(act.sum()) > 0:
+                act_set = set(h_sec[act].tolist())
+                n_starts = sum(1 for sh in start_hours_s.tolist() if sh in act_set)
+                return float(n_starts / len(act_set))
+
+    # Fallback when hourly grid is not supplied: compute per-clock-hour duty directly from cycle intervals.
+    hour_run_s: dict[int, float] = {}
+    for a_i, b_i in zip(starts_s, ends_s):
+        if not (math.isfinite(a_i) and math.isfinite(b_i)) or b_i <= a_i:
+            continue
+        h0 = int(math.floor(a_i / 3600.0)) * 3600
+        h1 = int(math.floor((b_i - 1e-9) / 3600.0)) * 3600
+        for hs in range(h0, h1 + 3600, 3600):
+            ov = min(b_i, hs + 3600.0) - max(a_i, float(hs))
+            if ov > 0:
+                hour_run_s[hs] = hour_run_s.get(hs, 0.0) + ov
+    if not hour_run_s:
+        return None
+    band_hours = {hs for hs, rs in hour_run_s.items() if PART_LOAD_DUTY_BAND[0] <= rs / 3600.0 <= PART_LOAD_DUTY_BAND[1]}
+    if len(band_hours) >= MIN_PART_LOAD_HOURS:
+        n_starts = sum(1 for sh in start_hours_s.tolist() if sh in band_hours)
+        return float(n_starts / len(band_hours))
+    return float(len(starts_s) / len(hour_run_s))
+
+
+def cycle_health(
+    cycles: pd.DataFrame,
+    weather: pd.DataFrame,
+    thresholds: dict,
+    *,
+    mode: str = "heat",
+    hours: pd.DataFrame | None = None,
+) -> dict:
     """Short cycling and over-long runs among the complete heating cycles (``mode="cool"``: cooling cycles, where a long
     mild run is one with the outdoor temperature *below* ``mild_f``, 80 by default, and the bands are summer ones).
 
@@ -649,7 +715,7 @@ def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict, 
     threshold = max(VERY_SHORT_MIN, float(min_on) + 1.0) if min_on else short_min
     empty = {
         "cycles": 0, "days": 0, "short_cycles": 0, "short_per_day": None, "short_by_day": {}, "short_threshold_min": threshold,
-        "cycles_per_hour": None, "short_off_count": 0,
+        "cycles_per_hour": None, "cycles_per_active_hour": None, "cycles_per_run_hour": None, "short_off_count": 0,
         "run_length_p10_min": None, "run_length_p50_min": None, "run_length_p90_min": None,
         "share_under_10min": None,
         "long_mild_runs": 0, "long_mild": [],
@@ -671,6 +737,9 @@ def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict, 
     by_day = pd.Series(is_short.astype(int), index=day).groupby(level=0).sum()
     span_h = float((np.nanmax(b) - np.nanmin(a)) / 3600.0) if len(a) and np.isfinite(a).any() and np.isfinite(b).any() else 0.0
     cycles_per_hour = float(len(done) / span_h) if span_h > 0 else None
+    mean_cycle_m = float(np.nanmean(minutes)) if len(minutes) and np.isfinite(minutes).any() else 0.0
+    cycles_per_run_hour = float(60.0 / mean_cycle_m) if mean_cycle_m > 0 else None
+    cycles_per_active_hour = _active_cycling_rate(a, b, mode, hours=hours)
     if "off_before_s" in done.columns:
         off_s = pd.to_numeric(done["off_before_s"], errors="coerce").to_numpy(dtype="float64")
         short_off_count = int(np.sum(np.isfinite(off_s) & (off_s >= 0) & (off_s < SHORT_OFF_S)))
@@ -701,6 +770,8 @@ def cycle_health(cycles: pd.DataFrame, weather: pd.DataFrame, thresholds: dict, 
         "short_per_day": float(is_short.sum() / len(by_day)), "short_by_day": {d.date().isoformat(): int(n) for d, n in by_day.items()},
         "short_threshold_min": threshold,
         "cycles_per_hour": cycles_per_hour,
+        "cycles_per_active_hour": cycles_per_active_hour,
+        "cycles_per_run_hour": cycles_per_run_hour,
         "short_off_count": short_off_count,
         "run_length_p10_min": p10, "run_length_p50_min": p50, "run_length_p90_min": p90,
         "share_under_10min": share_under_10,
@@ -866,15 +937,20 @@ def _cooling(inp: EngineInput, end: pd.Timestamp, tz: str, min_on: float | None)
         alarms += _alarm_rows("cool_recovery", ra, pd.Timedelta(days=7), _iso)
 
     thresholds = {"tz": tz, "compressor_min_on_min": min_on}
-    health = cycle_health(inp.cycles, inp.weather_1h, thresholds, mode="cool")
+    health = cycle_health(inp.cycles, inp.weather_1h, thresholds, mode="cool", hours=inp.hours)
     if health["cycles"] == 0:
         refusals["cool_cycles"] = "no complete cooling cycles in the window yet"
     elif health["days"] < MIN_CYCLE_DAYS:
         refusals["cool_cycles"] = (f"only {health['days']} day(s) with complete cooling cycles in the window; "
                                    f"at least {MIN_CYCLE_DAYS} are needed before cycling can be judged")
-        health = cycle_health(inp.cycles.iloc[0:0], inp.weather_1h, thresholds, mode="cool")
+        health = cycle_health(inp.cycles.iloc[0:0], inp.weather_1h, thresholds, mode="cool", hours=inp.hours)
     else:
-        values.update(cool_short_cycles_per_day=health["short_per_day"], cool_long_mild_runs=float(health["long_mild_runs"]))
+        values.update(
+            cool_short_cycles_per_day=health["short_per_day"],
+            cool_cycles_per_active_hour=health["cycles_per_active_hour"],
+            cool_cycles_per_run_hour=health["cycles_per_run_hour"],
+            cool_long_mild_runs=float(health["long_mild_runs"]),
+        )
 
     weeks = len(rec)
     details = {
@@ -961,7 +1037,7 @@ def equipment(inp: EngineInput) -> AnalysisResult:
     # cycles
     cyc = inp.cycles
     thresholds = {"tz": tz, "compressor_min_on_min": compressor_min_on_minutes(inp.conn)}
-    health = cycle_health(cyc, inp.weather_1h, thresholds)
+    health = cycle_health(cyc, inp.weather_1h, thresholds, hours=inp.hours)
     defrost: dict = {
         "cycles": 0, "heating_cycles": 0, "share_pct": None, "recent": [],
         "defrost_possible": False, "confidence": "low", "method": "mid_run_dip_coil_gate",
@@ -974,7 +1050,7 @@ def equipment(inp: EngineInput) -> AnalysisResult:
     elif health["days"] < MIN_CYCLE_DAYS:
         refusals["cycles"] = (f"only {health['days']} day(s) with complete heating cycles in the window; "
                               f"at least {MIN_CYCLE_DAYS} are needed before cycling can be judged")
-        health = cycle_health(cyc.iloc[0:0], inp.weather_1h, thresholds)
+        health = cycle_health(cyc.iloc[0:0], inp.weather_1h, thresholds, hours=inp.hours)
     else:
         flags = defrost_flags(cyc, inp.samples, inp.weather_1h)
         heat = (cyc["mode"] == "heat") & cyc["complete"].astype(bool)
@@ -990,6 +1066,8 @@ def equipment(inp: EngineInput) -> AnalysisResult:
         values.update(
             short_cycles_per_day=health["short_per_day"],
             cycles_per_hour=health["cycles_per_hour"],
+            cycles_per_active_hour=health["cycles_per_active_hour"],
+            cycles_per_run_hour=health["cycles_per_run_hour"],
             share_under_10min=health["share_under_10min"],
             long_mild_runs=float(health["long_mild_runs"]),
             defrost_cycles=float(n_flag),

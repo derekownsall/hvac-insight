@@ -546,6 +546,10 @@ def _run_nightly_locked(
         _set_flag(conn, UNFINISHED_KEY, False)
         if rebuild_pending and info["error"] is None:
             _set_flag(conn, REBUILD_PENDING_KEY, False)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        log.debug("WAL checkpoint after nightly analysis skipped", exc_info=True)
     log.info("analysis run finished: %s", ", ".join(f"{k}={'ok' if r.ok else 'refused'}" for k, r in out.items()))
     return out
 
@@ -624,12 +628,20 @@ async def analysis_job(ctx) -> None:
         await _safe_run(ctx)
     while not ctx.stop.is_set():
         _, tz = await asyncio.to_thread(_prepare, ctx.conn_factory)  # a changed time zone moves the schedule
-        wait = seconds_until_next_run(datetime.now(timezone.utc), tz)
-        try:
-            await asyncio.wait_for(ctx.stop.wait(), wait)
+        now_utc = datetime.now(timezone.utc)
+        wait = seconds_until_next_run(now_utc, tz)
+        target_utc = now_utc + timedelta(seconds=wait)
+        while not ctx.stop.is_set():
+            rem = (target_utc - datetime.now(timezone.utc)).total_seconds()
+            if rem <= 0:
+                break
+            try:
+                await asyncio.wait_for(ctx.stop.wait(), min(rem, 60.0))
+                return
+            except TimeoutError:
+                pass
+        if ctx.stop.is_set():
             return
-        except TimeoutError:
-            pass
         await _safe_run(ctx)
 
 

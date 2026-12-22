@@ -555,3 +555,20 @@ def test_a_picked_building_comes_from_the_main_openstreetmap_api_when_overpass_i
     assert area["buildings"][0]["id"] == 900
     assert [q.url.path for q in services.requests if q.url.host == "api.openstreetmap.org"] == [
         "/api/0.6/way/900/full.json", "/api/0.6/map.json"]
+
+
+def test_p5_save_location_clears_auto_discovered_station_on_move(conn):
+    house.save_location(conn, 38.45, -84.95)
+    config.set_setting(conn, "nws_station", "KLEX")
+    config.set_setting(conn, "nws_station_name", "Lexington Blue Grass Airport")
+    # Small move (<= 0.02 deg) keeps station
+    house.save_location(conn, 38.455, -84.955)
+    assert config.get_setting(conn, "nws_station") == "KLEX"
+    # Moving > 0.02 deg clears auto-discovered station so WeatherJobs re-discovers nearest airport
+    house.save_location(conn, 39.10, -84.51)
+    assert config.get_setting(conn, "nws_station") == ""
+    assert config.get_setting(conn, "nws_station_name") == ""
+    # Manual station (without auto-set nws_station_name) is preserved
+    config.set_setting(conn, "nws_station", "KCVG")
+    house.save_location(conn, 40.00, -83.00)
+    assert config.get_setting(conn, "nws_station") == "KCVG"

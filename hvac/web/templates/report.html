@@ -2,12 +2,30 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#F2F5F9" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#06090F" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
   <title>House &amp; Heat-Pump Report · HVAC Insight</title>
+  <script src="/static/report.js"></script>
   <style>
     :root {
-      --ink: #0f172a; --ink-2: #475569; --border: #cbd5e1; --bg: #f8fafc; --card: #ffffff;
-      --ok: #15803d; --caution: #b45309; --problem: #b91c1c; --action: #1d4ed8;
+      --ink: #0f172a; --ink-2: #475569; --border: #cbd5e1; --bg: #f2f5f9; --card: #ffffff; --kpi-bg: #f8fafc;
+      --ok: #166534; --ok-bg: #f0fdf4; --ok-border: #bbf7d0;
+      --caution: #92400e; --caution-bg: #fffbeb; --caution-border: #fde68a;
+      --problem: #b91c1c; --problem-bg: #fef2f2; --problem-border: #fecaca;
+      --action: #005bb5; --action-fill: #005bb5;
+      color-scheme: light;
+    }
+    @media screen and (prefers-color-scheme: dark) {
+      :root {
+        --ink: #f1f5f9; --ink-2: #94a3b8; --border: rgba(255, 255, 255, .14); --bg: #06090f; --card: #0f1622; --kpi-bg: #141d2c;
+        --ok: #34d399; --ok-bg: rgba(52, 211, 153, .13); --ok-border: rgba(52, 211, 153, .35);
+        --caution: #fbbf24; --caution-bg: rgba(251, 191, 36, .13); --caution-border: rgba(251, 191, 36, .35);
+        --problem: #f87171; --problem-bg: rgba(248, 113, 113, .13); --problem-border: rgba(248, 113, 113, .35);
+        --action: #60a5fa; --action-fill: #2563eb;
+        color-scheme: dark;
+      }
     }
     * { box-sizing: border-box; }
     body {
@@ -18,53 +36,83 @@
     .sheet {
       max-width: 860px; margin: 0 auto; background: var(--card);
       border: 1px solid var(--border); border-radius: 12px; padding: 24px 28px;
-      box-shadow: 0 4px 24px rgba(15, 23, 42, .06);
+      box-shadow: 0 4px 24px rgba(15, 23, 42, .12);
     }
     .toolbar {
-      max-width: 860px; margin: 0 auto 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      max-width: 860px; margin: 0 auto 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
     }
-    .toolbar a { color: var(--action); text-decoration: none; font-weight: 600; }
-    .toolbar button {
-      appearance: none; border: 0; border-radius: 8px; background: var(--action); color: #fff;
-      font: inherit; font-weight: 600; padding: 8px 16px; cursor: pointer;
+    .toolbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .toolbar a { color: var(--action); text-decoration: none; font-weight: 600; min-height: 36px; display: inline-flex; align-items: center; }
+    .toolbar > button, .toolbar-actions > button {
+      appearance: none; border: 0; border-radius: 8px; background: var(--action-fill); color: #fff;
+      font: inherit; font-weight: 600; padding: 8px 16px; min-height: 36px; cursor: pointer;
     }
+    .explain-toggle {
+      display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 999px;
+      background: var(--kpi-bg); padding: 2px; gap: 2px;
+    }
+    .explain-toggle button {
+      appearance: none; border: 0; background: transparent; color: var(--ink-2);
+      font: inherit; font-size: 12px; font-weight: 600; padding: 5px 12px; min-height: 30px; border-radius: 999px; cursor: pointer;
+    }
+    .explain-toggle button[aria-pressed="true"] {
+      background: var(--action-fill); color: #fff;
+    }
+    .g-tech { display: none; }
+    html[data-explain="tech"] .g-plain { display: none; }
+    html[data-explain="tech"] .g-tech { display: inline; }
     .head { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid var(--ink); padding-bottom: 10px; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
     .head h1 { margin: 0; font-size: 20px; letter-spacing: -.02em; }
     .head .meta { color: var(--ink-2); font-size: 12px; text-align: right; }
     .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
-    .kpi { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: #f8fafc; }
+    .kpi { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--kpi-bg); }
     .kpi .k { font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-2); font-weight: 700; }
     .kpi .v { font-size: 19px; font-weight: 700; margin: 2px 0; font-variant-numeric: tabular-nums; }
     .kpi .s { font-size: 11px; color: var(--ink-2); }
     h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--ink-2); margin: 16px 0 8px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
     .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; }
-    .tile { border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; }
+    .tile { border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; background: var(--card); }
     .tile-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 2px; }
     .tile-title { font-weight: 700; font-size: 12px; }
-    .badge { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); }
-    .badge-ok { color: var(--ok); border-color: #bbf7d0; background: #f0fdf4; }
-    .badge-caution { color: var(--caution); border-color: #fde68a; background: #fffbeb; }
-    .badge-problem { color: var(--problem); border-color: #fecaca; background: #fef2f2; }
+    .badge { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
+    .badge-ok { color: var(--ok); border-color: var(--ok-border); background: var(--ok-bg); }
+    .badge-caution { color: var(--caution); border-color: var(--caution-border); background: var(--caution-bg); }
+    .badge-problem { color: var(--problem); border-color: var(--problem-border); background: var(--problem-bg); }
     .tile p { margin: 0; font-size: 11.5px; color: var(--ink-2); }
+    .table-wrap { overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
-    th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); }
+    th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
     th { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--ink-2); }
     .risk-problem { color: var(--problem); font-weight: 700; }
     .risk-caution { color: var(--caution); font-weight: 700; }
     .risk-ok { color: var(--ok); }
-    .advisor { margin-top: 8px; padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border); border-left: 3px solid var(--action); background: #f8fafc; font-size: 12px; }
+    .advisor { margin-top: 8px; padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border); border-left: 3px solid var(--action); background: var(--kpi-bg); font-size: 12px; }
     .advisor strong { display: block; margin-bottom: 2px; }
     .notes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 16px; font-size: 11.5px; color: var(--ink-2); margin-top: 6px; }
     .notes strong { color: var(--ink); }
     @media (max-width: 680px) {
-      .kpis, .grid, .notes { grid-template-columns: 1fr; }
+      .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid, .notes { grid-template-columns: 1fr; }
+      .head .meta { text-align: left; }
       body { padding: 10px; }
       .sheet { padding: 16px; }
     }
+    @media (max-width: 359px) {
+      .kpis { grid-template-columns: 1fr; }
+    }
     @media print {
-      body { background: #fff; padding: 0; }
+      :root {
+        --ink: #0f172a; --ink-2: #475569; --border: #cbd5e1; --bg: #ffffff; --card: #ffffff; --kpi-bg: #f8fafc;
+        --ok: #166534; --ok-bg: #f0fdf4; --ok-border: #bbf7d0;
+        --caution: #92400e; --caution-bg: #fffbeb; --caution-border: #fde68a;
+        --problem: #b91c1c; --problem-bg: #fef2f2; --problem-border: #fecaca;
+        --action: #005bb5;
+        color-scheme: light;
+      }
+      body { background: #fff !important; color: #0f172a !important; padding: 0; }
       .toolbar { display: none !important; }
-      .sheet { box-shadow: none; border: 0; padding: 0; max-width: none; }
+      .sheet { box-shadow: none; border: 0; padding: 0; max-width: none; background: #fff !important; }
+      .table-wrap { overflow: visible; }
       @page { margin: 0.45in; }
     }
   </style>
@@ -72,7 +120,13 @@
 <body>
   <div class="toolbar">
     <a href="/">&larr; Back to Now</a>
-    <button type="button" id="report-print">Print / Save PDF</button>
+    <div class="toolbar-actions">
+      <div class="explain-toggle" role="group" aria-label="Explanation detail">
+        <button type="button" data-explain-set="plain" aria-pressed="true">Plain</button>
+        <button type="button" data-explain-set="tech" aria-pressed="false">Technical</button>
+      </div>
+      <button type="button" id="report-print">Print / Save PDF</button>
+    </div>
   </div>
 
   <main class="sheet">
@@ -112,15 +166,15 @@
     </section>
 
     {% if r.scorecard %}
-    <h2>House &amp; Equipment Scorecard (ENERGY STAR · ACCA Manual S · IECC)</h2>
+    <h2>House &amp; Equipment Scorecard (ENERGY STAR · ACCA Manual S · IECC / HUD)</h2>
     <div class="grid">
       {% for it in r.scorecard %}
       <div class="tile">
         <div class="tile-top">
           <span class="tile-title">{{ it.title }}</span>
-          <span class="badge badge-{{ it.status }}">{{ it.label_plain }}</span>
+          <span class="badge badge-{{ it.status }}"><span class="g-plain">{{ it.label_plain }}</span><span class="g-tech">{{ it.label_tech }}</span></span>
         </div>
-        <p>{{ it.detail_plain }}</p>
+        <p><span class="g-plain">{{ it.detail_plain }}</span><span class="g-tech">{{ it.detail_tech }}</span></p>
       </div>
       {% endfor %}
     </div>
@@ -128,27 +182,30 @@
 
     {% if r.forecast.ok %}
     <h2>7-Day Heating &amp; Cost Outlook{% if r.forecast.total_heat_h is not none %} ({{ "%.0f"|format(r.forecast.total_heat_h) }} h{% if r.forecast.total_cost is not none %} · ~${{ "%.2f"|format(r.forecast.total_cost) }}{% endif %}){% endif %}</h2>
-    <table>
-      <thead>
-        <tr><th>Day</th><th>Date</th><th>High / Low</th><th>Est. Heating</th><th>Est. Cost</th><th>Cold-Snap Status</th></tr>
-      </thead>
-      <tbody>
-        {% for d in r.forecast.days %}
-        <tr>
-          <td><strong>{{ d.label }}</strong></td>
-          <td>{{ d.date }}</td>
-          <td>{{ "%.0f"|format(d.high_f) }}° / {{ "%.0f"|format(d.low_f) }}°F</td>
-          <td>{% if d.heat_h is not none %}{{ "%.1f"|format(d.heat_h) }} h{% else %}&mdash;{% endif %}</td>
-          <td>{% if d.est_cost is not none %}${{ "%.2f"|format(d.est_cost) }}{% else %}&mdash;{% endif %}</td>
-          <td class="risk-{{ d.risk }}">{% if d.risk == 'problem' %}Below cold limit{% elif d.risk == 'caution' %}Near cold limit{% else %}Normal{% endif %}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Day</th><th>Date</th><th>High / Low</th><th>Est. Heating</th><th>Est. Cost</th><th>Cold-Snap Status</th></tr>
+        </thead>
+        <tbody>
+          {% for d in r.forecast.days %}
+          <tr>
+            <td><strong>{{ d.label }}</strong></td>
+            <td>{{ d.date }}</td>
+            <td>{{ "%.0f"|format(d.high_f) }}° / {{ "%.0f"|format(d.low_f) }}°F</td>
+            <td>{% if d.heat_h is not none %}{{ "%.1f"|format(d.heat_h) }} h{% else %}&mdash;{% endif %}</td>
+            <td>{% if d.est_cost is not none %}${{ "%.2f"|format(d.est_cost) }}{% else %}&mdash;{% endif %}</td>
+            <td class="risk-{{ d.risk }}">{% if d.risk == 'problem' %}Below cold limit{% elif d.risk == 'caution' %}Near cold limit{% else %}Normal{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
     {% if r.advisor %}
     <div class="advisor">
       <strong>{{ r.advisor.headline }}</strong>
-      {{ r.advisor.plain }}
+      <span class="g-plain">{{ r.advisor.plain }}</span>
+      <span class="g-tech">{{ r.advisor.tech }}</span>
     </div>
     {% endif %}
     {% endif %}
@@ -163,6 +220,5 @@
       {% if r.meta.data_span %}<div><strong>Recorded span:</strong> {{ r.meta.data_span }}</div>{% endif %}
     </div>
   </main>
-  <script src="/static/report.js"></script>
 </body>
 </html>

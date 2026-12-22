@@ -211,3 +211,26 @@ def test_usage_beside_heating_hours(client, path):
                        "kwh_per_day": pytest.approx(1210 / 31), "heating_hours": 6.0, "data_days": 2,
                        "heating_hours_per_day": 3.0}
     assert rows[1]["data_days"] == 0 and rows[1]["heating_hours"] is None
+
+
+def test_smarthub_csv_over_1_2mb_succeeds_and_rejects_binary(client):
+    from datetime import timedelta
+
+    # Build a >1.25 MB SmartHub daily usage CSV export (previously rejected at 1 MB by _Guard with 413)
+    header = "Meter,Service Location,Date,Usage (kWh),Notes\n"
+    pad = "SmartHub Meter Export Row - Standard Residential Tariff Schedule A" * 38
+    base_day = date(2025, 1, 1)
+    lines = [header]
+    for i in range(520):
+        d = (base_day + timedelta(days=i)).isoformat()
+        lines.append(f"100200,{pad},{d},{28.5 + (i % 15):.2f},Verified\n")
+    payload = "".join(lines).encode("utf-8")
+    assert len(payload) > 1_250_000
+
+    r = client.post("/api/bills/smarthub", content=payload, headers={"Content-Type": "text/csv"})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["granularity"] == "daily" and j["days"] == 520 and j["total_kwh"] > 10_000
+
+    bad = client.post("/api/bills/smarthub", content=b"Date,kWh\x00\x00binary\n2026-01-01,10\n", headers={"Content-Type": "text/csv"})
+    assert bad.status_code == 422 and "binary" in bad.json()["detail"].lower()

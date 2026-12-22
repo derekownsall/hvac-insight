@@ -20,6 +20,11 @@
 <section id="house-pick">
   <h2 class="ask">Which building is yours, and which side is the front?</h2>
   <div id="house-walls-answer" class="answer"></div>
+  <div id="house-plan-zoom" class="house-row house-zoom" role="group" aria-label="Plan zoom" hidden>
+    <button id="house-zoom-in" type="button" class="btn small" aria-label="Zoom in">+</button>
+    <button id="house-zoom-out" type="button" class="btn small" aria-label="Zoom out">−</button>
+    <button id="house-zoom-reset" type="button" class="btn small">Reset</button>
+  </div>
   <div id="house-plan" class="figure house-plan" hidden></div>
   <div id="house-pick-msg" class="details" role="status"></div>
   <div id="house-fronts" class="house-fronts" hidden></div>
@@ -54,5 +59,5 @@
     <p>While the sun is behind the hills the walls get only daylight from the sky, no direct sun. The curves are the sun's path on the shortest day, the equinox and the longest day. Times are in {{ tz }}.</p>
   </div>
 </section>
-<script src="/static/house.js"></script>
+<script src="/static/house.js" defer></script>
 {% endblock %}

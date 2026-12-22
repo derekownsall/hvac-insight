@@ -19,6 +19,11 @@
   const day = iso => dayFmt.format(new Date(iso + 'T12:00:00Z'));
   const month = ym => monthFmt.format(new Date(ym + '-15T12:00:00Z'));
   const NAME = { heat_pump: 'Heat pump', air_handler: 'Air handler', whole_home: 'Whole house' };
+  const CONF_LABEL = { A: 'high confidence', B: 'good confidence', C: 'rough estimate', D: 'low confidence', insufficient: 'low confidence' };
+  const gradeOf = r => h('span', {
+    class: 'grade grade-' + r.grade,
+    title: 'How reliable this estimate is — not a grade of your house or heat pump (n = ' + r.n + ').',
+  }, h('span', { class: 'g-plain' }, CONF_LABEL[r.grade] || 'rough estimate'), h('span', { class: 'g-tech' }, r.grade === 'insufficient' ? 'fit: insufficient' : 'fit grade ' + r.grade));
   const waiting = (box, text) => box.append(h('p', { class: 'waiting' }, (/^(not enough|only)/i.test(text) ? cap(text) : 'Not enough data yet: ' + text) + '.'));
   const charts = [];
   window.addEventListener('resize', () => charts.forEach(c => c.resize()));
@@ -127,7 +132,7 @@
     if (!b || !b.ok) { waiting(box, b ? b.message : 'no power readings yet'); return; }
     const iv = b.kwh_per_dd_interval;
     box.append(h('p', { class: 'answer' }, what + ': ' + (b.early ? 'early estimate, about ' : 'about '), ...big(b.kwh_per_dd, 2, 'kWh'), ' for each °F-day'
-      + (iv ? ' (90% range ' + num(iv[0], 2) + ' to ' + num(iv[1], 2) + ')' : '') + ', from ' + b.n + ' days, grade ' + b.grade + '.'));
+      + (iv ? ' (90% range ' + num(iv[0], 2) + ' to ' + num(iv[1], 2) + ')' : '') + ', from ' + b.n + ' days, ', gradeOf(b), '.'));
     const xs = b.points.map(p => p.out_mean), lo = Math.min(...xs), hi = Math.max(...xs);
     const fit = [];
     for (let i = 0; i <= 40; i++) { const t = lo + (hi - lo) * i / 40; fit.push([t, b.base_kwh + b.kwh_per_dd * Math.max(0, cooling ? t - b.balance_point : b.balance_point - t)]); }
@@ -162,12 +167,13 @@
 
   async function main() {
     const r = await fetch('/api/power');
+    if (r.status === 401) { location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search)); return; }
     if (!r.ok) throw new Error('the power readings could not be read (HTTP ' + r.status + ')');
     const j = await r.json();
     if (!j.monitor) { window.location.reload(); return; }
     answer(j); days(j); months(j); temperature(j); expected(j); load(j); baseline(j); rising(j); idle(j);
   }
-  window.addEventListener('load', () => main().catch(err => {
+  main().catch(err => {
     $('pw-status').replaceChildren(h('p', { class: 'status-problem' }, 'This page could not load: ' + err.message + '. Reload the page to try again.'));
-  }));
+  });
 })();

@@ -374,3 +374,38 @@ def test_decision_makers_that_never_read_the_change_point_fits():
         src = inspect.getsource(module)
         for token in ('"cp_heat', "'cp_heat", '"cp_cool', "'cp_cool", "import changepoint", "changepoint.", "fit_heating", "fit_cooling"):
             assert token not in src, (module.__name__, token)
+
+
+async def test_p7_run_nightly_wal_checkpoint_and_wall_clock_sleep(tmp_path, monkeypatch):
+    path = tmp_path / "wal_check.sqlite3"
+    c = db.connect(path)
+    fill(c, 4)
+    run_nightly(c, T0 + timedelta(days=4))
+    # Confirm WAL mode works and run_nightly executes cleanly including PRAGMA wal_checkpoint(TRUNCATE)
+    assert c.execute("SELECT COUNT(*) FROM model_fit").fetchone()[0] > 0
+    c.close()
+
+    # Confirm analysis_job uses bounded <= 60 s wall-clock sleep chunks even when next run is hours away
+    waits = []
+    orig_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(fut, timeout):
+        waits.append(timeout)
+        ctx.stop.set()
+        return await orig_wait_for(fut, 0.05)
+
+    conn2 = db.connect(path)
+    now = datetime.now(timezone.utc)
+    conn2.execute(
+        "INSERT INTO model_fit(kind, window_start, window_end, params_json, cov_json, metrics_json, grade, created_at) "
+        "VALUES ('x',0,0,'{}','{}','{}','A',?)",
+        (int(now.timestamp()),),
+    )
+    conn2.commit()
+    conn2.close()
+
+    monkeypatch.setattr(engine, "seconds_until_next_run", lambda n, tz: 7200.0)
+    monkeypatch.setattr(asyncio, "wait_for", spy_wait_for)
+    ctx = make_ctx(lambda: db.connect(path))
+    await engine.analysis_job(ctx)
+    assert waits and all(w <= 60.0 for w in waits)

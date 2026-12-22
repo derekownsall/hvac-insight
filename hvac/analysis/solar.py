@@ -104,9 +104,12 @@ def _season_card(cp: AnalysisResult, days: pd.DataFrame, season: str) -> dict:
     if card["ok"]:
         y_col = changepoint._Y_COL["cp_heat" if season == "heating" else "cp_cool"]
         used = changepoint._usable(days, y_col, season)
-        mean_kwh = float(changepoint._col(used, "sun_kwh").mean()) if len(used) else float("nan")
+        sun_col = ((cp.details or {}).get("sun_col") or "sun_kwh") if isinstance(cp.details, dict) else "sun_kwh"
+        if sun_col not in used.columns:
+            sun_col = "sun_kwh"
+        mean_kwh = float(changepoint._col(used, sun_col).mean()) if len(used) else float("nan")
         card.update(sun_coef=float(coef), interval=list(cp.intervals.get("sun_coef", ())) or None, grade=cp.grade,
-                    mean_sun_kwh=mean_kwh, effect_min_per_day=float(coef) * mean_kwh)
+                    sun_col=sun_col, mean_sun_kwh=mean_kwh, effect_min_per_day=float(coef) * mean_kwh)
     return card
 
 
@@ -117,6 +120,9 @@ def solar_summary(
     front_bearing: float | None,
     cp_cool: AnalysisResult | None = None,
     rc_cool: AnalysisResult | None = None,
+    *,
+    hours: pd.DataFrame | None = None,
+    tz: str = "America/New_York",
 ) -> AnalysisResult:
     """The sun's effect on the house (kind ``solar``).
 
@@ -130,8 +136,8 @@ def solar_summary(
     ``details.walls`` (keyed n/e/s/w, aperture in degF/h per W/m2, ft2 when the model could anchor them). When
     ``rc`` pins down no wall, ``rc_cool`` (the summer fit) is used if it does;
     otherwise ``details.walls_reason`` says why. ``details.labels`` names the walls for ``front_bearing``."""
-    heat = cp if cp is not None else changepoint.fit_heating(days)
-    cool = cp_cool if cp_cool is not None else changepoint.fit_cooling(days)
+    heat = cp if cp is not None else changepoint.fit_heating(days, hours=hours, tz=tz)
+    cool = cp_cool if cp_cool is not None else changepoint.fit_cooling(days, hours=hours, tz=tz)
     seasons = {"heating": _season_card(heat, days, "heating"), "cooling": _season_card(cool, days, "cooling")}
     good = [s for s in ("heating", "cooling") if seasons[s]["ok"]]
     if not good:
@@ -175,41 +181,90 @@ def run_solar(inp) -> AnalysisResult:
     days_for_solar = inp.days.iloc[0:0] if (unseen is not None and len(inp.days) and "season" in inp.days.columns and (inp.days["season"] == "cooling").sum() == 0) else (
         inp.days[inp.days["season"] != "heating"] if (unseen is not None and "season" in inp.days.columns) else inp.days
     )
+    tz = inp.settings.get("tz") or "America/New_York"
     return solar_summary(days_for_solar, rc_heat, None, _bearing(inp.settings),
-                         rc_cool=engine.latest(inp.conn, "rc_cool"))
+                         rc_cool=engine.latest(inp.conn, "rc_cool"), hours=inp.hours, tz=tz)
 
 
-def sun_saved_min(cp: AnalysisResult | None, sun_kwh: float | None) -> float | None:
-    """Minutes of heating runtime the sun saved for ``sun_kwh`` of sun: ``-sun_coef * sun_kwh``. None when the
-    heating baseline has no (negative) sun coefficient or the sun is unknown.
+class _SunKwh(float):
+    """Horizontal GHI float (JSON-serializable) carrying per-column solar totals (e.g. ``wall_s_kwh``)."""
+
+    by_col: dict[str, float]
+
+    def __new__(cls, val: float, by_col: dict[str, float]):
+        obj = super().__new__(cls, val)
+        obj.by_col = by_col
+        return obj
+
+
+def _resolve_sun_kwh(cp: AnalysisResult, sun_kwh: float | None, wall_s_kwh: float | None = None) -> float | None:
+    if sun_kwh is None and wall_s_kwh is None:
+        return None
+    sun_col = ((cp.details or {}).get("sun_col") or "sun_kwh") if isinstance(cp.details, dict) else "sun_kwh"
+    if sun_col == "wall_s_kwh" and wall_s_kwh is not None:
+        val = wall_s_kwh
+    elif hasattr(sun_kwh, "by_col") and sun_col in sun_kwh.by_col:
+        val = sun_kwh.by_col[sun_col]
+    else:
+        val = sun_kwh
+    return float(val) if val is not None and np.isfinite(val) else None
+
+
+def sun_saved_min(cp: AnalysisResult | None, sun_kwh: float | None, *, wall_s_kwh: float | None = None) -> float | None:
+    """Minutes of heating runtime the sun saved for ``sun_kwh`` of sun: ``-sun_coef * kwh`` (using ``wall_s_kwh`` when
+    ``cp`` was fitted against south-wall irradiance and it is available). None when the heating baseline has no
+    (negative) sun coefficient or the sun is unknown.
 
     This is the same-day effect only: the daily coefficient sees the runtime a sunny day saves on that day, not the
     warmth stored in the house and released later, so it understates the sun's whole effect (pages label it so)."""
-    if cp is None or not cp.ok or sun_kwh is None or not np.isfinite(sun_kwh):
+    if cp is None or not cp.ok:
+        return None
+    eff = _resolve_sun_kwh(cp, sun_kwh, wall_s_kwh=wall_s_kwh)
+    if eff is None:
         return None
     coef = cp.values.get("sun_coef")
     if coef is None or not np.isfinite(coef) or coef >= 0:
         return None
-    return float(-coef * sun_kwh)
+    return float(-coef * eff)
 
 
-def sun_added_min(cp: AnalysisResult | None, sun_kwh: float | None) -> float | None:
+def sun_added_min(cp: AnalysisResult | None, sun_kwh: float | None, *, wall_s_kwh: float | None = None) -> float | None:
     """The summer counterpart: minutes of cooling ``sun_kwh`` of sun added. None without a positive sun coefficient."""
-    if cp is None or not cp.ok or sun_kwh is None or not np.isfinite(sun_kwh):
+    if cp is None or not cp.ok:
+        return None
+    eff = _resolve_sun_kwh(cp, sun_kwh, wall_s_kwh=wall_s_kwh)
+    if eff is None:
         return None
     coef = cp.values.get("sun_coef")
     if coef is None or not np.isfinite(coef) or coef <= 0:
         return None
-    return float(coef * sun_kwh)
+    return float(coef * eff)
 
 
 def sun_so_far_kwh(conn: sqlite3.Connection, tz: ZoneInfo, now: datetime) -> float | None:
-    """kWh/m2 of sun on the horizontal plane in the local day so far (hours that have ended), or None without weather."""
+    """kWh/m2 of sun on the horizontal plane in the local day so far (hours that have ended), or None without weather.
+    Also attaches ``.by_col`` with ``wall_s_kwh`` when south-wall irradiance is stored."""
     now = as_utc_ts(now)
     a, b = local_day_bounds(now.tz_convert(tz).date(), tz)
     w = load_weather(conn, a, min(b, now))
     w = w[(w.index > a) & (w.index <= min(b, now)) & w["ghi"].notna()]  # a row labelled H describes the hour before H
-    return None if w.empty else float(w["ghi"].sum()) / 1000.0
+    if w.empty:
+        return None
+    ghi_kwh = float(w["ghi"].sum()) / 1000.0
+    by_col: dict[str, float] = {"sun_kwh": ghi_kwh}
+    if "wall_s" in w.columns and w["wall_s"].notna().any():
+        by_col["wall_s_kwh"] = float(w["wall_s"].dropna().sum()) / 1000.0
+    return _SunKwh(ghi_kwh, by_col)
+
+
+def sun_for_model_kwh(conn: sqlite3.Connection, tz: ZoneInfo, now: datetime, cp: AnalysisResult | None) -> float | None:
+    """kWh/m2 of sun in the local day so far on the plane ``cp`` uses (``wall_s_kwh`` or ``sun_kwh``)."""
+    got = sun_so_far_kwh(conn, tz, now)
+    if got is None:
+        return None
+    if cp is None or not cp.ok:
+        return float(got)
+    return _resolve_sun_kwh(cp, got)
 
 
 # ---------------------------------------------------------------------------------- sunny / cloudy pairs

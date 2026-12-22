@@ -278,3 +278,28 @@ def test_engine_rating_refuses_on_an_early_window(conn):
     r = ny.normal_year(make_input(conn, days=hand_days(12, seed=4)))
     assert fit_heating(hand_days(12, seed=4)).details["early"] is True
     assert not r.ok and "early estimate" in r.refusal and "21" in r.refusal
+
+
+def test_p7_diurnal_hourly_degree_hours_and_stored_cp_fallback(conn):
+    # Diurnal swing around 55 F (43..67 F) with Tb = 60 F: hourly degree-hours > daily-mean (60 - 55) = 5 HDD/day
+    flat_year = typical_frame(55.0)
+    swing_year = typical_frame(lambda h: 55.0 + 12.0 * np.sin(2 * np.pi * (h % 24) / 24.0))
+    model = hinge("cp_heat", 10.0, 60.0)
+    r_flat = ny.rate(model, None, flat_year, TZ)
+    r_swing = ny.rate(model, None, swing_year, TZ)
+    assert r_flat.ok and r_swing.ok
+    assert r_swing.values["heating_hours"] > r_flat.values["heating_hours"] + 50.0
+
+    # Cross-season fallback: summer window has 0 heating days, so normal_year reuses stored full cp_heat after baseline_start
+    store_typical_year(conn, typical_frame(45.0, wind=6.0, ghi=120.0, snow_depth=0.0), {m: 2000 for m in range(1, 13)})
+    stored_heat = fit_heating(hand_days(60, seed=2))
+    assert stored_heat.ok
+    end_ts = int(NOW.timestamp())
+    start_ts = int((NOW - pd.Timedelta(days=50)).timestamp())
+    engine._save(conn, "cp_heat", stored_heat, start_ts, end_ts - 10 * 86400, end_ts - 10 * 86400)
+    summer_only = pd.DataFrame({
+        "runtime_heat_min": 0.0, "runtime_cool_min": 180.0, "out_mean": 82.0,
+        "season": "cooling", "excluded_reason": None, "coverage_pct": 100.0,
+    }, index=pd.date_range("2027-07-01", periods=10, freq="D", name="date"))
+    res = ny.normal_year(make_input(conn, days=summer_only))
+    assert res.ok and res.values["heating_hours"] is not None and res.values["heating_hours"] > 0

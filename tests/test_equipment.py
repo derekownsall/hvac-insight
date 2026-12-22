@@ -587,3 +587,23 @@ def test_defrost_ignores_stale_idle_reading_and_short_off_count():
     assert h["short_off_count"] == 1
     assert h["run_length_p50_min"] == pytest.approx(10.0)
     assert h["run_length_p10_min"] < h["run_length_p50_min"] < h["run_length_p90_min"]
+
+
+def test_p9_p10_cycles_per_active_hour_and_bocpd_no_restandardise():
+    # Part-load duty band (20-80%): 2 cycles of 15 min each in one hour (50% duty) -> 2.0 starts/active_hr vs 4.0 starts/run_hr
+    d = "2027-01-10"
+    cyc = cycle_rows([
+        (f"{d}T01:00", f"{d}T01:15", "heat", 35.0),
+        (f"{d}T01:30", f"{d}T01:45", "heat", 35.0),
+    ])
+    out = equipment.cycle_health(cyc, weather_frame(days=1, start=d), {"tz": UTC})
+    assert out["cycles_per_active_hour"] == pytest.approx(2.0)
+    assert out["cycles_per_run_hour"] == pytest.approx(4.0)
+
+    # P-10: tiny sub-floor drift (< 1% SD_FLOOR_REL) does not trigger a BOCPD alarm because trend_alarms passes standardise_input=False
+    s_tiny = pd.Series(
+        np.concatenate([np.full(20, 10.0), np.full(20, 10.004)]) + np.random.default_rng(5).normal(0, 0.0005, 40),
+        index=pd.date_range("2027-01-04", periods=40, freq="7D", tz="UTC"),
+    )
+    alarms = equipment.trend_alarms(s_tiny)
+    assert alarms["bocpd"] == [] and alarms["cusum"] == []

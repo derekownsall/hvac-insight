@@ -102,6 +102,7 @@
 
   async function main() {
     const r = await fetch('/api/setbacks');
+    if (r.status === 401) { location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search)); return; }
     if (!r.ok) throw new Error('the setback results could not be read (HTTP ' + r.status + ')');
     const j = await r.json();
     show(j, 'heat', j.seen.heat, j.seen.cool);

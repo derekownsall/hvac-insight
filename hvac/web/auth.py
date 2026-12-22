@@ -26,7 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.datastructures import MutableHeaders
 from starlette.requests import HTTPConnection
 
-from hvac import config
+from hvac import config, db
 
 FILE_NAME = "web_auth.json"
 COOKIE = "hvac_session"
@@ -46,25 +46,54 @@ _time = time.time            # tests replace these two
 _monotonic = time.monotonic
 
 
+_CACHE_LOCK = threading.Lock()
+_LOAD_CACHE: tuple[tuple[Path, int, int], dict] | None = None
+
+
 # ---- the stored password -----------------------------------------------------------------------------
 def _path() -> Path:
     return config.data_dir() / FILE_NAME
 
 
+def _invalidate_cache() -> None:
+    global _LOAD_CACHE
+    with _CACHE_LOCK:
+        _LOAD_CACHE = None
+
+
 def load() -> dict | None:
     """What is stored: None when no password is set, an empty dict when the file is there but unusable."""
+    global _LOAD_CACHE
+    path = _path()
     try:
-        stored = json.loads(_path().read_text(encoding="utf-8"))
-        for key in ("salt", "hash", "secret"):
-            if len(bytes.fromhex(stored[key])) < 16:
-                return _BROKEN
-        if not all(isinstance(stored[key], int) for key in _SCRYPT):
-            return _BROKEN
+        st = path.stat()
     except FileNotFoundError:
+        _invalidate_cache()
+        return None
+    except OSError:
+        return _BROKEN
+    key = (path, st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        if _LOAD_CACHE is not None and _LOAD_CACHE[0] == key:
+            cached = _LOAD_CACHE[1]
+            return _BROKEN if cached is _BROKEN else dict(cached)
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        for k in ("salt", "hash", "secret"):
+            if len(bytes.fromhex(stored[k])) < 16:
+                stored = _BROKEN
+                break
+        else:
+            if not all(isinstance(stored[k], int) for k in _SCRYPT):
+                stored = _BROKEN
+    except FileNotFoundError:
+        _invalidate_cache()
         return None
     except (OSError, ValueError, KeyError, TypeError):
-        return _BROKEN
-    return stored
+        stored = _BROKEN
+    with _CACHE_LOCK:
+        _LOAD_CACHE = (key, _BROKEN if stored is _BROKEN else dict(stored))
+    return _BROKEN if stored is _BROKEN else dict(stored)
 
 
 def _digest(password: str, salt: bytes, n: int, r: int, p: int) -> bytes:
@@ -82,6 +111,7 @@ def set_password(password: str) -> None:
     with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
         json.dump(stored, f)
     os.replace(part, path)
+    _invalidate_cache()
 
 
 def remove_password() -> bool:
@@ -89,7 +119,9 @@ def remove_password() -> bool:
     try:
         _path().unlink()
     except FileNotFoundError:
+        _invalidate_cache()
         return False
+    _invalidate_cache()
     return True
 
 
@@ -128,21 +160,29 @@ class Throttle:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._seen: dict[str, tuple[int, float]] = {}   # address -> (failures, not before)
-        self.checking = threading.Lock()                 # one scrypt at a time: each takes 32 MB
+        self._seen: dict[str, tuple[int, float, float]] = {}   # address -> (failures, not before, last seen)
+        self.checking = threading.Lock()                        # one scrypt at a time: each takes 32 MB
 
     def attempt(self, who: str) -> int:
         """0 if this address may try now (and counts the try), else the seconds it has to wait."""
         with self._lock:
             now = _monotonic()
-            failures, not_before = self._seen.get(who, (0, 0.0))
+            failures, not_before, _ = self._seen.get(who, (0, 0.0, 0.0))
             if now < not_before:
                 return math.ceil(not_before - now)
             failures += 1
             wait = min(MAX_WAIT_S, 2 ** min(failures - FREE_TRIES, 10)) if failures >= FREE_TRIES else 0
             if len(self._seen) >= 1000 and who not in self._seen:
-                self._seen.pop(next(iter(self._seen)))
-            self._seen[who] = (failures, now + wait)
+                expired = [
+                    addr for addr, (_, nb, ls) in self._seen.items()
+                    if now >= nb and (now - ls) > 900.0
+                ]
+                for addr in expired:
+                    self._seen.pop(addr, None)
+                if len(self._seen) >= 1000:
+                    victim = next((addr for addr, (_, nb, _) in self._seen.items() if now >= nb), None)
+                    self._seen.pop(victim if victim is not None else next(iter(self._seen)), None)
+            self._seen[who] = (failures, now + wait, now)
             return 0
 
     def succeeded(self, who: str) -> None:
@@ -173,6 +213,20 @@ class RequireLogin:
                 await send({"type": "websocket.close", "code": 1008})
             return
         path = scope["path"]
+        if not signed_in and stored and scope["method"] == "POST" and path == "/api/sensors/reading":
+            auth_hdr = connection.headers.get("authorization", "")
+            if auth_hdr.lower().startswith("bearer "):
+                given = auth_hdr[7:].strip()
+                if given and given.isascii():
+                    app_obj = scope.get("app")
+                    ctx = getattr(getattr(app_obj, "state", None), "ctx", None)
+                    conn = ctx.conn_factory() if ctx is not None else db.connect()
+                    try:
+                        expected = config.get_setting(conn, "sensor_token").strip()
+                    finally:
+                        conn.close()
+                    if expected and expected.isascii() and hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
+                        signed_in = True
 
         async def send_private(message):
             if message["type"] == "http.response.start" and not path.startswith("/static/"):
@@ -224,6 +278,7 @@ def _rotate_session_secret() -> None:
     with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
         json.dump(updated, f)
     os.replace(part, path)
+    _invalidate_cache()
 
 
 @router.post("/login", include_in_schema=False)

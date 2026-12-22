@@ -13,9 +13,9 @@ def test_clean_station_and_iem_code():
     assert station.clean_station("") == ""
     assert station.clean_station("off") == "off"
     assert station.clean_station(" OFF ") == "off"
-    assert station.clean_station("kiob") == "KIOB"
-    assert station.iem_station_code("KIOB") == "IOB"
-    assert station.iem_station_code("IOB") == "IOB"
+    assert station.clean_station("kord") == "KORD"
+    assert station.iem_station_code("KORD") == "ORD"
+    assert station.iem_station_code("ORD") == "ORD"
     with pytest.raises(ValueError):
         station.clean_station("bad station!")
     with pytest.raises(ValueError):
@@ -61,8 +61,8 @@ def test_parse_nws_observations_units_and_nulls():
 def test_parse_iem_csv_handles_missing_and_knots():
     csv_text = (
         "station,valid,tmpf,dwpf,relh,drct,sknt,gust,mslp,alti\n"
-        "IOB,2026-12-19 20:55,41.00,26.60,56.19,270.00,6.00,M,M,30.09\n"
-        "IOB,2026-12-19 21:15,M,26.60,T,0.00,0.00,10.00,M,30.08\n"
+        "ORD,2026-12-19 20:55,41.00,26.60,56.19,270.00,6.00,M,M,30.09\n"
+        "ORD,2026-12-19 21:15,M,26.60,T,0.00,0.00,10.00,M,30.08\n"
     )
     df = station.parse_iem_csv(csv_text)
     assert len(df) == 2
@@ -133,7 +133,7 @@ def test_station_source_precedence_and_outdoor_15m_freshness():
         "wind": [0.0, 2.0],
     }, index=t_15m)
     store.upsert_weather(conn, st_15m, "15m", "station")
-    config.set_setting(conn, "nws_station", "KIOB")
+    config.set_setting(conn, "nws_station", "KORD")
 
     merged_1h = store.load_weather(conn, t_1h[0], t_1h[-1], "1h")
     assert merged_1h.loc[t_1h[-1], "temp"] == pytest.approx(38.6)  # no 1h station row yet
@@ -146,7 +146,7 @@ def test_station_source_precedence_and_outdoor_15m_freshness():
     out = _outdoor(conn, pd.Timestamp("2026-12-19T21:55:00Z"))
     assert out is not None
     assert out["temp"] == pytest.approx(39.2)  # fresher 21:45 station 15m reading, not stale 21:00
-    assert out["station"] == "KIOB"
+    assert out["station"] == "KORD"
     assert out["ghi"] == pytest.approx(247.0)  # filled from 1h Open-Meteo
 
 
@@ -202,13 +202,13 @@ def test_outdoor_prefers_fresh_station_over_newer_openmeteo_and_falls_back_when_
         "rh": [69.5],
         "wind": [0.0],
     }, index=pd.DatetimeIndex(["2026-12-19T21:45:00Z"])), "15m", "station")
-    config.set_setting(conn, "nws_station", "KIOB")
+    config.set_setting(conn, "nws_station", "KORD")
 
     out = _outdoor(conn, pd.Timestamp("2026-12-19T22:05:00Z"))
     assert out is not None
     assert out["temp"] == pytest.approx(35.6)
     assert out["wind"] == pytest.approx(0.0)
-    assert out["station"] == "KIOB"
+    assert out["station"] == "KORD"
     assert out["cloud"] == pytest.approx(100.0)
     assert out["snow_depth"] == pytest.approx(0.0)
 
@@ -311,3 +311,74 @@ def test_store_fifteen_to_hourly_masks_calm_wind_dir():
     out = store._fifteen_to_hourly(frame)
     # Calm quarter excluded, so fewer than 4 valid wind_dir samples -> NaN instead of biased toward north.
     assert pd.isna(out["wind_dir"].iloc[0])
+
+
+async def test_discover_station_raises_on_503_and_prefers_4_letter_icao():
+    from datetime import date
+
+    import aiohttp
+    from types import SimpleNamespace
+
+    from hvac.weather import fetcher
+
+    class Resp:
+        def __init__(self, status, body):
+            self.status = status
+            self._body = body
+
+        def raise_for_status(self):
+            if self.status >= 400:
+                raise aiohttp.ClientResponseError(SimpleNamespace(real_url="https://api.weather.gov"), (), status=self.status)
+
+        async def json(self, content_type=None):
+            return self._body
+
+        async def text(self):
+            return self._body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class StubHTTP:
+        def __init__(self, stations_resp):
+            self.stations_resp = stations_resp
+            self.iem_calls = []
+
+        def get(self, url, params=None, headers=None, timeout=None):
+            if "/points/" in url:
+                return Resp(200, {"properties": {"observationStations": "https://api.weather.gov/gridpoints/LOT/65,76/stations"}})
+            if url.endswith("/stations"):
+                return self.stations_resp
+            self.iem_calls.append((params, timeout))
+            return Resp(200, "station,valid,tmpf,dwpf,relh,drct,sknt,gust\nORD,2026-06-01 12:00,70.0,55.0,60.0,180,5,M\n")
+
+    conn = db.connect(":memory:")
+    config.set_setting(conn, "lat", "41.98")
+    config.set_setting(conn, "lon", "-87.90")
+
+    # 1. Transient 503 on stations_url MUST raise rather than permanently writing nws_station = "off"!
+    jobs_503 = fetcher.WeatherJobs(conn, StubHTTP(Resp(503, {})))
+    with pytest.raises(aiohttp.ClientResponseError):
+        await jobs_503._ensure_station()
+    assert config.get_setting(conn, "nws_station") == ""
+
+    # 2. Genuine 404 returns None -> writes "off"
+    assert await station.discover_station(StubHTTP(Resp(404, {})), 41.98, -87.90) is None
+
+    # 3. Prefers 4-letter ICAO ("KORD") over a closer 5-character mesonet sensor ("IL042")
+    features = {
+        "features": [
+            {"properties": {"stationIdentifier": "IL042", "name": "Highway Mesonet"}},
+            {"properties": {"stationIdentifier": "KORD", "name": "Chicago O'Hare"}},
+        ]
+    }
+    http_ok = StubHTTP(Resp(200, features))
+    assert await station.discover_station(http_ok, 41.98, -87.90) == ("KORD", "Chicago O'Hare")
+
+    # 4. fetch_history chunks >90-day spans into 90-day requests with 90s timeout
+    await station.fetch_history(http_ok, "KORD", date(2026, 1, 1), date(2026, 7, 25))
+    assert len(http_ok.iem_calls) == 3
+    assert all(t is not None and t.total == 90 for _, t in http_ok.iem_calls)

@@ -1,4 +1,4 @@
-﻿{% extends "base.html" %}
+{% extends "base.html" %}
 {% block content %}
 <div id="now-cards">
 
@@ -45,7 +45,7 @@
     </div>
     <div class="explain-pair">
       <p class="explain-plain">Minutes of heating it takes for each degree colder it gets outside. Lower means a tighter, better-insulated house. More on the <a href="/performance">Performance</a> page.</p>
-      <p class="explain-tech explain-note">Change-point baseline (ASHRAE 3P/2P) using hourly degree-hours HDD = Î£ max(0, T<sub>b</sub> âˆ’ T<sub>eff</sub>)/24, where T<sub>eff</sub> = T<sub>out</sub> âˆ’ (T<sub>in</sub> âˆ’ T<sub>ref</sub>) constrains setpoint slope = +HLI. Wind uses Open-Meteo (interaction Ã— HDD/24); solar uses centered south-wall irradiance (<code>wall_s_kwh</code>); outdoor temperature comes from local METAR. <a href="/performance">Full model details</a>.</p>
+      <p class="explain-tech explain-note">Change-point baseline (ASHRAE 3P/2P) using hourly degree-hours HDD = Σ max(0, T<sub>b</sub> − T<sub>eff</sub>)/24, where T<sub>eff</sub> = T<sub>out</sub> − (T<sub>in</sub> − T<sub>ref</sub>) constrains setpoint slope = +HLI. Wind uses Open-Meteo (interaction × HDD/24); solar uses centered south-wall irradiance (<code>wall_s_kwh</code>); outdoor temperature uses your configured airport METAR station when active, else Open-Meteo. <a href="/performance">Full model details</a>.</p>
     </div>
     <div id="now-cooling" hidden>
       <h2 class="ask second">How much heat gets in during summer?</h2>
@@ -70,7 +70,7 @@
       <div class="answer"><p id="now-cold"></p><p id="now-cold-sub" class="more"></p></div>
       <div class="explain-pair">
         <p class="explain-plain">Shows the coldest temperature your heat pump handles comfortably before running nonstop. Details on the <a href="/cold">Hot and cold weather</a> page.</p>
-        <p class="explain-tech explain-note">For variable-speed inverter heat pumps, 100% duty indicates <em>continuous running</em> rather than capacity exhaustion. When enough unrecovered hours exist, a logistic fit P(run â‰¥ 0.98 &amp; T<sub>in</sub> â‰¤ T<sub>sp</sub> âˆ’ 1 Â°F | T<sub>out</sub>) = 0.5 estimates the true cannot-hold limit. <a href="/cold">Cold/hot limit details</a>.</p>
+        <p class="explain-tech explain-note">For variable-speed inverter heat pumps, 100% duty indicates <em>continuous running</em> rather than capacity exhaustion. When enough unrecovered hours exist, a logistic fit P(run ≥ 0.98 &amp; T<sub>in</sub> ≤ T<sub>sp</sub> − 1 °F | T<sub>out</sub>) = 0.5 estimates the true cannot-hold limit. <a href="/cold">Cold/hot limit details</a>.</p>
       </div>
     </section>
     <section id="now-sun-card" hidden>
@@ -81,34 +81,35 @@
       <h2 class="ask">Unlocking soon</h2>
       <div id="now-unlock-list" class="unlock-list"></div>
     </section>
-    <section class="linkline">
-      <h2 class="ask">Is data coming in?</h2>
-      <div class="answer"><p id="now-link"></p><p id="now-link-sub" class="more"></p></div>
-      <p class="details">This page refreshes every 15 seconds. <span id="now-updated"></span></p>
-    </section>
   </div>
 </div>
 
 <section id="now-forecast" hidden>
   <div class="score-head">
-    <h2 class="ask">Next 7 days â€” heating &amp; cost outlook</h2>
+    <h2 class="ask">Next 7 days — heating &amp; cost outlook</h2>
     <span id="now-forecast-tot" class="score-std"></span>
   </div>
   <div id="now-forecast-strip" class="fc-strip"></div>
   <div id="now-advisor" class="advisor" hidden></div>
   <div class="explain-pair">
     <p class="explain-plain">Daily heating runtime and estimated electric cost predicted from the 7-day forecast and your house's measured heat-loss curve. Days near or below your cold limit are highlighted.</p>
-    <p class="explain-tech explain-note">Predicted via <code>changepoint.predict()</code> on daily forecast aggregates (<code>out_mean</code>, <code>wind_mean</code>, <code>wall_s_kwh</code>) Ã— effective heating kW Ã— active marginal electric rate. Risk thresholds compare forecast <code>T_min</code> against <code>cannot_hold_f</code> / <code>limit_f</code>.</p>
+    <p class="explain-tech explain-note">Predicted via <code>changepoint.predict()</code> on daily forecast aggregates (<code>out_mean</code>, <code>wind_mean</code>, <code>wall_s_kwh</code>) × effective heating kW × active marginal electric rate. Risk thresholds compare forecast <code>T_min</code> against <code>cannot_hold_f</code> / <code>limit_f</code>.</p>
   </div>
 </section>
 
 <section id="now-ratings" hidden>
   <div class="score-head">
     <h2 class="ask">House &amp; heat-pump scorecard</h2>
-    <span class="score-std">ENERGY STAR Â· ACCA Manual S Â· IECC Zone 4 Â· <a href="/report" class="report-link">1-page printable report</a></span>
+    <span class="score-std">ENERGY STAR · ACCA Manual S · IECC / HUD · <a href="/report" class="report-link">1-page printable report</a></span>
   </div>
   <div id="now-ratings-grid" class="score-grid"></div>
-  <p class="details">Ratings compare your home and equipment against published standards â€” separate from the confidence badges above.</p>
+  <p class="details">Ratings compare your home and equipment against published standards — separate from the confidence badges above.</p>
+</section>
+
+<section class="linkline">
+  <h2 class="ask">Is data coming in?</h2>
+  <div class="answer"><p id="now-link"></p><p id="now-link-sub" class="more"></p></div>
+  <p class="details">This page refreshes every 15 seconds. <span id="now-updated"></span></p>
 </section>
 </div>
 {% endblock %}

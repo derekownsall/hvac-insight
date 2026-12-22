@@ -287,3 +287,37 @@ def test_drift_alarms_find_a_step_and_wait_for_the_reference():
         found += bool(hits) and hits[0] < 120
     assert found >= 45
     assert towt.drift_alarms(np.r_[np.zeros(30), np.full(18, 500.0)], np.full(48, 300.0)) == []  # under 49 residuals
+
+
+def test_p12_towt_irregular_ewm_extrapolation_and_cooling_wind():
+    import math
+
+    # 1. Time-aware _ewm_temp across an 18-hour timestamp gap decays toward new temp instead of treating 18 h as 1 step
+    idx = pd.DatetimeIndex(["2027-01-04 00:00", "2027-01-04 01:00", "2027-01-04 19:00"], tz="UTC")
+    ewm = towt._ewm_temp(np.array([40.0, 40.0, 10.0]), index=idx)
+    w_decay = math.exp(-18.0 / towt.EWM_TAU_H)
+    assert ewm[2] == pytest.approx(w_decay * 40.0 + (1.0 - w_decay) * 10.0, abs=0.05)
+
+    # 2. Cold-snap linear extrapolation below outer knot predicts MORE runtime at knot_min - 20 F than at knot_min
+    hours = _hours(n_days=35, seed=4)
+    model = towt.fit(hours, "heat")
+    t_lo = float(model.knots[0])
+    at_min = hours.iloc[:24].assign(temp=t_lo)
+    colder = hours.iloc[:24].assign(temp=t_lo - 20.0)
+    assert towt.predict_hours(model, colder).mean() > towt.predict_hours(model, at_min).mean() + 5.0
+
+    # 3. Cooling wind interaction operates above 65 F (wind * max(0, t - 65)) and extrapolates monotonically above knot_max
+    rng = np.random.default_rng(8)
+    c_idx = pd.date_range("2027-07-01 04:00", periods=35 * 24, freq="1h", tz="UTC", name="ts")
+    c_temp = rng.uniform(68.0, 92.0, len(c_idx))
+    c_wind = rng.uniform(1.0, 15.0, len(c_idx))
+    c_run = np.clip(5.0 + 1.4 * np.maximum(0.0, c_temp - 68.0) + 0.08 * c_wind * np.maximum(0.0, c_temp - 65.0) + rng.normal(0, 1.0, len(c_idx)), 0, 60)
+    c_hours = pd.DataFrame({"run_frac": c_run / 60.0, "coverage": 1.0, "mode_name": "cool", "temp": c_temp, "ghi": 100.0, "wind": c_wind}, index=c_idx)
+    c_model = towt.fit(c_hours, "cool")
+    calm85 = c_hours.iloc[:24].assign(temp=85.0, wind=1.0)
+    windy85 = c_hours.iloc[:24].assign(temp=85.0, wind=14.0)
+    assert towt.predict_hours(c_model, windy85).mean() > towt.predict_hours(c_model, calm85).mean() + 1.0
+    t_hi = float(c_model.knots[-1])
+    hotter = c_hours.iloc[:24].assign(temp=t_hi + 12.0, wind=5.0)
+    at_max = c_hours.iloc[:24].assign(temp=t_hi, wind=5.0)
+    assert towt.predict_hours(c_model, hotter).mean() >= towt.predict_hours(c_model, at_max).mean()

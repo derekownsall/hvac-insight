@@ -40,6 +40,7 @@ AREA_KEY = "house_footprint_area_ft2"
 WALL_KINDS = ("rc_heat", "rc_cool", "normal_year")   # analyses whose fits use the wall columns and keep rolling windows
 WALL_TOLERANCE_DEG = 1.0
 FRONT_SNAP_DEG = 5.0
+STATION_RESET_DEG = 0.02
 _COLUMN_LETTER = {"wall_n": "n", "wall_e": "e", "wall_s": "s", "wall_w": "w"}
 
 
@@ -146,6 +147,23 @@ def _set(conn: sqlite3.Connection, key: str, value: str) -> bool:
     return before != value
 
 
+def _clear_auto_station_if_moved(
+    conn: sqlite3.Connection, old_loc: tuple[float, float] | None, new_loc: tuple[float, float]
+) -> bool:
+    """When lat/lon moves by > 0.02 deg, clear an auto-discovered NWS station so WeatherJobs re-discovers it."""
+    if old_loc is None:
+        return False
+    if abs(new_loc[0] - old_loc[0]) <= STATION_RESET_DEG and abs(new_loc[1] - old_loc[1]) <= STATION_RESET_DEG:
+        return False
+    cur_station = (config.get_setting(conn, "nws_station") or "").strip()
+    cur_name = (config.get_setting(conn, "nws_station_name") or "").strip()
+    if cur_name or cur_station.lower() == "off":
+        config.set_setting(conn, "nws_station", "")
+        config.set_setting(conn, "nws_station_name", "")
+        return True
+    return False
+
+
 def save_house(conn: sqlite3.Connection, *, front, walls=None, lat=None, lon=None, area_ft2=None,
                now: datetime | None = None) -> dict:
     """Store the house: its front bearing, its walls (``None``: a rectangle squared to the front, which is what a
@@ -167,8 +185,10 @@ def save_house(conn: sqlite3.Connection, *, front, walls=None, lat=None, lon=Non
             raise HouseError("the footprint area must be a positive number of square feet")
     changed = False
     if where is not None:
+        old_loc = stored_location(conn)
         changed |= _set(conn, "lat", repr(where[0]))
         changed |= _set(conn, "lon", repr(where[1]))
+        _clear_auto_station_if_moved(conn, old_loc, where)
     changed |= _set(conn, WALLS_KEY, json.dumps(walls))
     _set(conn, FRONT_KEY, f"{front_value:g}")
     _set(conn, AREA_KEY, "" if area_ft2 is None else f"{round(float(area_ft2))}")
@@ -190,7 +210,9 @@ def set_front(conn: sqlite3.Connection, front) -> float:
 
 def save_location(conn: sqlite3.Connection, lat, lon, now: datetime | None = None) -> dict:
     where = check_location(lat, lon)
+    old_loc = stored_location(conn)
     changed = _set(conn, "lat", repr(where[0])) | _set(conn, "lon", repr(where[1]))
+    _clear_auto_station_if_moved(conn, old_loc, where)
     return {"recomputed": True, **after_geometry_change(conn, now)} if changed else {"recomputed": False}
 
 

@@ -589,5 +589,142 @@ def test_the_app_can_be_added_to_a_phone_home_screen():
 
     static = Path(webapp.__file__).parent / "static"
     manifest = json.loads((static / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["theme_color"] == "#06090F"
     for icon in manifest["icons"]:
         assert (static / icon["src"].rsplit("/", 1)[1]).read_bytes().startswith(b"\x89PNG")
+
+
+def test_settings_secret_masking_and_new_keys(data_dir):
+    path = data_dir / "hvac.sqlite3"
+    db.connect(path).close()
+
+    class DummyHttp:
+        def post(self, *a, **kw):
+            class Resp:
+                status = 200
+                async def __aenter__(self): return self
+                async def __aexit__(self, *e): return False
+                async def text(self): return "ok"
+            return Resp()
+
+    app = webapp.create_app(
+        runner.AppContext(conn_factory=lambda: db.connect(path), http=DummyHttp(), collector=None, stop=asyncio.Event()),
+        now=lambda: NOW,
+    )
+    c = TestClient(app, raise_server_exceptions=False)
+    j0 = c.get("/api/settings").json()
+    assert j0["ntfy_topic_set"] is False and j0["sensor_token_set"] is False
+
+    r = c.put("/api/settings", json={
+        "housing_type": "manufactured_hud",
+        "heartbeat_url": "https://hc-ping.com/00000000-0000-0000-0000-000000000000",
+        "ntfy_topic": "private-topic-123",
+        "sensor_token": "private-sensor-456",
+    })
+    assert r.status_code == 200, r.text
+    rj = r.json()
+    assert rj["ntfy_topic_set"] is True and rj["sensor_token_set"] is True
+    assert rj["settings"]["ntfy_topic"] == "" and rj["settings"]["sensor_token"] == ""
+    assert "private-topic-123" not in r.text and "private-sensor-456" not in r.text
+
+    g = c.get("/api/settings")
+    assert "private-topic-123" not in g.text and "private-sensor-456" not in g.text
+    gj = g.json()
+    assert gj["ntfy_topic_set"] is True and gj["sensor_token_set"] is True
+    assert gj["settings"]["housing_type"] == "manufactured_hud"
+
+    # Blank PUT without clear_* preserves stored secrets
+    r2 = c.put("/api/settings", json={"ntfy_topic": "", "sensor_token": "", "housing_type": ""})
+    assert r2.status_code == 200
+    conn = db.connect(path)
+    assert config.get_setting(conn, "ntfy_topic") == "private-topic-123"
+    assert config.get_setting(conn, "sensor_token") == "private-sensor-456"
+    assert config.get_setting(conn, "housing_type") == "site_built"
+    conn.close()
+
+    # Test alert response never leaks the ntfy topic name
+    ta = c.post("/api/alerts/test")
+    assert ta.status_code == 200 and ta.json()["sent"] is True
+    assert "private-topic-123" not in ta.text
+    assert ta.json()["message"] == "Test alert sent to your configured ntfy topic. Check your phone."
+
+    # Explicit clear_* wipes stored secrets
+    r3 = c.put("/api/settings", json={
+        "ntfy_topic": "", "clear_ntfy_topic": True,
+        "sensor_token": "", "clear_sensor_token": True,
+    })
+    assert r3.status_code == 200 and r3.json()["ntfy_topic_set"] is False and r3.json()["sensor_token_set"] is False
+    conn = db.connect(path)
+    assert config.get_setting(conn, "ntfy_topic") == "" and config.get_setting(conn, "sensor_token") == ""
+    conn.close()
+
+    # Invalid values return 422
+    for bad in (
+        {"housing_type": "igloo"},
+        {"heartbeat_url": "ftp://bad.example"},
+        {"sensor_token": "x" * 129},
+    ):
+        assert c.put("/api/settings", json=bad).status_code == 422, bad
+
+
+def test_webp_magic_check_and_report_picked_system(data_dir, empty_client):
+    c = empty_client
+    eid = c.post("/api/log", json={"date": "2027-02-01", "category": "note", "title": "webp"}).json()["id"]
+    good_webp = b"RIFF\x18\x00\x00\x00WEBPVP8 " + b"\x00" * 16
+    a_ok = c.post(f"/api/log/{eid}/attachments", files={"file": ("photo.webp", good_webp, "image/webp")}).json()
+    d_ok = c.get(f"/api/attachments/{a_ok['id']}")
+    assert d_ok.headers["content-type"] == "image/webp" and d_ok.headers["content-disposition"].startswith("inline")
+
+    bad_webp = c.post(f"/api/log/{eid}/attachments", files={"file": ("fake.webp", b"<html>nope</html>", "image/webp")}).json()
+    d_bad = c.get(f"/api/attachments/{bad_webp['id']}")
+    assert d_bad.headers["content-type"] == "application/octet-stream"
+    assert d_bad.headers["content-disposition"].startswith("attachment")
+
+    assert "/report" in webapp._PICKED_PAGES
+    rep = c.get("/report")
+    assert rep.status_code == 200 and 'data-explain-set="tech"' in rep.text and "/static/report.js" in rep.text
+
+
+def test_no_inline_scripts_no_innerhtml_no_bom_no_pii_and_aria_charts():
+    import re
+    from pathlib import Path
+
+    root = Path(webapp.__file__).parent
+    assert not (root / "static" / "health_weather.js").exists()
+
+    # 1. Zero inline <script> without src= across ALL templates, plus ARIA labels on all ECharts containers
+    chart_ids = {
+        "day-chart", "rm-chart", "tl-chart", "days-chart", "h-coverage", "perf-scatter", "cool-chart",
+        "sun-profile", "sun-cool-profile", "sun-walls", "hum-scatter", "cold-scatter", "cold-forecast",
+        "hot-scatter", "hot-forecast", "cmp-chart",
+    }
+    seen_charts = set()
+    for tpl in sorted((root / "templates").glob("*.html")):
+        raw = tpl.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM in {tpl.name}"
+        html = raw.decode("utf-8")
+        for m in re.finditer(r"<script\b([^>]*)>", html, re.I):
+            assert re.search(r"\bsrc\s*=", m.group(1), re.I), f"inline <script> without src= in {tpl.name}: {m.group(0)}"
+        for cid in chart_ids:
+            m = re.search(rf'<div\b[^>]*\bid="{re.escape(cid)}"[^>]*>', html)
+            if m:
+                tag = m.group(0)
+                assert 'role="img"' in tag and re.search(r'aria-label="[^"]+"', tag), f"missing ARIA on #{cid} in {tpl.name}"
+                seen_charts.add(cid)
+    assert seen_charts == chart_ids
+
+    # 2. Zero innerHTML in all static/*.js (excluding vendored echarts.min.js), plus no BOM and no leaked PII
+    for js_path in sorted((root / "static").glob("*.js")):
+        raw = js_path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"UTF-8 BOM in {js_path.name}"
+        if js_path.name == "echarts.min.js":
+            continue
+        js = raw.decode("utf-8")
+        assert "innerHTML" not in js, f"innerHTML found in {js_path.name}"
+
+    for p in [*root.glob("*.py"), *(root / "templates").glob("*.html"), *(root / "static").glob("*.js"), *(root / "static").glob("*.css")]:
+        if p.name == "echarts.min.js":
+            continue
+        txt = p.read_text(encoding="utf-8")
+        for pii in ("KIOB", "Mount Sterling", "Clark Energy"):
+            assert pii not in txt, f"PII {pii!r} found in {p.name}"

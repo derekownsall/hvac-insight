@@ -3,7 +3,7 @@
 <section>
   <h1 class="ask">How much heat does the house lose?</h1>
   <div id="perf-answer" class="answer"><p>Loading the fits.</p></div>
-  <div id="perf-scatter" class="figure"></div>
+  <div id="perf-scatter" class="figure" role="img" aria-label="Daily heating and cooling runtime plotted against mean outdoor temperature"></div>
   <div class="details">
     <p id="perf-scatter-note"></p>
     <div class="explain-pair">
@@ -16,7 +16,7 @@
 <section>
   <h2 class="ask">How well does the house cool?</h2>
   <div id="cool-answer" class="answer"></div>
-  <div id="cool-chart" class="figure short" hidden></div>
+  <div id="cool-chart" class="figure short" role="img" aria-label="Monthly cooling minutes per degree-day" hidden></div>
   <div id="cool-months"></div>
   <p class="details">Minutes per degree-day is the cooling run time for each degree a day averaged above 65 °F: lower is better. Compare the same month one year to the next, because spring and late summer get different sun. Muggy weather makes an air conditioner run longer, because it has to dry the air as well: the outdoor air column shows how muggy each month was, and once the cooling baseline can tell what that costs this house, a second figure shows each month as if the outdoor dew point had been 60 °F every day. Days with data gaps or an accepted tag are left out.</p>
 </section>

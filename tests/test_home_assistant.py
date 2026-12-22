@@ -225,3 +225,39 @@ def test_a_hand_made_token_file_is_used_for_the_saved_address_only(data, conn):
     db.connect().close()
     assert ha.load_token(HA, saved_url=config.get_setting(conn, "ha_url")) == TOKEN
     assert ha.load_token("http://elsewhere", saved_url=HA) is None
+
+
+async def test_stage2_parsing_1h_unit_cache_and_300s_heartbeat_dedup(conn):
+    from hvac.sources import base
+
+    assert ha.parse_climate(climate(equipment_running="heatPump,fan"), "°F", 1).stage == 1
+    assert ha.parse_climate(climate(equipment_running="heatPump2,fan"), "°F", 1).stage == 2
+    assert ha.parse_climate(climate("cool", hvac_action="cooling", equipment_running="compCool2"), "°F", 1).stage == 2
+    assert ha.parse_climate(climate(equipment_running="heatPump,auxHeat2"), "°F", 1).stage == 2
+
+    clock = Clock()
+    http = FakeHTTP(ha_routes())
+    source = thermostat(conn, http, clock)
+    # Poll 12 times at 30-second intervals (0 .. 330s) with unchanged state:
+    for i in range(12):
+        clock.t = T0 + i * 30
+        assert await source.poll_once()
+    # /api/config cached for 1 hour -> fetched only once across all 12 polls!
+    assert http.urls.count(f"{HA}/api/config") == 1
+    # raw_event written at t=0 and t=300 (never > 300s apart, 30s duplicates skipped!)
+    raw_times = [r["received_at"] for r in rows(conn, "raw_event")]
+    assert raw_times == [T0, T0 + 300]
+
+    # After 1 hour (3600s), /api/config is refreshed
+    clock.t = T0 + 3600
+    assert await source.poll_once()
+    assert http.urls.count(f"{HA}/api/config") == 2
+
+    # write_power deduplicates unchanged 30s readings while writing at <= 300s
+    for i in range(12):
+        base.write_power(conn, T0 + i * 30, "heat_pump", 1500.0 + (i % 2) * 5.0)  # < max(10 W, 2% = 30 W)
+    p_times = [r["ts"] for r in rows(conn, "power")]
+    assert p_times == [T0, T0 + 300]
+    # Immediate write on >2% power change
+    base.write_power(conn, T0 + 330, "heat_pump", 1800.0)
+    assert [r["ts"] for r in rows(conn, "power")] == [T0, T0 + 300, T0 + 330]

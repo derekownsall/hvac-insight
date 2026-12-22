@@ -320,3 +320,28 @@ def test_the_runner_reads_every_heat_pump():
     from hvac import runner
 
     assert "systems" in runner._builtin_jobs()
+
+
+def test_systems_sync_skips_attach_when_unchanged_and_resyncs_on_change(conn, monkeypatch):
+    second(conn)
+    with conn:
+        conn.execute("INSERT INTO weather(ts, resolution, source, fetched_at, temp) VALUES (?,?,?,?,?)", (T, "1h", "obs", T, 35.0))
+    systems.open_system(conn, 2).close()
+
+    copies = []
+    real_copy = systems._copy_weather
+    monkeypatch.setattr(systems, "_copy_weather", lambda other: (copies.append(1), real_copy(other))[1])
+
+    # Unchanged home DB -> cached signature hits, skipping ATTACH + _copy_weather
+    systems.open_system(conn, 2).close()
+    assert copies == []
+
+    # Mutating weather invalidates signature -> full sync runs
+    with conn:
+        conn.execute("INSERT INTO weather(ts, resolution, source, fetched_at, temp) VALUES (?,?,?,?,?)", (T + 3600, "1h", "obs", T + 3600, 36.0))
+    other = systems.open_system(conn, 2)
+    try:
+        assert len(copies) == 1
+        assert other.execute("SELECT COUNT(*) FROM weather").fetchone()[0] == 2
+    finally:
+        other.close()

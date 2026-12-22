@@ -19,7 +19,7 @@ _XML = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>HVAC Insight: records the thermostat and weather, serves the dashboard.</Description></RegistrationInfo>
   <Triggers>
-    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>
+{boot_trigger}    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>
     <TimeTrigger>
       <Repetition><Interval>PT15M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
       <StartBoundary>2026-01-01T00:00:00</StartBoundary>
@@ -27,7 +27,7 @@ _XML = """<?xml version="1.0" encoding="UTF-16"?>
     </TimeTrigger>
   </Triggers>
   <Principals>
-    <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
+    <Principal id="Author"><UserId>{user}</UserId><LogonType>{logon_type}</LogonType><RunLevel>{run_level}</RunLevel></Principal>
   </Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
@@ -49,8 +49,18 @@ class AutostartError(RuntimeError):
     pass
 
 
-def build_task_xml(python: str | Path, workdir: str | Path, user: str) -> str:
-    return _XML.format(user=escape(user), command=escape(str(python)), workdir=escape(str(workdir)))
+def build_task_xml(python: str | Path, workdir: str | Path, user: str, at_boot: bool = False) -> str:
+    boot_trigger = "    <BootTrigger><Enabled>true</Enabled></BootTrigger>\n" if at_boot else ""
+    logon_type = "S4U" if at_boot else "InteractiveToken"
+    run_level = "HighestAvailable" if at_boot else "LeastPrivilege"
+    return _XML.format(
+        user=escape(user),
+        command=escape(str(python)),
+        workdir=escape(str(workdir)),
+        boot_trigger=boot_trigger,
+        logon_type=logon_type,
+        run_level=run_level,
+    )
 
 
 def _schtasks(cmd: list[str]) -> tuple[int, str]:
@@ -76,11 +86,12 @@ def install(
     python: Path | None = None,
     user: str | None = None,
     tmp_dir: Path | None = None,
+    at_boot: bool = False,
 ) -> str:
-    """Register (or replace) the logon task for the current user. Raises AutostartError."""
+    """Register (or replace) the logon (and optional boot) task for the current user. Raises AutostartError."""
     workdir = Path(workdir) if workdir else Path(__file__).resolve().parent.parent
     python = Path(python) if python else _default_python()
-    xml = build_task_xml(python, workdir, user or _default_user())
+    xml = build_task_xml(python, workdir, user or _default_user(), at_boot=at_boot)
     fd, name = tempfile.mkstemp(suffix=".xml", dir=tmp_dir)
     os.close(fd)
     path = Path(name)
@@ -90,10 +101,12 @@ def install(
     finally:
         path.unlink(missing_ok=True)
     if code != 0:
-        raise AutostartError(f"could not create the scheduled task: {out}")
+        hint = " (run from an Administrator prompt when using --at-boot)" if at_boot else ""
+        raise AutostartError(f"could not create the scheduled task{hint}: {out}")
+    when = "at boot and sign-in" if at_boot else "at sign-in"
     return (
         f'Scheduled task "{TASK_NAME}" registered: runs `{python} -m hvac run` in {workdir} '
-        "at sign-in with a 15-minute watchdog and automatic restart on failure."
+        f"{when} with a 15-minute watchdog and automatic restart on failure."
     )
 
 

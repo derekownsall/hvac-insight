@@ -137,6 +137,27 @@ def _iso(index) -> tuple[str | None, str | None]:
     return pd.Timestamp(index[0]).date().isoformat(), pd.Timestamp(index[-1]).date().isoformat()
 
 
+def _hac_cov(J: np.ndarray, resid: np.ndarray, dof: int, maxlags: int = 3) -> np.ndarray:
+    """Newey-West HAC sandwich covariance ``(J'J)^-1 (J' Omega J) (J'J)^-1`` with Bartlett weights."""
+    n, p = J.shape
+    bread = np.linalg.pinv(J.T @ J)
+    s2 = float(np.sum(resid ** 2)) / max(dof, 1)
+    if n <= p:
+        return s2 * bread
+    scores = J * resid[:, None]
+    meat = scores.T @ scores
+    L_max = min(int(maxlags), n - 1)
+    for lag in range(1, L_max + 1):
+        w = 1.0 - lag / (L_max + 1.0)
+        gamma = scores[lag:].T @ scores[:-lag]
+        meat = meat + w * (gamma + gamma.T)
+    cov = (float(n) / max(dof, 1)) * (bread @ meat @ bread)
+    cov = 0.5 * (cov + cov.T)
+    if not np.isfinite(cov).all() or float(np.min(np.diag(cov))) < 0.0:
+        return s2 * bread
+    return cov
+
+
 # ---------------------------------------------------------------------------------- air exchange
 def air_exchange_index(
     days: pd.DataFrame,
@@ -189,13 +210,14 @@ def air_exchange_index(
             f"only {n} of {n_cold} cold heating days have the humidity and wind readings the index needs{detail}; {need}",
             n=n,
         )
-    # 3-day rolling means dampen indoor moisture buffering (gypsum, wood, furnishings).
+    # Apply 3-day rolling lag to driving regressors (wind^2, dT) for hygroscopic moisture buffering,
+    # while fitting unsmoothed daily dW with Newey-West HAC (lags=3) covariance so SE and CV(RMSE) stay honest.
     dt_idx = pd.DatetimeIndex(pd.to_datetime(df.index))
     roll_df = pd.DataFrame(
-        {"dw": dw.to_numpy(), "u2": (wind.to_numpy() ** 2), "dt": dt.to_numpy()},
+        {"u2": (wind.to_numpy() ** 2), "dt": dt.to_numpy()},
         index=dt_idx,
     ).rolling("3D", min_periods=1).mean()
-    y_dw = roll_df["dw"].to_numpy(dtype="float64")
+    y_dw = dw.to_numpy(dtype="float64")
     u2 = roll_df["u2"].to_numpy(dtype="float64")
     dt_arr = roll_df["dt"].to_numpy(dtype="float64")
     if not (np.std(u2) > 0 and np.std(dt_arr) > 0):
@@ -236,9 +258,7 @@ def air_exchange_index(
 
     dof = max(n - 3, 1)
     resid_gkg = yhat_gkg - y_gkg
-    s2 = float(np.sum(resid_gkg**2)) / dof
-    jtj = lsq.jac.T @ lsq.jac
-    cov = s2 * np.linalg.pinv(jtj)
+    cov = _hac_cov(lsq.jac, resid_gkg, dof, maxlags=3)
     param_se = np.sqrt(np.maximum(np.diag(cov), 0.0))
     t = float(sps.t.ppf(0.5 + CI_LEVEL / 2, dof))
     intervals = {nm: (float(params[i] - t * param_se[i]), float(params[i] + t * param_se[i])) for i, nm in enumerate(names)}
@@ -263,6 +283,7 @@ def air_exchange_index(
         values={"index": index, "raw": raw, "raw_se": raw_se, **dict(zip(names, map(float, params)))},
         intervals=intervals, metrics={"cv_rmse": cv, "nmbe": bias, "r2": r2},
         details={"model": "dW = 1 / sqrt(a + b*wind_mph^2 + c*dT)", "smoothing": "3D rolling mean",
+                 "cov_type": "Newey-West HAC (lags=3)",
                  "reference_wind_mph": REF_WIND_MPH, "reference_dT_f": REF_DT_F,
                  "is_reference": is_ref, "ref_raw": raw if is_ref else ref, "ref_se": raw_se if is_ref else ref_se,
                  **({"interval_note": interval_note} if interval_note else {}),
@@ -350,44 +371,73 @@ def comfort_hours(samples: pd.DataFrame, start, end) -> dict:
 
 
 # ---------------------------------------------------------------------------------- engine hooks
-def load_reference(conn) -> tuple[float | None, float | None]:
-    """(raw, standard error) of the saved reference window; the standard error is None for a reference saved
-    as a bare number (before it was kept), both None without a usable reference."""
+def load_reference_meta(conn) -> dict | None:
+    """Return ``{"raw", "se", "grade", "n"}`` of the saved reference window, or None without a usable reference."""
     text = config.get_setting(conn, REF_SETTING)
     if not text:
-        return None, None
+        return None
     try:
         data = json.loads(text)
     except ValueError:
-        return None, None
+        return None
     if isinstance(data, (int, float)) and not isinstance(data, bool):
-        return (float(data), None) if data > 0 else (None, None)
+        val = float(data)
+        return {"raw": val, "se": None, "grade": None, "n": None} if math.isfinite(val) and val > 0 else None
     if not isinstance(data, dict):
-        return None, None
+        return None
     try:
         raw = float(data.get("raw"))
     except (TypeError, ValueError):
-        return None, None
+        return None
+    if not (math.isfinite(raw) and raw > 0):
+        return None
     try:
         se = float(data["se"]) if data.get("se") is not None else None
     except (TypeError, ValueError):
         se = None
-    return (raw, se) if math.isfinite(raw) and raw > 0 else (None, None)
+    gr = data.get("grade") if isinstance(data.get("grade"), str) else None
+    try:
+        n_val = int(data["n"]) if data.get("n") is not None else None
+    except (TypeError, ValueError):
+        n_val = None
+    return {"raw": raw, "se": se, "grade": gr, "n": n_val}
+
+
+def load_reference(conn) -> tuple[float | None, float | None]:
+    """(raw, standard error) of the saved reference window; the standard error is None for a reference saved
+    as a bare number (before it was kept), both None without a usable reference."""
+    meta = load_reference_meta(conn)
+    return (None, None) if meta is None else (meta["raw"], meta["se"])
+
+
+def _save_reference(conn, result: AnalysisResult) -> None:
+    config.set_setting(
+        conn,
+        REF_SETTING,
+        json.dumps({"raw": result.values["raw"], "se": result.values["raw_se"], "grade": result.grade, "n": int(result.n)}),
+    )
 
 
 def run_air_exchange(inp) -> AnalysisResult:
     """Engine wrapper: scales to the saved reference. The first window that grades A or B becomes the reference
-    (with its standard error); a window graded lower reads 100 against itself but is not saved."""
+    (with its standard error), and a provisional non-A reference upgrades once a Grade-A (n >= 40) window arrives."""
     tz = inp.settings.get("tz") or DEFAULT_TZ
     p0 = _site_pressure_hpa(inp.settings, inp.conn)
-    ref, ref_se = load_reference(inp.conn)
+    meta = load_reference_meta(inp.conn)
+    ref, ref_se = (None, None) if meta is None else (meta["raw"], meta["se"])
     result = air_exchange_index(inp.days, inp.weather_1h, ref=ref, tz=tz, ref_se=ref_se, fallback_pressure_hpa=p0)
     if result.ok and ref is None:
         if result.grade in ("A", "B"):
-            config.set_setting(inp.conn, REF_SETTING, json.dumps({"raw": result.values["raw"], "se": result.values["raw_se"]}))
+            _save_reference(inp.conn, result)
         else:
             result.details["reference_note"] = (f"this window graded {result.grade}, so it is not saved as the reference; "
                                                 "the first window graded A or B will be")
+    elif result.ok and meta is not None and meta.get("grade") != "A" and result.grade == "A" and result.n >= 40:
+        # Upgrade an earlier Grade-B (or legacy un-graded) reference when a high-confidence Grade-A (n >= 40) fit arrives
+        result = air_exchange_index(inp.days, inp.weather_1h, ref=None, tz=tz, ref_se=None, fallback_pressure_hpa=p0)
+        if result.ok:
+            _save_reference(inp.conn, result)
+            result.details["reference_upgraded"] = True
     return result
 
 

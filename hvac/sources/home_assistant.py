@@ -148,11 +148,17 @@ def load_token(url: str, saved_url: str | None = None) -> str | None:
 
 
 # ---- the API (GET only) -------------------------------------------------------------------------------------------------
+TEMP_UNIT_TTL_S = 3600
+
+
 class HomeAssistantClient:
-    def __init__(self, http, url: str, token: str | None):
+    def __init__(self, http, url: str, token: str | None, now: Callable[[], float] = time.time):
         self.http = http
         self.url = url.rstrip("/")
         self._token = token
+        self._now = now
+        self._cached_unit: str | None = None
+        self._cached_unit_at: float | None = None
 
     def refresh_token(self) -> bool:
         """Take up the token saved for this address, if there is one; True when there is a token to send. For the
@@ -161,6 +167,8 @@ class HomeAssistantClient:
         changed = saved is not None and saved != self._token
         if changed:
             self._token = saved
+            self._cached_unit = None
+            self._cached_unit_at = None
         return changed
 
     @property
@@ -197,12 +205,24 @@ class HomeAssistantClient:
             raise HomeAssistantError(f"Home Assistant answered HTTP {status}")
         return body
 
-    async def temperature_unit(self) -> str:
+    def has_cached_unit(self) -> bool:
+        now_t = float(self._now())
+        return (
+            self._cached_unit in ("°C", "°F")
+            and self._cached_unit_at is not None
+            and 0 <= now_t - self._cached_unit_at < TEMP_UNIT_TTL_S
+        )
+
+    async def temperature_unit(self, *, force: bool = False) -> str:
+        if not force and self.has_cached_unit():
+            return self._cached_unit  # type: ignore[return-value]
         body = await self.get("/api/config")
         units = body.get("unit_system") if isinstance(body, dict) else None
         unit = units.get("temperature") if isinstance(units, dict) else None
         if unit not in ("°C", "°F"):
             raise HomeAssistantError("Home Assistant did not say which temperature unit it uses")
+        self._cached_unit = unit
+        self._cached_unit_at = float(self._now())
         return unit
 
     async def state(self, entity: str):
@@ -282,6 +302,17 @@ def _held(preset: str | None) -> bool | None:
     return True if key in _HOLDS or "hold" in key else None
 
 
+def _stage(equipment: set[str] | None, running: int | None) -> int | None:
+    """Active conditioning stage from ``equipment_running`` (e.g. ``heatPump2``, ``compCool2``, ``auxHeat2``)."""
+    if equipment is None or running != 1:
+        return None
+    if any(n.startswith(("heatpump2", "compcool2", "auxheat2", "heatpump3", "compcool3", "auxheat3")) for n in equipment):
+        return 2
+    if any(n.startswith(("heatpump", "compcool", "auxheat")) for n in equipment):
+        return 1
+    return None
+
+
 def _within(value: float | None, low: float, high: float) -> float | None:
     return value if value is not None and low <= value <= high else None
 
@@ -321,6 +352,7 @@ def parse_climate(state, unit: str, ts: int) -> Sample | None:
         running = _RUNNING.get(action) if action else (0 if raw_mode == "off" else None)
         if action in ("aux", "aux_heating", "emergency"):
             running = 1
+    stage = _stage(equipment, running)
     fan_mode = _text(attributes.get("fan_mode"))
     if running == 1 or action == "fan" or "fan" in (equipment or ()) or (fan_mode or "").lower() == "on":
         fan = True
@@ -332,7 +364,7 @@ def parse_climate(state, unit: str, ts: int) -> Sample | None:
     return Sample(
         ts=ts, indoor_temp=temp("current_temperature"),
         indoor_rh=_within(_number(attributes.get("current_humidity")), 0.0, 100.0),
-        mode=mode, heat_sp=heat_sp, cool_sp=cool_sp, equipment_status=running, stage=None, fan_running=fan,
+        mode=mode, heat_sp=heat_sp, cool_sp=cool_sp, equipment_status=running, stage=stage, fan_running=fan,
         aux_power=_aux(attributes, action), preset_id=_preset(preset),
         hold_active=_held(preset), action_source=mark(direction), status_changed_ts=None,
     )
@@ -397,6 +429,7 @@ def merge_zones(samples: list[Sample]) -> Sample:
         mode = modes[0] if modes else samples[0].mode
     return replace(samples[0], indoor_temp=mean("indoor_temp"), indoor_rh=mean("indoor_rh"), heat_sp=mean("heat_sp"),
                    cool_sp=mean("cool_sp"), mode=mode, equipment_status=any_of("equipment_status"),
+                   stage=any_of("stage"),
                    fan_running=any_of("fan_running"), aux_power=any_of("aux_power"), hold_active=any_of("hold_active"),
                    action_source=None if calling is None else calling.action_source)
 
@@ -408,7 +441,7 @@ class HomeAssistantThermostat(base.SourceBase):
     def __init__(self, conn: sqlite3.Connection, http, url: str, token: str | None, entity: str,
                  poll_s: float = POLL_S, now: Callable[[], float] = time.time):
         super().__init__(conn, now=now)
-        self.api = HomeAssistantClient(http, url, token) if url else None
+        self.api = HomeAssistantClient(http, url, token, now=now) if url else None
         self.entity = entity
         self.poll_s = poll_s
         # which way the equipment last ran: carried onto idle readings in auto
@@ -458,7 +491,8 @@ class HomeAssistantThermostat(base.SourceBase):
     async def poll_once(self) -> bool:
         try:
             self.api.refresh_token()
-            unit = await self.api.temperature_unit()   # every time: it can be changed while we run
+            was_cached = self.api.has_cached_unit()
+            unit = await self.api.temperature_unit()
             entities = [e.strip() for e in self.entity.split(",") if e.strip()]
             states = [await self.api.state(e) for e in entities]
             ts = int(self.now())
@@ -466,6 +500,27 @@ class HomeAssistantThermostat(base.SourceBase):
             if any(p is None for p in parsed):   # a missing zone would look like the unit running less
                 missing = ", ".join(e for e, p in zip(entities, parsed) if p is None)
                 return self._fail(f"{missing} is unavailable in Home Assistant")
+            if was_cached:
+                suspect_c = unit == "°F" and any(
+                    (p.heat_sp is not None and p.heat_sp < 40.0)
+                    or (p.cool_sp is not None and p.cool_sp < 45.0)
+                    or (p.indoor_temp is not None and p.indoor_temp < 40.0)
+                    for p in parsed if p is not None
+                )
+                suspect_f = unit == "°C" and any(
+                    (p.heat_sp is not None and p.heat_sp > 105.0)
+                    or (p.cool_sp is not None and p.cool_sp > 110.0)
+                    or (p.indoor_temp is not None and p.indoor_temp > 110.0)
+                    for p in parsed if p is not None
+                )
+                if suspect_c or suspect_f:
+                    refreshed_unit = await self.api.temperature_unit(force=True)
+                    if refreshed_unit != unit:
+                        unit = refreshed_unit
+                        parsed = [parse_climate(s, unit, ts) for s in states]
+                        if any(p is None for p in parsed):
+                            missing = ", ".join(e for e, p in zip(entities, parsed) if p is None)
+                            return self._fail(f"{missing} is unavailable in Home Assistant")
             sample, state = merge_zones(parsed), states[0]
             if sample.action_source is not None:
                 self._mark = sample.action_source

@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+      - name: Install package and dev dependencies
+        run: pip install -e ".[dev]"
+      - name: Check UTF-8 encoding (no BOM / no mojibake) and no inline CSP violations
+        run: |
+          python - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          exts = {".py", ".js", ".css", ".html", ".md", ".toml", ".json", ".yml"}
+          bad = []
+          for p in root.rglob("*"):
+              if not p.is_file() or any(part.startswith(".") and part != ".github" for part in p.parts):
+                  continue
+              if "data" in p.parts or "__pycache__" in p.parts or p.suffix not in exts:
+                  continue
+              raw = p.read_bytes()
+              if raw.startswith(b"\xef\xbb\xbf"):
+                  bad.append(f"{p}: starts with UTF-8 BOM")
+              try:
+                  txt = raw.decode("utf-8")
+              except UnicodeDecodeError as e:
+                  bad.append(f"{p}: invalid UTF-8 ({e})")
+                  continue
+              if any(m in txt for m in ("\u00c2\u00b0", "\u00e2\u20ac\u201d", "\u00e2\u20ac\u201c", "\u00e2\u02c6\u2019")):
+                  bad.append(f"{p}: contains mojibake sequence")
+          for tpl in (root / "hvac" / "web" / "templates").glob("*.html"):
+              txt = tpl.read_text(encoding="utf-8")
+              for m in re.finditer(r"<script\b([^>]*)>", txt, flags=re.I):
+                  if "src=" not in m.group(1).lower():
+                      bad.append(f"{tpl}: inline <script> without src= violates CSP")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("Encoding and CSP template checks passed.")
+          PY
+      - name: Run unit tests
+        run: pytest -q

@@ -243,3 +243,38 @@ def test_air_exchange_sherman_grimsrud_quadrature_model():
     a, b, c = res.values["a"], res.values["b"], res.values["c"]
     expected_raw = np.sqrt(a + b * humidity.REF_WIND_MPH**2 + c * humidity.REF_DT_F)
     assert res.values["raw"] == pytest.approx(expected_raw, rel=1e-6)
+
+
+def test_p13_humidity_hac_and_grade_a_reference_upgrade(conn):
+    rng = np.random.default_rng(13)
+    n = 50
+    dates = pd.date_range(N0, periods=n, freq="D", name="date")
+    out = rng.uniform(15.0, 38.0, n)
+    wind = rng.uniform(2.0, 14.0, n)
+    dt = 68.0 - out
+    roll = pd.DataFrame({"u2": wind ** 2, "dt": dt}, index=dates).rolling("3D", min_periods=1).mean()
+    dw = (1.0 / np.sqrt(12000.0 + 180.0 * roll["u2"].to_numpy() + 400.0 * roll["dt"].to_numpy())) * rng.normal(1.0, 0.015, n)
+    w_out = np.asarray(humidity_ratio(out, 60.0))
+    days = pd.DataFrame({
+        "season": "heating", "excluded_reason": pd.Series([None] * n, dtype="object", index=dates),
+        "out_mean": out, "wind_mean": wind, "dT": dt, "indoor_mean": 68.0,
+        "indoor_rh_mean": [rh_for(w, 68.0) for w in (w_out + dw)],
+    }, index=dates)
+    hours = pd.date_range(pd.Timestamp(N0, tz=TZ) - pd.Timedelta(days=2), periods=(n + 4) * 24, freq="1h").tz_convert("UTC")
+    day_of = hours.tz_convert(TZ).tz_localize(None).normalize()
+    temp = pd.Series(out, index=dates).reindex(day_of).ffill().bfill().to_numpy()
+    wx = pd.DataFrame({"temp": temp, "rh": 60.0, "pressure": 1013.25}, index=pd.DatetimeIndex(hours, name="ts"))
+
+    res = humidity.air_exchange_index(days, wx)
+    assert res.ok and res.grade == "A"
+    assert "HAC" in res.details["cov_type"]
+
+    # Seed an initial Grade B reference, then confirm a Grade A (n >= 40) fit upgrades air_exchange_ref
+    config.set_setting(conn, humidity.REF_SETTING, json.dumps({"raw": 150.0, "se": 12.0, "grade": "B", "n": 25}))
+    assert humidity.load_reference_meta(conn)["grade"] == "B"
+    inp = SimpleNamespace(conn=conn, days=days, weather_1h=wx, settings={"tz": TZ, "elevation_m": "0"})
+    upgraded = humidity.run_air_exchange(inp)
+    assert upgraded.ok and upgraded.grade == "A" and upgraded.n >= 40
+    assert upgraded.details["is_reference"] is True and upgraded.details["reference_upgraded"] is True
+    meta = humidity.load_reference_meta(conn)
+    assert meta["grade"] == "A" and meta["raw"] == pytest.approx(upgraded.values["raw"])

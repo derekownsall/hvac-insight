@@ -249,10 +249,19 @@ def test_2p_fallback_when_balance_point_unobserved():
 def test_h1_does_not_double_count_house_temp_out_eff():
     days = hand_days(60, seed=5)
     days["out_eff"] = days["out_mean"] - 1.0
+    days["house_mean"] = 68.0
     r = fit_heating(days)
     assert r.ok, r.refusal
     assert r.details["setpoint_source"] == "out_eff"
     assert r.details["setpoint_constrained"] is False
+
+    # P-15: outdoor-only sensor (out_eff without house_mean) must NOT disable indoor setpoint normalization
+    outdoor_only = hand_days(60, seed=5)
+    outdoor_only["out_eff"] = outdoor_only["out_mean"] - 1.0
+    r_out = fit_heating(outdoor_only)
+    assert r_out.ok, r_out.refusal
+    assert r_out.details["setpoint_constrained"] is True
+    assert r_out.details["setpoint_source"] in ("indoor_mean", "setpoint_mean")
 
 
 def test_h2_prefers_wall_s_kwh_and_centers_sun():
@@ -518,3 +527,40 @@ def test_early_intervals_cover_the_truth_and_narrow():
         assert hs >= 0.8 * fits and ht >= 0.8 * fits, (n, fits, hs, ht)
         assert width < prev, (n, width, prev)
         prev = width
+
+
+# ---- peer-review fixes P-1, N-1, P-8, P-10 -----------------------------------------------------------------
+def test_p1_p8_p10_adjust_indoor_false_and_unobserved_flat_region():
+    # P-8: adjust_indoor=False fits against raw out_mean without shifting by indoor_mean / setpoint_mean
+    days = hand_days(50, seed=12, lo=22.0, hi=60.0)
+    days["indoor_mean"] = np.where(days["out_mean"] < 35.0, 64.0, 70.0)
+    r_adj = fit_heating(days, extended=False, adjust_indoor=True)
+    r_raw = fit_heating(days, extended=False, adjust_indoor=False)
+    assert r_adj.ok and r_raw.ok
+    assert r_raw.details.get("adjust_indoor") is False and r_raw.details["setpoint_constrained"] is False
+    assert r_raw.values["heat_loss_index"] != pytest.approx(r_adj.values["heat_loss_index"], abs=0.2)
+
+    # P-1 / N-1: winter-only window (20..55 F, < 3 flat days above true Tb=60 F) constrains 0 <= b0 <= 20 instead of truncating Tb
+    rng = np.random.default_rng(21)
+    n = 45
+    out = np.linspace(20.0, 55.0, n)
+    sun = rng.uniform(1.0, 4.0, n)
+    y = 5.0 + 16.0 * np.maximum(0.0, 60.0 - out) - 15.0 * (sun - sun.mean()) + rng.normal(0, 3.0, n)
+    winter = pd.DataFrame({
+        "runtime_heat_min": np.maximum(0.0, y),
+        "runtime_cool_min": 0.0,
+        "out_mean": out,
+        "sun_kwh": sun,
+        "setpoint_mean": 68.0,
+        "season": "heating",
+        "excluded_reason": pd.Series([None] * n, dtype="object"),
+        "coverage_pct": 100.0,
+    }, index=pd.date_range("2027-01-01", periods=n, freq="D", name="date"))
+    rw = fit_heating(winter)
+    assert rw.ok and rw.details["model_form"] == "3P"
+    assert rw.details["flat_region_observed"] is False
+    assert 0.0 <= rw.values["b0"] <= 20.0
+    assert rw.values["balance_point"] == pytest.approx(60.0, abs=3.0)
+    # Mild cloudy day above Tb must clamp predicted heating runtime to 0.0 (no phantom sun/b0 runtime at 68 F)
+    mild_cloudy = pd.DataFrame({"out_mean": [68.0], "sun_kwh": [0.1], "setpoint_mean": [68.0]})
+    assert float(predict(rw, mild_cloudy).iloc[0]) == 0.0

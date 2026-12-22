@@ -427,12 +427,20 @@ def standardise(x) -> np.ndarray:
     return (a - med) / max(mad, _MAD_REL_FLOOR * max(1.0, abs(med)))
 
 
-def changepoints(x, threshold: float = 0.5, hazard: float = 1 / 90, lag: int = 10) -> list[int]:
+def changepoints(
+    x,
+    threshold: float = 0.5,
+    hazard: float = 1 / 90,
+    lag: int = 10,
+    *,
+    standardise_input: bool = True,
+) -> list[int]:
     """Indices where bocpd's P(change) exceeds ``threshold``, keeping only the strongest
     index within each run of consecutive exceedances.
 
-    ``x`` is standardised internally (``standardise``: median and MAD x 1.4826, floored) because
-    bocpd's Normal-Gamma prior assumes z-scale data; raw values such as BTU/h found nothing.
+    When ``standardise_input=True`` (default), ``x`` is standardised internally (``standardise``:
+    median and MAD x 1.4826, floored) because bocpd's Normal-Gamma prior assumes z-scale data; pass
+    ``standardise_input=False`` when ``x`` has already been converted to autocorrelation-widened z-scores.
     Raises ValueError on non-finite input. On pure noise at the default threshold roughly 8% of
     100-point series produce a false change point (about 1% at threshold 0.8); a real shift of two
     standard deviations is found within 5 points about 99% of the time at 0.5 (89% at 0.8).
@@ -443,7 +451,8 @@ def changepoints(x, threshold: float = 0.5, hazard: float = 1 / 90, lag: int = 1
     a = np.asarray(x, dtype=float).ravel()
     if not np.all(np.isfinite(a)):
         raise ValueError("changepoints input must be finite")
-    p = bocpd(standardise(a), hazard=hazard, lag=lag)
+    z = standardise(a) if standardise_input else a
+    p = bocpd(z, hazard=hazard, lag=lag)
     out: list[int] = []
     i = 0
     while i < len(p):

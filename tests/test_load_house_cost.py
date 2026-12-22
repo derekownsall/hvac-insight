@@ -161,3 +161,48 @@ def test_a_stored_refusal_is_shown_without_running_the_analysis(conn, monkeypatc
     assert api_power._result(conn, now).refusal == "stored reason" and ran == [1]
     store(conn, AnalysisResult.refuse(power.KIND, "no readings"), T0 - 60)               # before the monitor's first
     assert api_power._result(conn, now).refusal == "computed now" and ran == [1, 1]
+
+
+def test_p1_p4_cost_measured_narrow_range_rated_17_and_utility_se_interval(conn):
+    from hvac import config
+
+    # P-1: _measured marks rough=True when observed running outdoor temperature span is < 10 F
+    with conn:
+        conn.execute(
+            "INSERT INTO cycle(start_ts, end_ts, mode, aux, out_temp, complete) VALUES (?,?, 'heat', 0, 34.0, 1)",
+            (T0, T0 + 150 * 60),
+        )
+        conn.executemany(
+            "INSERT INTO power(ts, circuit, watts) VALUES (?, 'heat_pump', 1800.0)",
+            [(T0 + m * 60,) for m in range(150)],
+        )
+    got = cost._measured(conn, "heat")
+    assert got is not None and got["rough"] is True and "narrow" in got["source"]
+
+    # _rated uses expected.draw_points curve when rated_btuh_17 is present alongside rated_btuh_47 and hspf2
+    c2 = db.connect(":memory:")
+    config.set_setting(c2, "electricity_price", "0.15")
+    config.set_setting(c2, "rated_btuh_47", "26000")
+    config.set_setting(c2, "rated_btuh_17", "20000")
+    config.set_setting(c2, "rated_btuh_5", "18000")
+    config.set_setting(c2, "hspf2", "9.5")
+    config.set_setting(c2, "cop_5f", "2.0")
+    rated = cost._rated(c2)
+    assert rated is not None and rated["rough"] is True and rated["kw"] > 0
+
+    # P-4: typical_year propagates hp_kw_se from utility_hp_kw_meta in quadrature into cost interval
+    from datetime import date
+
+    config.set_setting(c2, "utility_hp_kw", "2.0")
+    ny = AnalysisResult(
+        kind="normal_year", ok=True, n=60, grade="B",
+        values={"heating_hours": 1000.0},
+        intervals={"heating_hours": (900.0, 1100.0)},
+    )
+    engine._save(c2, "normal_year", ny, T0 - 86400, T0, T0)
+    ty_no_se = cost.typical_year(c2, date(2027, 1, 1))
+    config.set_setting(c2, "utility_hp_kw_meta", json.dumps({"hp_kw_se": 0.25}))
+    ty_with_se = cost.typical_year(c2, date(2027, 1, 1))
+    w_no = ty_no_se["interval"][1] - ty_no_se["interval"][0]
+    w_se = ty_with_se["interval"][1] - ty_with_se["interval"][0]
+    assert w_se > w_no

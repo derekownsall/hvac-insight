@@ -72,6 +72,12 @@ def _request(payload: dict) -> tuple:
         return ("log", season, log_id, each)
     before = (_date(payload, "before_start"), _date(payload, "before_end"))
     after = (_date(payload, "after_start"), _date(payload, "after_end"))
+    if before[0] > before[1]:
+        raise HTTPException(422, "before_start must not be after before_end")
+    if after[0] > after[1]:
+        raise HTTPException(422, "after_start must not be after after_end")
+    if (before[1] - before[0]).days + 1 > MAX_DAYS_EACH_SIDE or (after[1] - after[0]).days + 1 > MAX_DAYS_EACH_SIDE:
+        raise HTTPException(422, f"each date window may span at most {MAX_DAYS_EACH_SIDE} days")
     return ("dates", season, before, after)
 
 
@@ -105,7 +111,10 @@ def api_compare(request: Request, payload: dict = Body(...)):
         version = jobs.data_version(conn)
         today = _today(request, conn)
     work = jobs.run_with_connection(jobs.conn_factory_of(request), lambda c: run_compare(c, req, today))
-    job = jobs.jobs_of(request.app).submit(("compare", req, version), work)
+    try:
+        job = jobs.jobs_of(request.app).submit(("compare", req, version), work)
+    except jobs.QueueFullError:
+        raise HTTPException(429, "too many background runs queued; wait a moment and try again") from None
     return jobs.respond(job)
 
 

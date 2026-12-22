@@ -208,7 +208,17 @@
   }
 
   const sleep = ms => new Promise(res => setTimeout(res, ms));
+  const redirectLogin = () => { location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search)); return new Promise(() => {}); };
   let seq = 0;
+
+  function setBusyMessage(msg, elapsed) {
+    const busy = document.getElementById('wi-busy');
+    const say = document.getElementById('wi-busy-say') || busy;
+    const el = document.getElementById('wi-busy-elapsed');
+    if (say) say.textContent = msg || '';
+    if (el) el.textContent = elapsed || '';
+    if (busy) busy.hidden = !msg;
+  }
 
   function setRunning(on) {
     running = on;
@@ -219,17 +229,17 @@
   // POST starts a background job (202 + id); poll it until it is done. An older run's answer is ignored.
   async function run() {
     if (running) return;
-    const busy = document.getElementById('wi-busy');
     const changes = Object.assign({}, extra, currentChanges());
-    if (!Object.keys(changes).length) { busy.textContent = 'Nothing to run yet: pick a common change or move a slider first.'; return; }
+    if (!Object.keys(changes).length) { setBusyMessage('Nothing to run yet: pick a common change or move a slider first.', ''); return; }
     const mine = ++seq;
     setRunning(true);
     const started = Date.now();
+    const busyEl = document.getElementById('wi-busy-elapsed');
+    setBusyMessage('Simulating a typical year with and without the change… this takes about a minute.', '');
     const say = () => {
       const s = Math.round((Date.now() - started) / 1000);
-      busy.textContent = 'Simulating a typical year with and without the change… this takes about a minute' + (s >= 5 ? ' (' + s + ' s so far)' : '') + '.';
+      if (busyEl) busyEl.textContent = s >= 5 ? ' (' + s + ' s so far)' : '';
     };
-    say();
     const tick = setInterval(say, 1000);
     try {
       let r = await fetch('/api/whatif', {
@@ -238,20 +248,22 @@
           changes, heat_sp: Number(document.getElementById('wi-heat-sp').value), cool_sp: Number(document.getElementById('wi-cool-sp').value),
         }),
       });
+      if (r.status === 401) return redirectLogin();
       let j = await r.json();
       if (r.status !== 200 && r.status !== 202) throw new Error(typeof j.detail === 'string' ? j.detail : 'the server answered HTTP ' + r.status);
       while (r.status === 202) {
         await sleep(2000);
         if (mine !== seq) return;
         r = await fetch('/api/whatif/jobs/' + encodeURIComponent(j.job));
+        if (r.status === 401) return redirectLogin();
         j = await r.json();
         if (r.status !== 200 && r.status !== 202) throw new Error(typeof j.detail === 'string' ? j.detail : 'the server answered HTTP ' + r.status);
       }
       if (mine !== seq) return;
       show(j);
-      busy.textContent = '';
+      setBusyMessage('', '');
     } catch (e) {
-      if (mine === seq) busy.textContent = 'The what-if could not run: ' + e.message + '. Check the setpoints (40 to 90 °F) and try again.';
+      if (mine === seq) setBusyMessage('The what-if could not run: ' + e.message + '. Check the setpoints (40 to 90 °F) and try again.', '');
     } finally {
       clearInterval(tick);
       if (mine === seq) setRunning(false);
@@ -260,6 +272,7 @@
 
   async function main() {
     const r = await fetch('/api/whatif');
+    if (r.status === 401) return redirectLogin();
     if (!r.ok) throw new Error('the planner settings could not be read (HTTP ' + r.status + ')');
     info = await r.json();
     const status = document.getElementById('wi-status');

@@ -22,7 +22,7 @@
     <label for="wi-cool-sp">Cooling setpoint (°F)</label> <input id="wi-cool-sp" type="number" min="40" max="90" step="1" inputmode="numeric">
   </fieldset>
   <p class="tool-actions"><button id="wi-run" type="button" class="btn btn-primary">Run what-if</button> <button id="wi-reset" type="button" class="btn">Set all changes back to zero</button></p>
-  <p id="wi-busy" class="waiting" role="status"></p>
+  <p id="wi-busy" class="waiting" hidden><span id="wi-busy-say" role="status"></span><span id="wi-busy-elapsed" aria-hidden="true"></span></p>
 </section>
 <section aria-labelledby="wi-results-ask">
   <h2 class="ask" id="wi-results-ask">What would it change?</h2>

@@ -126,8 +126,13 @@ def api_whatif_run(request: Request, payload: dict = Body(...)):
     with db_session(request) as conn:
         req = whatif_request(conn, payload)
         version = jobs.data_version(conn)
-    job = jobs.jobs_of(request.app).submit(
-        ("whatif", req, version, whatif.N_DRAWS), jobs.run_with_connection(jobs.conn_factory_of(request), lambda c: compute_whatif(c, req)))
+    try:
+        job = jobs.jobs_of(request.app).submit(
+            ("whatif", req, version, whatif.N_DRAWS),
+            jobs.run_with_connection(jobs.conn_factory_of(request), lambda c: compute_whatif(c, req)),
+        )
+    except jobs.QueueFullError:
+        raise HTTPException(429, "too many background runs queued; wait a moment and try again") from None
     return jobs.respond(job)
 
 

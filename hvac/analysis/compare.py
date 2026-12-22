@@ -137,8 +137,8 @@ class Season:
     def slope(self) -> str:
         return "heat_loss_index" if self.mode == "heat" else "heat_gain_index"
 
-    def fit(self, days: pd.DataFrame) -> AnalysisResult:
-        return changepoint.fit_heating(days) if self.mode == "heat" else changepoint.fit_cooling(days)
+    def fit(self, days: pd.DataFrame, hours: pd.DataFrame | None = None, tz: str = "America/New_York") -> AnalysisResult:
+        return (changepoint.fit_heating if self.mode == "heat" else changepoint.fit_cooling)(days, hours=hours, tz=tz)
 
     def refuse_early(self, period: str, n: int) -> str:
         return (REFUSE_EARLY if self.mode == "heat" else REFUSE_EARLY_COOL).format(period=period, n=n)
@@ -168,6 +168,21 @@ def _days(conn: sqlite3.Connection, tz: str, first: date, last: date) -> pd.Data
     if len(days):
         days = days[(days.index >= pd.Timestamp(first)) & (days.index <= pd.Timestamp(last))]
     return days
+
+
+def _hours_weather(conn: sqlite3.Connection, tz: str, first: date, last: date) -> pd.DataFrame | None:
+    """Hourly outdoor temperature frame aligned to [H, H+1h) interval starts for degree-hour baseline fits."""
+    a, b = local_day_bounds(first, tz)[0], local_day_bounds(last, tz)[1]
+    wx = load_weather(conn, a, b + pd.Timedelta(hours=1), "1h")
+    if len(wx) == 0 or "temp" not in wx.columns:
+        return None
+    wx_t = pd.to_numeric(wx["temp"], errors="coerce")
+    wx_t.index = pd.DatetimeIndex(wx_t.index).as_unit("ns")
+    grid = pd.date_range(a, b, freq="1h", inclusive="left", name="ts").as_unit("ns")
+    here = wx_t.reindex(grid)
+    ahead = wx_t.reindex(grid + pd.Timedelta(hours=1))
+    ahead.index = grid
+    return pd.DataFrame({"temp": (here + ahead) / 2.0}, index=grid)
 
 
 def _config_changes(conn: sqlite3.Connection, tz: str, first: date, last: date) -> list[dict]:
@@ -438,7 +453,11 @@ def _normal_year(conn, tz, before_fit: AnalysisResult, after_days: pd.DataFrame,
     days = normal_year.typical_days(typical, tz)
     if days["out_mean"].notna().sum() < 0.9 * len(days):
         return None, None, {"normal_year_note": "the stored typical year has too few temperatures; run `python -m hvac weather normals` again"}
-    after_fit = season.fit(after_days)
+    if len(after_days):
+        ahours = _hours_weather(conn, tz, after_days.index[0].date(), after_days.index[-1].date())
+    else:
+        ahours = None
+    after_fit = season.fit(after_days, hours=ahours, tz=tz)
     if not after_fit.ok:
         return None, None, {"normal_year_note": f"the after period cannot be rated alone: {after_fit.refusal}"}
     if after_fit.details.get("early"):
@@ -685,7 +704,8 @@ def _compare(conn: sqlite3.Connection, before: tuple, after: tuple, season: Seas
             n=len(ua), periods=periods, usable_days=counts, before_range_f=[lo, hi], days_outside=outside,
         )
 
-    fit = season.fit(bdays)
+    bhours = _hours_weather(conn, tz, b0, b1)
+    fit = season.fit(bdays, hours=bhours, tz=tz)
     if not fit.ok:
         return _refusal(f"the before period's {season.name} model could not be fitted: {fit.refusal}", n=fit.n, periods=periods, usable_days=counts)
     if fit.details.get("early"):
@@ -775,7 +795,7 @@ def _compare(conn: sqlite3.Connection, before: tuple, after: tuple, season: Seas
     else:
         details["model_note"] = why
     details["caveats"] = caveats + _season_caveats(weather, details["method"], season)
-    if (fit.details or {}).get("balance_point_observed") is False:
+    if details["method"] != "thermal model" and (fit.details or {}).get("balance_point_observed") is False:
         details["caveats"].append(
             "the before period had no flat-side days to observe the balance point (2P linear model used); "
             "the comparison grade is capped at C"
@@ -805,7 +825,7 @@ def _compare(conn: sqlite3.Connection, before: tuple, after: tuple, season: Seas
         intervals[f"normal_year_{season.name}_hours_change"] = hiv
 
     out_grade = fit.grade
-    if (fit.details or {}).get("balance_point_observed") is False and out_grade in ("A", "B"):
+    if details["method"] != "thermal model" and (fit.details or {}).get("balance_point_observed") is False and out_grade in ("A", "B"):
         out_grade = "C"
     return AnalysisResult(kind=KIND, ok=True, n=int(fit.n), grade=out_grade, values=values, intervals=intervals,
                           metrics={"cv_rmse": fit.metrics.get("cv_rmse", float("nan"))}, details=details)

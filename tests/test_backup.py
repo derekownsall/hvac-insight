@@ -275,3 +275,141 @@ def test_download_is_refused_for_other_sites_and_names(data):
     assert c.post("/api/setup/backup", headers={"Origin": "http://elsewhere.example"}).status_code == 403
     assert c.post("/api/setup/backup", headers={"Host": "elsewhere.example"}).status_code == 403
     assert c.get("/api/setup/backup").status_code == 405   # a link on another page cannot start it
+
+
+def test_heat_system_scrubbed_and_short_or_key_named_topics_never_corrupt_json(tmp_path):
+    folder = tmp_path / "d"
+    folder.mkdir()
+    conn = db.connect(folder / "hvac.sqlite3")
+    # Short topic (< 8 chars) and a topic matching a JSON schema key if >= 8 chars:
+    config.set_setting(conn, "ntfy_topic", "mode")
+    with conn:
+        conn.execute(
+            "INSERT INTO heat_system(id, name, source, entities, device_mac, power_entity, units, tons, backup) "
+            "VALUES (2, 'Upstairs', 'smarthvac', 'climate.secret_room', 'AABBCCDDEE11', 'sensor.secret_power', 1, 2.0, 'none')"
+        )
+        conn.execute(
+            "INSERT INTO day(date, data_json, coverage_pct) VALUES ('2026-12-01', ?, 100.0)",
+            (json.dumps({"mode": "heating", "runtime_heat_min": 120.0}),),
+        )
+    conn.close()
+
+    backup.write_backup(folder, tmp_path / "short.zip")
+    with zipfile.ZipFile(tmp_path / "short.zip") as z:
+        z.extract("hvac.sqlite3", tmp_path / "ext1")
+    hs = rows(tmp_path / "ext1" / "hvac.sqlite3", "SELECT device_mac, entities, power_entity FROM heat_system WHERE id = 2")[0]
+    assert hs == ("removed", "", "")
+    day_raw = rows(tmp_path / "ext1" / "hvac.sqlite3", "SELECT data_json FROM day WHERE date = '2026-12-01'")[0][0]
+    assert json.loads(day_raw) == {"mode": "heating", "runtime_heat_min": 120.0}
+
+    # Now test a >= 8 char topic that happens to equal a JSON key ("runtime_heat_min")
+    conn = db.connect(folder / "hvac.sqlite3")
+    config.set_setting(conn, "ntfy_topic", "runtime_heat_min")
+    with conn:
+        conn.execute("INSERT INTO alert(kind, ts, message) VALUES ('x', 1, 'sent to runtime_heat_min')")
+    conn.close()
+
+    backup.write_backup(folder, tmp_path / "keytopic.zip")
+    with zipfile.ZipFile(tmp_path / "keytopic.zip") as z:
+        z.extract("hvac.sqlite3", tmp_path / "ext2")
+    day_raw2 = rows(tmp_path / "ext2" / "hvac.sqlite3", "SELECT data_json FROM day WHERE date = '2026-12-01'")[0][0]
+    assert json.loads(day_raw2) == {"mode": "heating", "runtime_heat_min": 120.0}
+    alert_msg = rows(tmp_path / "ext2" / "hvac.sqlite3", "SELECT message FROM alert")[0][0]
+    assert "runtime_heat_min" not in alert_msg and "removed" in alert_msg
+
+
+def test_full_backup_and_weekly_auto_backup_pruning(data, tmp_path, monkeypatch, capsys):
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["backup", "full.zip", "--full"]) == 0
+    assert "Full local backup" in capsys.readouterr().out
+    with zipfile.ZipFile(tmp_path / "full.zip") as z:
+        z.extract("hvac.sqlite3", tmp_path / "full_out")
+    settings = dict(rows(tmp_path / "full_out" / "hvac.sqlite3", "SELECT key, value FROM setting"))
+    assert settings["ntfy_topic"] == "my-private-topic-444"
+    rec = json.loads(rows(tmp_path / "full_out" / "hvac.sqlite3", "SELECT payload_json FROM raw_event WHERE source = 'record'")[0][0])
+    assert rec["macAddress"] == "AA"
+
+    t0 = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
+    first = backup.maybe_auto_backup(data, now=t0)
+    assert first is not None and first.name == "auto-2026-11-01.zip"
+    # Within 7 days -> skipped
+    assert backup.maybe_auto_backup(data, now=t0 + timedelta(days=3)) is None
+    # Create 5 weekly backups total -> oldest pruned so only newest 4 remain
+    for w in range(1, 5):
+        made = backup.maybe_auto_backup(data, now=t0 + timedelta(days=7 * w))
+        assert made is not None
+    kept = sorted(p.name for p in (data / "backups").glob("auto-*.zip"))
+    assert len(kept) == 4
+    assert "auto-2026-11-01.zip" not in kept
+    assert kept[-1] == "auto-2026-11-29.zip"
+
+
+async def test_redacted_backup_restore_live_poll_and_rebuild_keeps_100_pct_history(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from hvac.collector import Collector, ingest, replay, store_raw
+
+    fix = Path(__file__).parent / "fixtures"
+    real_mac = "AABBCCDDEE00"
+    t0 = 1797193540
+
+    src_dir = tmp_path / "src_data"
+    src_dir.mkdir()
+    conn = db.connect(src_dir / "hvac.sqlite3")
+    config.set_setting(conn, "device_mac", real_mac)
+
+    dev = json.loads((fix / "device_record.json").read_text(encoding="utf-8"))
+    live1 = json.loads((fix / "live_state_update.json").read_text(encoding="utf-8"))
+    live2 = json.loads((fix / "live_state_update.json").read_text(encoding="utf-8"))
+    live2["action"]["equipment_status"] = 0
+    live2["action"]["equipment_status_timestamp"] = t0 + 180
+    live2["lat_env_var"]["temperature"] = "70"
+
+    for ts, source, payload in ((t0, "record", dev), (t0 + 60, "live", live1), (t0 + 240, "live", live2)):
+        rid = store_raw(conn, source, payload, ts)
+        ingest(conn, rid, source, payload, ts, real_mac)
+    assert conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0] == 2
+    conn.close()
+
+    # 1. Write share-safe redacted backup (scrubs macAddress/mac_address to "removed" and deletes device_mac setting)
+    zip_path = tmp_path / "redacted.zip"
+    backup.write_backup(src_dir, zip_path)
+
+    # 2. Restore into fresh data folder
+    dst_dir = tmp_path / "restored_data"
+    monkeypatch.setenv("HVAC_DATA", str(dst_dir))
+    backup.restore(zip_path, dst_dir)
+
+    rconn = db.connect(dst_dir / "hvac.sqlite3")
+    assert config.get_setting(rconn, "device_mac") == ""
+    raw_macs = [
+        json.loads(r[0]).get("macAddress") or json.loads(r[0]).get("mac_address")
+        for r in rconn.execute("SELECT payload_json FROM raw_event ORDER BY id").fetchall()
+    ]
+    assert raw_macs == ["removed", "removed", "removed"]
+
+    # 3. Live poll reconnects to the real thermostat and sets real device_mac
+    live_dev = json.loads((fix / "device_record.json").read_text(encoding="utf-8"))
+    live_dev["latEnv"]["temp"] = 71.0
+    live_dev["preferences"]["equipmentStatus"] = 1
+    live_dev["preferences"]["equipmentStatusTimestamp"] = t0 + 500
+
+    class FakeCloud:
+        async def devices_raw(self):
+            return {"data": {"listDevices": [live_dev]}}
+
+    col = Collector(rconn, FakeCloud(), "", now=lambda: t0 + 540)
+    await col.poll_once()
+    assert config.get_setting(rconn, "device_mac") == real_mac
+    assert rconn.execute("SELECT COUNT(*) FROM sample").fetchone()[0] == 3
+    rconn.close()
+
+    # 4. Run full `hvac rebuild` / `replay`: 100% of historical samples MUST survive!
+    rconn2 = db.connect(dst_dir / "hvac.sqlite3")
+    replayed = replay(rconn2, now=t0 + 600)
+    assert replayed == 4
+    temps = [r[0] for r in rconn2.execute("SELECT indoor_temp FROM sample ORDER BY ts").fetchall()]
+    assert temps == [69.0, 70.0, 71.0]
+    rconn2.close()

@@ -1,4 +1,4 @@
-﻿/* HVAC Insight dashboard. Every page draws from the JSON API; text always goes in with textContent
+/* HVAC Insight dashboard. Every page draws from the JSON API; text always goes in with textContent
    (never as markup), so log notes and file names cannot inject markup.
    Each page answers questions: an .answer sentence built from the API's numbers (the key number in .num),
    a chart, then quieter details. Anything the API cannot answer yet is shown in a .waiting block that
@@ -25,18 +25,29 @@
   }
   const $ = (sel, root) => (root || document).querySelector(sel);
   const fin = v => typeof v === 'number' && isFinite(v);
-  const num = (v, d) => fin(v) ? Number(v).toLocaleString('en-US', { minimumFractionDigits: d == null ? 1 : d, maximumFractionDigits: d == null ? 1 : d }).replace(/^-/, 'âˆ’') : 'â€“';
+  const num = (v, d) => fin(v) ? Number(v).toLocaleString('en-US', { minimumFractionDigits: d == null ? 1 : d, maximumFractionDigits: d == null ? 1 : d }).replace(/^-/, '−') : '–';
   const text = (id, s) => { const e = document.getElementById(id); if (e) e.textContent = s; return e; };
   const clean = kids => kids.flat().filter(k => k != null && k !== false);
   const add = (el, ...kids) => { el.append(...clean(kids)); return el; };
   const fill = (el, ...kids) => { el.replaceChildren(...clean(kids)); return el; };
   const put = (id, ...kids) => { const e = document.getElementById(id); if (e) e.replaceChildren(...kids.flat().filter(k => k != null && k !== false)); return e; };
   const cssVar = (name, fb) => (getComputedStyle(document.documentElement).getPropertyValue(name) || '').trim() || fb;
-  const C = {
-    ink: cssVar('--ink', '#1E2A36'), ink2: cssVar('--ink-2', '#5B6878'), rule: cssVar('--rule', '#CBD3DC'), action: cssVar('--action', '#2F6FA6'),
-    ok: cssVar('--ok', '#2E7D4F'), caution: cssVar('--caution', '#A36A00'), problem: cssVar('--problem', '#B3261E'),
-    warm: '#D9412B', sun: '#F6A21E',
-  };
+  const C = { warm: '#D9412B', sun: '#F6A21E' };
+  function refreshPalette() {
+    C.ink = cssVar('--ink', '#1E2A36');
+    C.ink2 = cssVar('--ink-2', '#5B6878');
+    C.rule = cssVar('--rule', '#CBD3DC');
+    C.action = cssVar('--action', '#2F6FA6');
+    C.ok = cssVar('--ok', '#166534');
+    C.caution = cssVar('--caution', '#92400E');
+    C.problem = cssVar('--problem', '#B91C1C');
+  }
+  refreshPalette();
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (typeof mq.addEventListener === 'function') mq.addEventListener('change', refreshPalette);
+  }
+  const isCoarse = () => !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
   const Thermal = window.Thermal || { stops: ['#1B1446', '#7A1F7E', '#D9412B', '#F6A21E', '#FDF1B0'], lo: -5, hi: 75, color: () => C.warm };
   const rgba = (hex, a) => { const n = hex.replace('#', ''); return 'rgba(' + [0, 2, 4].map(i => parseInt(n.slice(i, i + 2), 16)).join(',') + ',' + a + ')'; };
   const esc = s => String(s).replace(/[&<>"']/g, ch => '&#' + ch.charCodeAt(0) + ';');
@@ -47,7 +58,7 @@
   const NT = (txt, unit) => [h('span', { class: 'num' }, txt), ...(unit ? [h('span', { class: 'unit' }, unit)] : [])];
   // a duration as numbers with h / min units
   function D(min) {
-    if (!fin(min)) return NT('â€“');
+    if (!fin(min)) return NT('–');
     const m = Math.round(min);
     return m >= 60 ? [...NT(String(Math.floor(m / 60)), 'h'), ' ', ...NT(String(m % 60).padStart(2, '0'), 'min')] : NT(String(m), 'min');
   }
@@ -60,7 +71,7 @@
     const tech = r.grade === 'insufficient' ? 'fit: insufficient' : 'fit grade ' + r.grade;
     return h('span', {
       class: 'grade grade-' + r.grade,
-      title: 'How reliable this estimate is â€” not a grade of your house or heat pump (n = ' + r.n + ').',
+      title: 'How reliable this estimate is — not a grade of your house or heat pump (n = ' + r.n + ').',
     }, h('span', { class: 'g-plain' }, plain), h('span', { class: 'g-tech' }, tech));
   };
   // The heating and cooling baselines (cp_heat, cp_cool and their night-only forms) give an early estimate from 5 usable days
@@ -78,7 +89,10 @@
 
   async function api(path, opts) {
     const r = await fetch(path, opts);
-    if (r.status === 401) location.assign('/login');   // the session ended
+    if (r.status === 401) {
+      location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search));
+      return new Promise(() => {});
+    }
     let body = null;
     try { body = await r.json(); } catch (e) { /* not JSON */ }
     if (!r.ok) throw new Error((body && body.detail) || ('the server answered ' + r.status));
@@ -90,12 +104,12 @@
   const fmtClock = new Intl.DateTimeFormat('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' });
   const fmtStamp = new Intl.DateTimeFormat('en-US', { timeZone: TZ, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   const fmtDay = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric' });
-  const clock = ms => ms == null ? 'â€“' : fmtClock.format(ms);
-  const stamp = ms => ms == null ? 'â€“' : fmtStamp.format(ms);
-  const day = iso => iso ? fmtDay.format(new Date(iso.slice(0, 10) + 'T12:00:00Z')) : 'â€“';
+  const clock = ms => ms == null ? '–' : fmtClock.format(ms);
+  const stamp = ms => ms == null ? '–' : fmtStamp.format(ms);
+  const day = iso => iso ? fmtDay.format(new Date(iso.slice(0, 10) + 'T12:00:00Z')) : '–';
   const todayLocal = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date());
   function duration(min) {
-    if (min == null || !isFinite(min)) return 'â€“';
+    if (min == null || !isFinite(min)) return '–';
     const m = Math.round(min);
     return m >= 60 ? Math.floor(m / 60) + ' h ' + String(m % 60).padStart(2, '0') + ' min' : m + ' min';
   }
@@ -186,10 +200,10 @@
     chart.setOption({
       useUTC: true, animation: false,
       grid: [{ left: 44, right: 14, top: 16, bottom: 74 }, { left: 44, right: 14, height: 22, bottom: 30 }],
-      tooltip: { trigger: 'axis', confine: true, valueFormatter: v => fin(v) ? v.toFixed(1) + ' Â°F' : 'no reading' },
+      tooltip: { trigger: 'axis', confine: true, valueFormatter: v => fin(v) ? v.toFixed(1) + ' °F' : 'no reading' },
       axisPointer: { link: [{ xAxisIndex: 'all' }] },
       xAxis: [0, 1].map(i => ({ type: 'time', gridIndex: i, min: wall(begin), max: wall(end), axisLine: { show: i === 1 }, axisTick: { show: false }, axisLabel: { show: i === 1, hideOverlap: true }, splitLine: { show: false } })),
-      yAxis: [{ type: 'value', scale: true, axisLabel: { formatter: '{value}Â°' } }, { type: 'value', gridIndex: 1, min: 0, max: 1, show: false }],
+      yAxis: [{ type: 'value', scale: true, axisLabel: { formatter: '{value}°' } }, { type: 'value', gridIndex: 1, min: 0, max: 1, show: false }],
       visualMap: [thermalMap(0, 1)],
       series: [
         { name: 'Outside', type: 'line', showSymbol: false, smooth: true, lineStyle: { width: 4 }, areaStyle: { opacity: 0.22 }, data: outside },
@@ -228,16 +242,16 @@
 
   // ---- hot weather, for the Now page and the weather page ------------------------------------------
   const hotVerdict = (high, limit) => limit == null ? null : high >= limit ? ['status-problem', 'Yes, it may be.'] : high >= limit - 5 ? ['status-caution', 'Possibly.'] : ['status-ok', 'No.'];
-  const holdSentence = d => d.hold_h != null ? 'with the cooling off the house would take ' + num(d.hold_h, 1) + ' h to warm 10 Â°F' : null;
+  const holdSentence = d => d.hold_h != null ? 'with the cooling off the house would take ' + num(d.hold_h, 1) + ' h to warm 10 °F' : null;
 
   function nowHot(hot, box) {
     const d = hot.day, lim = hot.limit;
     if (d.ok) {
       const verdict = hotVerdict(d.high_f, lim && lim.limit_f), hold = holdSentence(d);
       fill(box, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null,
-        d.day === 'today' ? 'The hottest still to come today is ' : 'Tomorrow\'s high is ', ...N(d.high_f, 0, 'Â°F'), hold ? '; ' + hold + '.' : '.');
+        d.day === 'today' ? 'The hottest still to come today is ' : 'Tomorrow\'s high is ', ...N(d.high_f, 0, '°F'), hold ? '; ' + hold + '.' : '.');
     } else box.replaceChildren(h('span', { class: 'waiting' }, sentence(d.message)));
-    text('now-cold-sub', lim ? 'The heat pump keeps up until it is about ' + num(lim.limit_f, 0) + ' Â°F outside' + (lim.interval ? ' (' + range(lim.interval, 0) + ')' : '') + ', from the ' + (lim.kind === 'hot_limit_phys' ? 'thermal model' : 'measured hours') + '.' : 'The hot limit is not known yet: it needs hot days of cooling.');
+    text('now-cold-sub', lim ? 'The heat pump keeps up until it is about ' + num(lim.limit_f, 0) + ' °F outside' + (lim.interval ? ' (' + range(lim.interval, 0) + ')' : '') + ', from the ' + (lim.kind === 'hot_limit_phys' ? 'thermal model' : 'measured hours') + '.' : 'The hot limit is not known yet: it needs hot days of cooling.');
   }
 
   /* What the Now page says about running and the setting. In auto the direction is what the equipment last did; until
@@ -249,8 +263,8 @@
         : s.mode_name === 'off' ? 'No, the system is switched off.' : 'No, it is idle.';
     const auto = s.auto ? ' (auto mode)' : '';
     const setting = s.mode_name === 'auto'
-      ? 'Set to ' + num(s.heat_sp, 0) + ' Â°F for heating and ' + num(s.cool_sp, 0) + ' Â°F for cooling' + auto
-      : 'Set to ' + num(s.setpoint, 0) + ' Â°F for ' + (s.mode_name === 'off' ? 'nothing (off)' : word) + auto;
+      ? 'Set to ' + num(s.heat_sp, 0) + ' °F for heating and ' + num(s.cool_sp, 0) + ' °F for cooling' + auto
+      : 'Set to ' + num(s.setpoint, 0) + ' °F for ' + (s.mode_name === 'off' ? 'nothing (off)' : word) + auto;
     return { status, setting };
   }
   // end nowWords
@@ -264,6 +278,7 @@
       inFlight = true;
       let j;
       try { j = await api('/api/now'); } catch (e) {
+        setOfflinePill();
         showBanner({ level: 'error', text: 'Cannot reach the dashboard server (' + e.message + '). Check that HVAC Insight is running on this PC.' });
         inFlight = false;
         return;
@@ -300,11 +315,11 @@
         status.replaceChildren(nowWords(s).status);
         text('now-since', s.mode_name === 'off' ? '' : [s.idle_since ? 'Stopped at ' + clock(s.idle_since) + '.' : '', s.hold_active ? 'Holding the setting.' : ''].join(' ').trim());
       }
-      put('now-indoor', ...(s && fin(s.indoor_temp) ? N(s.indoor_temp, 1, 'Â°F') : [h('span', { class: 'waiting' }, 'No reading yet.')]));
+      put('now-indoor', ...(s && fin(s.indoor_temp) ? N(s.indoor_temp, 1, '°F') : [h('span', { class: 'waiting' }, 'No reading yet.')]));
       text('now-setpoint', s ? nowWords(s).setting + (fin(s.indoor_rh) ? ', ' + num(s.indoor_rh, 0) + '% humidity.' : '.') : '');
       const o = j.outdoor;
-      put('now-outdoor', ...(o && fin(o.temp) ? N(o.temp, 1, 'Â°F') : [h('span', { class: 'waiting' }, 'No recent weather.')]));
-      text('now-outdoor-sub', o ? 'Wind ' + num(o.wind, 0) + ' mph' + (!fin(o.ghi) || !(o.sun_elevation > 0) ? '' : o.ghi > 450 ? ', bright sun' : o.ghi > 150 ? ', some sun' : ', little sun') + (o.station ? ' Â· ' + o.station + (fin(o.ts) && fin(j.now) && j.now - o.ts >= 60000 ? ' (' + ago((j.now - o.ts) / 1000) + ' ago)' : '') : '') + '.' : 'Weather is fetched every 15 minutes once the location is set in Settings.');
+      put('now-outdoor', ...(o && fin(o.temp) ? N(o.temp, 1, '°F') : [h('span', { class: 'waiting' }, 'No recent weather.')]));
+      text('now-outdoor-sub', o ? 'Wind ' + num(o.wind, 0) + ' mph' + (!fin(o.ghi) || !(o.sun_elevation > 0) ? '' : o.ghi > 450 ? ', bright sun' : o.ghi > 150 ? ', some sun' : ', little sun') + (o.station ? ' · ' + o.station + (fin(o.ts) && fin(j.now) && j.now - o.ts >= 60000 ? ' (' + ago((j.now - o.ts) / 1000) + ' ago)' : '') : '') + '.' : 'Weather is fetched every 15 minutes once the location is set in Settings.');
       rail(o && fin(o.temp) ? [{ temp: o.temp, label: 'now outside', kind: 'now' }] : [], { animate: first });
       first = false;
 
@@ -320,14 +335,14 @@
         if (fin(j.today.duty_pct)) extra.push(num(j.today.duty_pct, 0) + '% duty');
         if (fin(j.today.cycles)) extra.push(j.today.cycles + (j.today.cycles === 1 ? ' cycle' : ' cycles'));
         put('now-today-sub', ...(y ? ['By this time yesterday: ', whole(y.by_now_min), ' All of yesterday: ', whole(y.runtime_min)] : ['So far today.']),
-          extra.length ? ' Â· ' + extra.join(', ') + '.' : '', gaps ? ' ' + gaps : '');
+          extra.length ? ' · ' + extra.join(', ') + '.' : '', gaps ? ' ' + gaps : '');
       }
       const ye = j.yesterday_expected;
       const yeEl = document.getElementById('now-expected');
       if (yeEl) {
         yeEl.hidden = !ye;
         if (ye) {
-          const sign = ye.diff_pct > 0 ? '+' : ye.diff_pct < 0 ? 'âˆ’' : '';
+          const sign = ye.diff_pct > 0 ? '+' : ye.diff_pct < 0 ? '−' : '';
           yeEl.textContent = 'Yesterday ran ' + num(ye.actual_min, 0) + ' min (' + sign + num(Math.abs(ye.diff_pct), 0) + '% vs. expected ' + num(ye.expected_min, 0) + ' min for that weather).';
         }
       }
@@ -356,13 +371,19 @@
           const totParts = [];
           if (fin(fc.total_heat_h)) totParts.push(num(fc.total_heat_h, 0) + ' h heating');
           if (fin(fc.total_cost)) totParts.push('~$' + num(fc.total_cost, 2) + ' est.');
-          text('now-forecast-tot', totParts.join(' Â· '));
+          text('now-forecast-tot', totParts.join(' · '));
           fcStrip.replaceChildren(...fc.days.map(d => {
             const cls = 'fc-day' + (d.risk === 'problem' ? ' fc-problem' : d.risk === 'caution' ? ' fc-caution' : '');
+            const riskBadge = d.risk === 'problem'
+              ? h('span', { class: 'fc-risk fc-risk-problem' }, 'Below limit')
+              : d.risk === 'caution'
+                ? h('span', { class: 'fc-risk fc-risk-caution' }, 'Near limit')
+                : null;
             return h('div', { class: cls },
               h('span', { class: 'fc-label' }, d.label),
-              h('span', { class: 'fc-temps' }, num(d.high_f, 0) + 'Â° / ' + num(d.low_f, 0) + 'Â°'),
-              h('span', { class: 'fc-run' }, fin(d.heat_h) ? num(d.heat_h, 1) + ' h' : 'â€”'),
+              h('span', { class: 'fc-temps' }, num(d.high_f, 0) + '° / ' + num(d.low_f, 0) + '°'),
+              riskBadge,
+              h('span', { class: 'fc-run' }, fin(d.heat_h) ? num(d.heat_h, 1) + ' h' : '—'),
               h('span', { class: 'fc-cost' }, fin(d.est_cost) ? '$' + num(d.est_cost, 2) : ''));
           }));
         }
@@ -402,20 +423,20 @@
       }
       const cooling = !!s && s.mode_name === 'cool';
       const effect = cooling ? j.sun.sun_added_min : j.sun.sun_saved_min;
-      document.getElementById('now-sun-card').hidden = effect == null;   // kWh/mÂ² alone tells nobody anything
+      document.getElementById('now-sun-card').hidden = effect == null;   // kWh/m² alone tells nobody anything
       text('now-sun-ask', cooling ? 'How much did the sun cost today?' : 'How much did the sun help today?');
-      text('now-sun', j.sun.sun_kwh == null ? 'No sun figure yet today.' : 'Sun so far today: ' + num(j.sun.sun_kwh, 2) + ' kWh/mÂ².');
+      text('now-sun', j.sun.sun_kwh == null ? 'No sun figure yet today.' : 'Sun so far today: ' + num(j.sun.sun_kwh, 2) + ' kWh/m².');
       text('now-sun-sub', effect == null ? '' : (cooling ? 'It added about ' + num(effect, 0) + ' min of cooling' : 'It saved about ' + num(effect, 0) + ' min of heating') + ' (same-day effect only).');
       const gain = j.heat_gain;
       document.getElementById('now-cooling').hidden = !(gain && (gain.ok || j.cooling_weather));
       if (gain && (gain.ok || j.cooling_weather)) {
         dayMeter('cool-meter', 'now-heatgain', 'cooling days', j.cool_progress);
-        hvacResult(document.getElementById('now-heatgain'), gain, { keys: ['heat_gain_index'], before: 'About ', unit: 'min', after: ' of cooling for each Â°F-day.', digits: 1, early: true });
+        hvacResult(document.getElementById('now-heatgain'), gain, { keys: ['heat_gain_index'], before: 'About ', unit: 'min', after: ' of cooling for each °F-day.', digits: 1, early: true });
         const year = j.normal_year && j.normal_year.ok ? j.normal_year.values.cooling_hours : null;
         text('now-coolyear', year == null ? '' : 'About ' + num(year, 0) + ' h of cooling in a typical weather year.');
       }
 
-      hvacResult(document.getElementById('now-heatloss'), j.heat_loss, { keys: ['heat_loss_index'], before: 'About ', unit: 'min', after: ' of heating for each Â°F-day.', digits: 1, early: true });
+      hvacResult(document.getElementById('now-heatloss'), j.heat_loss, { keys: ['heat_loss_index'], before: 'About ', unit: 'min', after: ' of heating for each °F-day.', digits: 1, early: true });
       hvacResult(document.getElementById('now-normalyear'), j.normal_year, { keys: ['heating_hours'], before: 'About ', unit: 'h', after: ' of heating in a typical weather year.', digits: 0 });
       if (j.normal_year && j.normal_year.ok && !fin(j.normal_year.values.heating_hours))
         document.getElementById('now-normalyear').replaceChildren(h('p', { class: 'waiting' }, 'No heating figure. ' + sentence(j.normal_year.heating_note || 'none is available yet')));
@@ -428,10 +449,10 @@
       if (j.hot) nowHot(j.hot, cold);
       else if (ct && ct.ok) {
         const verdict = !lim ? null : ct.low_f <= lim.limit_f ? ['status-problem', 'Yes, it may be.'] : ct.low_f <= lim.limit_f + 5 ? ['status-caution', 'Possibly.'] : ['status-ok', 'No.'];
-        fill(cold, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null, 'Tonight\'s low is ', ...N(ct.low_f, 0, 'Â°F'),
-          ct.hold_h != null ? '; with the heat off the house would take ' + num(ct.hold_h, 1) + ' h to fall 10 Â°F.' : '.');
+        fill(cold, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null, 'Tonight\'s low is ', ...N(ct.low_f, 0, '°F'),
+          ct.hold_h != null ? '; with the heat off the house would take ' + num(ct.hold_h, 1) + ' h to fall 10 °F.' : '.');
       } else cold.replaceChildren(h('span', { class: 'waiting' }, sentence(ct ? ct.message : 'no forecast yet')));
-      if (!j.hot) text('now-cold-sub', lim ? (lim.limit_kind === 'continuous_run' ? 'Runs continuously below about ' : 'The heat pump keeps up down to about ') + num(lim.limit_f, 0) + ' Â°F' + (lim.interval ? ' (' + range(lim.interval, 0) + ')' : '') + ', from the ' + (lim.kind === 'cold_limit_phys' ? 'thermal model' : 'measured hours') + '.' : 'The cold limit is not known yet: it needs cold heating hours.');
+      if (!j.hot) text('now-cold-sub', lim ? (lim.limit_kind === 'continuous_run' ? 'Runs continuously below about ' : 'The heat pump keeps up down to about ') + num(lim.limit_f, 0) + ' °F' + (lim.interval ? ' (' + range(lim.interval, 0) + ')' : '') + ', from the ' + (lim.kind === 'cold_limit_phys' ? 'thermal model' : 'measured hours') + '.' : 'The cold limit is not known yet: it needs cold heating hours.');
 
       const c = j.collector;
       const link = document.getElementById('now-link');
@@ -494,17 +515,18 @@
     for (const b of d.bands.running) areas.push(band(b, b.mode === 'cool' ? rgba(C.action, 0.2) : rgba(C.sun, 0.28), b.mode + (b.aux ? ' + backup heat' : '') + (b.complete ? '' : ' (incomplete)')));
     for (const t of d.tags) areas.push(band(t, t.state === 'suggested' ? rgba(C.ok, 0.07) : rgba(C.ok, 0.16), t.tag));
     const marks = d.log.map(m => ({ xAxis: W(m.ts), name: m.title, label: { formatter: () => m.title, rotate: 90, position: 'insideEndTop', color: C.ink2 } }));
+    const coarse = isCoarse();
     return {
       useUTC: true,
       animation: false,
       tooltip: { trigger: 'axis', confine: true },
       legend: { type: 'scroll', top: 0, left: 0, right: 0 },
-      grid: { left: 48, right: 52, top: 54, bottom: 76 },
-      dataZoom: [{ type: 'inside' }, { type: 'slider', height: 22, bottom: 12 }],
+      grid: { left: 48, right: 52, top: 54, bottom: coarse ? 84 : 76 },
+      dataZoom: coarse ? [{ type: 'slider', height: 28, bottom: 10 }] : [{ type: 'inside' }, { type: 'slider', height: 22, bottom: 12 }],
       visualMap: [thermalMap(2, 1)],
       xAxis: { type: 'time' },
       yAxis: [
-        { type: 'value', name: 'Â°F', scale: true },
+        { type: 'value', name: '°F', scale: true },
         { type: 'value', name: '% RH', min: 0, max: 100, splitLine: { show: false } },
         { type: 'value', show: false, min: 0, max: v => Math.max(1000, v.max) },
       ],
@@ -514,7 +536,7 @@
         line('Outside', d.weather.ts, d.weather.temp, { color: C.warm, lineStyle: { width: 2 } }),
         ...(s.model ? [line('Model prediction', s.ts, s.model, { color: C.action, lineStyle: { width: 1.5, type: 'dotted' } })] : []),
         line('Humidity', s.ts, s.humidity, { yAxisIndex: 1, color: C.action, lineStyle: { width: 1, opacity: 0.55 } }),
-        line('Sun (W/mÂ²)', d.weather.ts, d.weather.ghi, { yAxisIndex: 2, color: C.sun, lineStyle: { width: 0 }, areaStyle: { color: rgba(C.sun, 0.18) } }),
+        line('Sun (W/m²)', d.weather.ts, d.weather.ghi, { yAxisIndex: 2, color: C.sun, lineStyle: { width: 0 }, areaStyle: { color: rgba(C.sun, 0.18) } }),
       ],
     };
   }
@@ -547,8 +569,8 @@
         const period = label && fin(days) && t1 - t0 <= (days + 1) * 86400000 ? label
           : fin(t0) && fin(t1) ? 'the readings from ' + localDay.format(t0) + ' to ' + localDay.format(t1) : (label || 'this period');
         answer.replaceChildren(h('p', {}, 'Over ' + period + ' ', ...ran, '. ',
-          'Indoors stayed between ' + num(Math.min(...ins), 1) + ' and ' + num(Math.max(...ins), 1) + ' Â°F'
-          + (outs.length ? ' while outside went from ' + num(Math.min(...outs), 0) + ' to ' + num(Math.max(...outs), 0) + ' Â°F.' : '.')));
+          'Indoors stayed between ' + num(Math.min(...ins), 1) + ' and ' + num(Math.max(...ins), 1) + ' °F'
+          + (outs.length ? ' while outside went from ' + num(Math.min(...outs), 0) + ' to ' + num(Math.max(...outs), 0) + ' °F.' : '.')));
         rail(outs.length ? [{ temp: Math.min(...outs), label: 'coldest shown', kind: 'custom' }] : []);
       }
       text('tl-note', (ins.length ? 'One point per ' + (d.step_s >= 120 ? Math.round(d.step_s / 60) + ' min' : 'minute') + '; times in ' + TZ + '.' : '')
@@ -590,7 +612,7 @@
         class: 'small', type: 'button', title: label + ' "' + tagLabel(t.tag) + '"', 'aria-label': label + ' tag ' + tagLabel(t.tag) + ' on ' + d.date,
         onclick: async () => { try { await api('/api/tags/' + d.date + '/' + t.tag + suffix, { method }); reload(); } catch (e) { alert('Could not change the tag: ' + e.message); } },
       }, symbol));
-      if (t.state === 'suggested') { act('Accept', 'âœ“', 'POST', '/accept'); act('Dismiss', 'âœ—', 'POST', '/dismiss'); } else act('Remove', 'Ã—', 'DELETE', '');
+      if (t.state === 'suggested') { act('Accept', '✓', 'POST', '/accept'); act('Dismiss', '✗', 'POST', '/dismiss'); } else act('Remove', '×', 'DELETE', '');
       cell.append(chip);
     }
     const sel = h('select', { 'aria-label': 'Add a tag to ' + d.date }, h('option', { value: '' }, 'Add a tag'), TAGS.map(t => h('option', { value: t }, tagLabel(t))));
@@ -625,7 +647,7 @@
         const top = used.reduce((a, d) => (d[key] || 0) > (a[key] || 0) ? d : a);
         const ran = !cooled ? ['the heat ran ', ...D(heated)] : !heated ? ['cooling ran ', ...D(cooled)] : ['the heat ran ', ...D(heated), ' and cooling ', ...D(cooled)];
         answer.replaceChildren(h('p', {}, 'On an average day ', ...ran, '.'),
-          h('p', { class: 'more' }, 'The longest' + (cooled ? (key === 'runtime_cool_min' ? ' for cooling' : ' for heating') : '') + ' was ' + day(top.date) + ': ' + duration(top[key]) + (fin(top.out_mean) ? ' at ' + num(top.out_mean, 0) + ' Â°F outside' : '') + '. Counted over ' + used.length + ' complete days of ' + days.length + '.'));
+          h('p', { class: 'more' }, 'The longest' + (cooled ? (key === 'runtime_cool_min' ? ' for cooling' : ' for heating') : '') + ' was ' + day(top.date) + ': ' + duration(top[key]) + (fin(top.out_mean) ? ' at ' + num(top.out_mean, 0) + ' °F outside' : '') + '. Counted over ' + used.length + ' complete days of ' + days.length + '.'));
         const outs = used.map(d => d.out_mean).filter(fin);
         rail(outs.length ? [{ temp: Math.min(...outs), label: 'coldest day', kind: 'custom' }] : []);
       }
@@ -633,14 +655,20 @@
       const ex = j.expected || { ok: false, message: 'not enough data yet: the expected-runtime model has not run yet' };
       const fits = Object.entries(ex.modes || {}).filter(([, m]) => m.ok);
       const both = fits.length > 1;   // each day is then judged by the model of the mode it ran in
-      text('days-expected', ex.ok ? 'Solid line: the ' + (both ? 'heating or cooling' : ex.mode === 'cool' ? 'cooling' : 'heating') + ' runtime expected for the weather; dashed lines: its usual range (95%), fitted on '
-        + (both ? fits.map(([k, m]) => m.n + (k === 'cool' ? ' cooling' : ' heating') + ' days (grade ' + m.grade + ')').join(' and ') : ex.n + ' days, grade ' + ex.grade)
-        + '. A day outside the range is flagged in the table.' : sentence(ex.message));
+      if (!ex.ok) {
+        text('days-expected', sentence(ex.message));
+      } else {
+        const fitParts = both
+          ? fits.flatMap(([k, m], idx) => [...(idx ? [' and '] : []), m.n + (k === 'cool' ? ' cooling' : ' heating') + ' days (', gradeOf(m), ')'])
+          : [ex.n + ' days, ', gradeOf(ex)];
+        put('days-expected', 'Solid line: the ' + (both ? 'heating or cooling' : ex.mode === 'cool' ? 'cooling' : 'heating') + ' runtime expected for the weather; dashed lines: its usual range (95%), fitted on ', ...fitParts, '. A day outside the range is flagged in the table.');
+      }
+      const coarseDays = isCoarse();
       chart.setOption({
-        animation: false, tooltip: { trigger: 'axis' }, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, grid: { left: 48, right: 48, top: 54, bottom: 60 },
-        dataZoom: [{ type: 'inside' }, { type: 'slider', height: 20, bottom: 8 }],
+        animation: false, tooltip: { trigger: 'axis' }, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, grid: { left: 48, right: 48, top: 54, bottom: coarseDays ? 68 : 60 },
+        dataZoom: coarseDays ? [{ type: 'slider', height: 28, bottom: 8 }] : [{ type: 'inside' }, { type: 'slider', height: 20, bottom: 8 }],
         xAxis: { type: 'category', data: days.map(d => d.date) },
-        yAxis: [{ type: 'value', name: 'hours run' }, { type: 'value', name: 'Â°F outside', scale: true, splitLine: { show: false } }],
+        yAxis: [{ type: 'value', name: 'hours run' }, { type: 'value', name: '°F outside', scale: true, splitLine: { show: false } }],
         series: [
           { name: 'Heat runtime', type: 'bar', stack: 'run', color: C.warm, data: days.map(d => ({ value: d.runtime_heat_min == null ? null : +(d.runtime_heat_min / 60).toFixed(2), itemStyle: { color: fin(d.out_mean) ? Thermal.color(d.out_mean) : C.ink2, opacity: d.excluded_reason ? 0.35 : 1 } })) },
           { name: 'Cool runtime', type: 'bar', stack: 'run', color: C.action, data: days.map(d => d.runtime_cool_min == null ? null : +(d.runtime_cool_min / 60).toFixed(2)) },
@@ -652,9 +680,9 @@
       const cols = [
         ['Date', d => d.date + ' ' + new Date(d.date + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' })],
         ['Heat run', d => duration(d.runtime_heat_min)], ['Cool run', d => duration(d.runtime_cool_min)],
-        ['Duty', d => d.duty_heat == null ? 'â€“' : num(d.duty_heat * 100, 0) + '%'],
-        ['Cycles', d => d.cycles == null ? 'â€“' : d.cycles], ['Indoor Â°F', d => num(d.indoor_mean)], ['Outside Â°F', d => num(d.out_mean)],
-        ['Î”T Â°F', d => num(d.dT)], ['Sun kWh/mÂ²', d => num(d.sun_kwh, 2)], ['Coverage', d => d.coverage_pct == null ? 'â€“' : num(d.coverage_pct, 0) + '%'],
+        ['Duty', d => d.duty_heat == null ? '–' : num(d.duty_heat * 100, 0) + '%'],
+        ['Cycles', d => d.cycles == null ? '–' : d.cycles], ['Indoor °F', d => num(d.indoor_mean)], ['Outside °F', d => num(d.out_mean)],
+        ['ΔT °F', d => num(d.dT)], ['Sun kWh/m²', d => num(d.sun_kwh, 2)], ['Coverage', d => d.coverage_pct == null ? '–' : num(d.coverage_pct, 0) + '%'],
         ['Left out because', d => d.excluded_reason || ''],
       ];
       const table = document.getElementById('days-table');
@@ -708,7 +736,7 @@
         files.append(h('span', {},
           isImage ? h('a', { href: a.url, target: '_blank', rel: 'noopener' }, h('img', { class: 'thumb', src: a.url, alt: a.filename })) : null,
           h('a', { href: a.url }, a.filename), ' (' + bytes(a.size || 0) + ') ',
-          h('button', { class: 'small', type: 'button', 'aria-label': 'Remove the file ' + a.filename, title: 'Remove this file', onclick: async () => { if (!confirm('Remove ' + a.filename + '?')) return; try { await api('/api/attachments/' + a.id, { method: 'DELETE' }); load(); } catch (err) { alert('Could not remove the file: ' + err.message); } } }, 'Ã—')));
+          h('button', { class: 'small', type: 'button', 'aria-label': 'Remove the file ' + a.filename, title: 'Remove this file', onclick: async () => { if (!confirm('Remove ' + a.filename + '?')) return; try { await api('/api/attachments/' + a.id, { method: 'DELETE' }); load(); } catch (err) { alert('Could not remove the file: ' + err.message); } } }, '×')));
       }
       const picker = h('input', { type: 'file' });
       picker.addEventListener('change', async () => {
@@ -799,8 +827,8 @@
     models.replaceChildren(h('thead', {}, h('tr', {}, ['Analysis', 'Grade', 'Days', 'Window ends', 'Status'].map((t, i) => h('th', { class: i === 4 ? 'l' : null }, t)))));
     const mb = h('tbody');
     for (const m of j.models) {
-      mb.append(h('tr', {}, h('td', { class: 'l' }, m.title || m.kind.replace(/_/g, ' ')), h('td', {}, h('span', { class: 'grade grade-' + m.grade }, m.ok ? m.grade : 'â€“')), h('td', {}, String(m.n)),
-        h('td', {}, m.window_end == null ? 'â€“' : stamp(m.window_end)), h('td', { class: 'l wrap' }, m.ok ? 'fitted' : sentence(m.message))));
+      mb.append(h('tr', {}, h('td', { class: 'l' }, m.title || m.kind.replace(/_/g, ' ')), h('td', {}, m.ok ? gradeOf(m) : h('span', { class: 'grade grade-' + m.grade }, '–')), h('td', {}, String(m.n)),
+        h('td', {}, m.window_end == null ? '–' : stamp(m.window_end)), h('td', { class: 'l wrap' }, m.ok ? 'fitted' : sentence(m.message))));
     }
     if (!j.models.length) mb.append(h('tr', {}, h('td', { class: 'l', colspan: 5 }, 'No analyses registered.')));
     models.append(mb);
@@ -835,7 +863,7 @@
       runBtn.dataset.wired = '1';
       runBtn.addEventListener('click', async () => {
         runBtn.disabled = true;
-        if (runStatus) runStatus.textContent = 'Running analysesâ€¦';
+        if (runStatus) runStatus.textContent = 'Running analyses…';
         try {
           let res = await api('/api/analysis/run', { method: 'POST' });
           while (res.status === 'running' && res.job) {
@@ -857,44 +885,98 @@
   }
 
   // ---- Settings ----------------------------------------------------------------------------------
-  const FIELDS = [
-    ['location_name', 'Place name', 'text', 'A label for the location'],
-    ['nws_station', 'NWS airport station', 'text', 'e.g. KORD. Blank picks the nearest airport automatically; "off" uses Open-Meteo only.'],
-    ['elevation_m', 'Site elevation (m)', 'number', 'Elevation above sea level in metres, used for barometric pressure fallbacks.'],
-    ['floor_area_sqft', 'Conditioned floor area (sq ft)', 'number', 'Used to benchmark your house heat loss per sq ft against IECC Zone 4 homes.'],
-    ['lat', 'Latitude', 'number', 'Decimal degrees, north positive. Needed for weather and sun position.'],
-    ['lon', 'Longitude', 'number', 'Decimal degrees, east positive (west is negative).'],
-    ['tz', 'Time zone', 'text', 'IANA name, for example America/New_York. Days and times are shown in this zone. Needs a restart; after a change run `python -m hvac rebuild` so stored days use the new zone.'],
-    ['house_front_bearing', 'Front wall bearing (Â°)', 'number', 'Compass direction the front of the house faces, 0 to 360.'],
-    ['rated_btuh_47', 'Rated heat output at 47 Â°F (BTU/h)', 'number', 'From the heat pump data sheet.'],
-    ['rated_btuh_17', 'Rated heat output at 17 Â°F (BTU/h)', 'number', ''],
-    ['rated_btuh_5', 'Rated heat output at 5 Â°F (BTU/h)', 'number', ''],
-    ['ntfy_server', 'ntfy server', 'text', 'Where phone alerts are sent.'],
-    ['ntfy_topic', 'ntfy topic', 'text', 'Letters, digits, - and _. Anyone who knows the topic can read the alerts.'],
-    ['digest_hour', 'Daily summary hour (0-23 or off)', 'text', 'Local hour for the daily morning ntfy summary (default 7 = 7 AM; "off" disables it).'],
-    ['dashboard_url', 'Dashboard address in alerts', 'text', 'The link a phone alert opens.'],
-    ['alerts_muted', 'Muted alerts', 'text', 'Comma-separated alert names.'],
-    ['web_host', 'Listen address', 'text', '127.0.0.1 = this PC only. 0.0.0.0 = every device on the network (there is no login). Needs a restart.'],
-    ['web_port', 'Listen port', 'number', 'Needs a restart.'],
-    ['device_mac', 'Thermostat MAC address', 'text', 'Filled in automatically when blank. Needs a restart.'],
+  const SETTING_GROUPS = [
+    ['Location & House', [
+      ['location_name', 'Place name', { text: true }, 'A label for the location'],
+      ['housing_type', 'Home construction', {
+        options: [
+          ['site_built', 'Site-built home (IECC)'],
+          ['manufactured_hud', 'Manufactured / HUD home (24 CFR 3280)'],
+        ],
+      }, 'Selects the envelope benchmark used on the House & heat-pump scorecard.'],
+      ['floor_area_sqft', 'Conditioned floor area (sq ft)', { decimal: true }, 'Used to benchmark your house heat loss per sq ft against IECC / HUD homes.'],
+      ['lat', 'Latitude', { signedDecimal: true }, 'Decimal degrees, north positive. Needed for weather and sun position.'],
+      ['lon', 'Longitude', { signedDecimal: true }, 'Decimal degrees, east positive (west is negative).'],
+      ['elevation_m', 'Site elevation (m)', { signedDecimal: true }, 'Elevation above sea level in metres, used for barometric pressure fallbacks.'],
+      ['tz', 'Time zone', { text: true }, 'IANA name, for example America/New_York. Days and times are shown in this zone. Needs a restart; after a change run `python -m hvac rebuild` so stored days use the new zone.'],
+      ['nws_station', 'NWS airport station', { text: true }, 'e.g. KORD. Blank picks the nearest airport automatically; "off" uses Open-Meteo only.'],
+      ['house_front_bearing', 'Front wall bearing (°)', { decimal: true }, 'Compass direction the front of the house faces, 0 to 360.'],
+    ]],
+    ['Heat Pump Ratings', [
+      ['rated_btuh_47', 'Rated heat output at 47 °F (BTU/h)', { decimal: true }, 'From the heat pump data sheet (or look up on Your heat pump).'],
+      ['rated_btuh_17', 'Rated heat output at 17 °F (BTU/h)', { decimal: true }, ''],
+      ['rated_btuh_5', 'Rated heat output at 5 °F (BTU/h)', { decimal: true }, ''],
+    ]],
+    ['Phone Alerts & Monitoring', [
+      ['ntfy_server', 'ntfy server', { text: true }, 'Where phone alerts are sent.'],
+      ['ntfy_topic', 'ntfy topic', { secret: 'ntfy_topic_set', clearKey: 'clear_ntfy_topic' }, 'Letters, digits, - and _. Anyone who knows the topic can read the alerts.'],
+      ['digest_hour', 'Daily summary hour (0-23 or off)', { text: true }, 'Local hour for the daily morning ntfy summary (default 7 = 7 AM; "off" disables it).'],
+      ['dashboard_url', 'Dashboard address in alerts', { text: true }, 'The link a phone alert opens.'],
+      ['alerts_muted', 'Muted alerts', { text: true }, 'Comma-separated alert names.'],
+      ['heartbeat_url', 'Heartbeat / dead-man URL', { text: true }, 'Optional healthcheck webhook URL pinged periodically while the collector is healthy.'],
+    ]],
+    ['Network & Advanced', [
+      ['web_host', 'Listen address', { text: true }, '127.0.0.1 = this PC only. 0.0.0.0 = every device on the network. Needs a restart.'],
+      ['web_port', 'Listen port', { decimal: true }, 'Needs a restart.'],
+      ['sensor_token', 'Room-sensor bearer token', { secret: 'sensor_token_set', clearKey: 'clear_sensor_token', password: true }, 'Optional token allowing stateless POST /api/sensors/reading pushes when a dashboard password is set.'],
+      ['device_mac', 'Thermostat MAC address', { text: true }, 'Filled in automatically when blank. Needs a restart.'],
+    ]],
   ];
 
   async function pageSettings() {
     const form = document.getElementById('settings-form');
     const j = await api('/api/settings');
+    const allFields = SETTING_GROUPS.flatMap(([, fields]) => fields);
+    const secretControls = {};
     form.replaceChildren();
-    for (const [key, label, type, hint] of FIELDS) {
-      form.append(h('label', { class: 'field' }, label,
-        h('input', { type: 'text', inputmode: type === 'number' ? 'decimal' : 'text', name: key, value: j.settings[key] || '' }),
-        hint ? h('span', { class: 'hint' }, hint) : null));
+    for (const [legend, fields] of SETTING_GROUPS) {
+      const group = h('fieldset', { class: 'settings-group full' }, h('legend', {}, legend));
+      for (const [key, label, spec, hint] of fields) {
+        let control;
+        let clearWrap = null;
+        if (spec.options) {
+          const cur = j.settings[key] || spec.options[0][0];
+          control = h('select', { name: key }, spec.options.map(([val, txt]) => h('option', { value: val, selected: val === cur }, txt)));
+        } else {
+          const isSet = spec.secret ? !!j[spec.secret] : false;
+          const inputMode = spec.decimal ? 'decimal' : 'text';
+          control = h('input', {
+            type: spec.password ? 'password' : 'text',
+            inputmode: inputMode,
+            name: key,
+            value: spec.secret ? '' : (j.settings[key] || ''),
+            placeholder: isSet ? 'Saved (leave blank to keep)' : '',
+            autocomplete: spec.secret ? 'off' : null,
+          });
+          if (spec.secret) {
+            const cb = h('input', { type: 'checkbox', name: spec.clearKey });
+            clearWrap = h('span', { class: 'secret-clear', hidden: !isSet }, cb, ' Clear saved value');
+            cb.addEventListener('change', () => { if (cb.checked) control.value = ''; });
+            control.addEventListener('input', () => { if (control.value.trim()) cb.checked = false; });
+            secretControls[key] = { control, clearWrap, cb, flagKey: spec.secret, clearKey: spec.clearKey };
+          }
+        }
+        group.append(h('label', { class: 'field' }, label, control, clearWrap, hint ? h('span', { class: 'hint' }, hint) : null));
+      }
+      form.append(group);
     }
     form.append(h('div', { class: 'full form-actions' }, h('button', { type: 'submit', class: 'btn-primary' }, 'Save settings')));
     form.addEventListener('submit', async ev => {
       ev.preventDefault();
       const body = {};
-      for (const [key] of FIELDS) body[key] = form.elements[key].value;
+      for (const [key] of allFields) body[key] = form.elements[key].value;
+      for (const sc of Object.values(secretControls)) {
+        if (sc.cb.checked) body[sc.clearKey] = true;
+      }
       try {
         const r = await sendJson('PUT', '/api/settings', body);
+        for (const sc of Object.values(secretControls)) {
+          const nowSet = !!r[sc.flagKey];
+          sc.control.value = '';
+          sc.control.placeholder = nowSet ? 'Saved (leave blank to keep)' : '';
+          sc.cb.checked = false;
+          sc.clearWrap.hidden = !nowSet;
+        }
         text('settings-msg', 'Saved.' + (r.restart_required.length ? ' Restart HVAC Insight for ' + r.restart_required.join(' and ') + ' to take effect.' : ''));
       } catch (err) { text('settings-msg', 'Not saved: ' + err.message); }
     });
@@ -938,7 +1020,7 @@
       ? h('p', {}, 'Absolute values assume the heat pump delivers its rated output during long runs in the cold.')
       : h('p', { title: rc.reason_detail || '' }, 'Relative values only (per unit of the air\'s heat capacity): ' + rc.reason + '.'));
     box.append(h('p', {}, 'Delivered heat against outdoor temperature (' + rc.delivered.unit + '), with its 90% band:'));
-    box.append(h('div', { id: 'perf-rc-' + c.kind, class: 'figure short' }));
+    box.append(h('div', { id: 'perf-rc-' + c.kind, class: 'figure short', role: 'img', 'aria-label': 'Delivered heat curve against outdoor temperature with 90% confidence band' }));
   }
 
   function rcCurve(c) {
@@ -946,7 +1028,7 @@
     const pts = d.points;
     chartIn('perf-rc-' + c.kind).setOption({
       animation: false, tooltip: { trigger: 'axis', confine: true }, grid: { left: 56, right: 16, top: 30, bottom: 36 },
-      xAxis: { type: 'value', name: 'outdoor Â°F', nameLocation: 'middle', nameGap: 24, min: 0, max: 60 },
+      xAxis: { type: 'value', name: 'outdoor °F', nameLocation: 'middle', nameGap: 24, min: 0, max: 60 },
       yAxis: { type: 'value', name: d.unit, scale: true },
       visualMap: [thermalMap(d.has_band ? 2 : 0, 0)],
       series: [
@@ -969,7 +1051,7 @@
     if (ok('cp_heat')) {
       const r = byKind.cp_heat.result, v = r.values;
       const iv = range(r.intervals.heat_loss_index, 1);
-      add(answer, h('p', {}, isEarly(r) ? 'Early estimate: about ' : 'About ', ...N(v.heat_loss_index, 1, 'min'), ' of heating for every Â°F-day colder than ' + (isEarly(r) ? 'roughly ' : '') + num(v.balance_point, 0) + ' Â°F, where heating starts.'),
+      add(answer, h('p', {}, isEarly(r) ? 'Early estimate: about ' : 'About ', ...N(v.heat_loss_index, 1, 'min'), ' of heating for every °F-day colder than ' + (isEarly(r) ? 'roughly ' : '') + num(v.balance_point, 0) + ' °F, where heating starts.'),
         isEarly(r) ? earlyNote(r, iv ? iv + ' min' : null) : h('p', { class: 'more' }, (iv ? '90% range ' + iv + ', ' : ''), gradeOf(r), ', from ' + r.n + ' days.'));
     }
     if (rc && rc.ua) {
@@ -1000,10 +1082,18 @@
       if (!ok('cp_heat')) answer.append(h('p', { class: 'more' }, 'The chart of runtime against outdoor temperature appears once daily summaries exist (after the first nightly analysis).'));
     } else {
       const scChart = chartIn('perf-scatter');
+      const coarseScatter = isCoarse();
       scChart.setOption({
         animation: false, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, grid: { left: 52, right: 16, top: 54, bottom: 44 },
-        tooltip: { trigger: 'item', confine: true, formatter: p => p.data && p.data[2] ? esc(p.data[2]) + '<br>' + p.data[0].toFixed(1) + ' Â°F, ' + Math.round(p.data[1]) + ' min' + (p.data[3] ? '<br>left out: ' + esc(p.data[3]) : '') + '<br>Tap to view timeline' : '' },
-        xAxis: { type: 'value', name: 'outdoor mean Â°F', scale: true, nameLocation: 'middle', nameGap: 26 },
+        tooltip: {
+          trigger: 'item', confine: true, enterable: coarseScatter,
+          formatter: p => p.data && p.data[2]
+            ? esc(p.data[2]) + '<br>' + p.data[0].toFixed(1) + ' °F, ' + Math.round(p.data[1]) + ' min'
+              + (p.data[3] ? '<br>left out: ' + esc(p.data[3]) : '')
+              + (coarseScatter ? '<br><a href="/timeline?date=' + encodeURIComponent(p.data[2]) + '">Open day →</a>' : '<br>Click to view timeline')
+            : '',
+        },
+        xAxis: { type: 'value', name: 'outdoor mean °F', scale: true, nameLocation: 'middle', nameGap: 26 },
         yAxis: { type: 'value', name: 'runtime min/day' },
         visualMap: [thermalMap(0, 0)],
         series: [
@@ -1014,7 +1104,7 @@
         ],
       });
       scChart.on('click', params => {
-        if (params.data && params.data[2]) location.href = '/timeline?date=' + encodeURIComponent(params.data[2]);
+        if (!isCoarse() && params.data && params.data[2]) location.href = '/timeline?date=' + encodeURIComponent(params.data[2]);
       });
     }
 
@@ -1039,7 +1129,7 @@
         ta.replaceChildren(pct != null && Math.abs(pct) < 1
           ? h('p', {}, what + ' stayed about the same (' + sig(a.value) + ' and ' + sig(b.value) + ')' + span + '.')
           : h('p', {}, what + ' went from ' + sig(a.value) + ' to ' + sig(b.value) + span + (pct != null ? ', ' : '.'),
-            ...(pct != null ? [...NT((pct > 0 ? '+' : 'âˆ’') + num(Math.abs(pct), 0), '%')] : []), pct != null ? '.' : ''),
+            ...(pct != null ? [...NT((pct > 0 ? '+' : '−') + num(Math.abs(pct), 0), '%')] : []), pct != null ? '.' : ''),
           h('p', { class: 'more' }, overlap ? 'The 90% ranges overlap, so this is not yet a clear change.' : h('span', { class: pct < 0 ? 'status-ok' : 'status-caution' }, 'The 90% ranges do not overlap: a real change' + (/cool/.test(lead.kind) ? (pct < 0 ? ', less heat getting in.' : ', more heat getting in.') : pct < 0 ? ', less heat lost.' : ', more heat lost.'))));
       }
     }
@@ -1050,7 +1140,7 @@
       holder.append(h('h3', {}, c.title + (f ? ': ' + f.label + (f.unit ? ' (' + f.unit + ')' : '') : '')));
       if (ti && ti.note) holder.append(h('p', { class: 'details' }, ti.note));
       const id = 'perf-trend-' + c.kind;
-      holder.append(h('div', { id, class: 'figure short' }));
+      holder.append(h('div', { id, class: 'figure short', role: 'img', 'aria-label': 'Monthly trend for ' + c.title }));
       chartIn(id).setOption({
         animation: false, tooltip: { trigger: 'axis', confine: true }, grid: { left: 56, right: 16, top: 30, bottom: 30 },
         xAxis: { type: 'category', data: t.map(p => p.date.slice(0, 7)) },
@@ -1113,15 +1203,15 @@
           : Math.abs(change) < 5 ? 'About the same as a year earlier' + evened + '.'
           : h('span', { class: change < 0 ? 'status-ok' : 'status-caution' }, num(Math.abs(change), 0) + '% ' + (change < 0 ? 'less than a year earlier' : 'more than a year earlier') + evened + (change < 0 ? ': it cools more easily.' : ': it is working harder.'))));
     }
-    const above = v => v == null ? 'â€“' : v > 0.5 ? num(v, 1) + ' Â°F over' : 'held';
-    const cell = (v, d, unit) => v == null ? 'â€“' : num(v, d) + (unit || '');
-    const muggy = v => v == null ? 'â€“' : (v >= 65 ? 'muggy' : v >= 55 ? 'sticky' : 'dry') + ', dew point ' + num(v, 0) + ' Â°F';
+    const above = v => v == null ? '–' : v > 0.5 ? num(v, 1) + ' °F over' : 'held';
+    const cell = (v, d, unit) => v == null ? '–' : num(v, d) + (unit || '');
+    const muggy = v => v == null ? '–' : (v >= 65 ? 'muggy' : v >= 55 ? 'sticky' : 'dry') + ', dew point ' + num(v, 0) + ' °F';
     const adjusted = months.some(m => m.adjusted_min_per_degree_day != null);
     list.replaceChildren(h('div', { class: 'scroll' }, h('table', { class: 'table' },
       h('thead', {}, h('tr', {}, ['Month', 'Min per degree-day', ...(adjusted ? ['Allowing for mugginess'] : []), 'Cooling hours', 'Setting', 'Outdoor air', 'Indoor humidity', 'Hottest day', 'Days counted'].map(t => h('th', {}, t)))),
       h('tbody', {}, [...months].reverse().map(m => h('tr', {}, h('td', {}, name(m.month)), h('td', {}, cell(m.min_per_degree_day, 1)), adjusted ? h('td', {}, cell(m.adjusted_min_per_degree_day, 1)) : null, h('td', {}, cell(m.hours, 0)),
         h('td', {}, above(m.above_setting_f)), h('td', {}, muggy(m.muggy_dew_point_f)), h('td', {}, cell(m.humidity, 0, '%')),
-        h('td', {}, m.hottest_f == null ? 'â€“' : num(m.hottest_f, 0) + ' Â°F, ran ' + num(m.hottest_day_hours, 1) + ' h'), h('td', {}, String(m.days))))))));
+        h('td', {}, m.hottest_f == null ? '–' : num(m.hottest_f, 0) + ' °F, ran ' + num(m.hottest_day_hours, 1) + ' h'), h('td', {}, String(m.days))))))));
     const chart = document.getElementById('cool-chart');
     chart.hidden = rated.length < 2;
     if (rated.length >= 2) chartIn('cool-chart').setOption({
@@ -1142,16 +1232,16 @@
     else {
       const d = p.values.runtime_diff_min;
       sum.append(h('p', {}, 'On clear days the heat pump cooled ', ...N(Math.abs(d), 0, 'min'), (d >= 0 ? ' longer' : ' less') + ' than on matching overcast days.'),
-        h('p', { class: 'more' }, (p.intervals.runtime_diff_min ? '90% range ' + range(p.intervals.runtime_diff_min, 0) + ' min, ' : '') + 'across ' + p.n + ' pairs with about ' + num(p.values.sun_diff_kwh, 1) + ' kWh/mÂ² more sun.'));
+        h('p', { class: 'more' }, (p.intervals.runtime_diff_min ? '90% range ' + range(p.intervals.runtime_diff_min, 0) + ' min, ' : '') + 'across ' + p.n + ' pairs with about ' + num(p.values.sun_diff_kwh, 1) + ' kWh/m² more sun.'));
       const rows = j.cool_pair_rows.map(r => h('tr', {}, h('td', {}, r.clear), h('td', {}, num(r.clear_sun_kwh, 1)), h('td', {}, duration(r.clear_runtime_min)),
         h('td', {}, r.cloudy), h('td', {}, num(r.cloudy_sun_kwh, 1)), h('td', {}, duration(r.cloudy_runtime_min)),
         h('td', {}, Math.round(r.clear_runtime_min - r.cloudy_runtime_min) + ' min')));
       document.getElementById('sun-cool-pairs').append(h('div', { class: 'scroll' }, h('table', { class: 'table' },
-        h('thead', {}, h('tr', {}, ...['Clear day', 'Sun kWh/mÂ²', 'Runtime', 'Overcast day', 'Sun kWh/mÂ²', 'Runtime', 'Difference'].map(c => h('th', {}, c)))),
+        h('thead', {}, h('tr', {}, ...['Clear day', 'Sun kWh/m²', 'Runtime', 'Overcast day', 'Sun kWh/m²', 'Runtime', 'Difference'].map(c => h('th', {}, c)))),
         h('tbody', {}, rows))));
     }
     if (j.added_today_min != null) sum.append(h('p', { class: 'more' }, "Today's sun so far added about " + num(j.added_today_min, 0) + ' min of cooling (same-day effect only).'));
-    const o = j.cool_overshoot_f, side = v => num(Math.abs(v), 1) + ' Â°F ' + (v >= 0 ? 'above' : 'below');
+    const o = j.cool_overshoot_f, side = v => num(Math.abs(v), 1) + ' °F ' + (v >= 0 ? 'above' : 'below');
     if (o && o.clear != null && o.cloudy != null) document.getElementById('sun-cool-overshoot').append(h('p', {},
       'Between noon and 5 pm the warmest reading was on average ' + side(o.clear) + ' the cooling setting on clear days (' + o.n_clear + ' days), and ' + side(o.cloudy) + ' on overcast days (' + o.n_cloudy + ' days).'));
     const pr = j.cool_profile;
@@ -1174,7 +1264,7 @@
     answer.replaceChildren();
     if (s.ok && heat && heat.ok) {
       answer.append(h('p', {}, 'On an average heating day the sun takes about ', ...N(Math.abs(heat.effect_min_per_day), 0, 'min'), ' off the heat pump\'s runtime.'),
-        h('p', { class: 'more' }, num(Math.abs(heat.sun_coef), 1) + ' min per kWh/mÂ² of sun' + (heat.interval ? ' (90% range ' + range(heat.interval.map(Math.abs).sort((a, b) => a - b), 1) + ')' : '') + ', on ' + num(heat.mean_sun_kwh, 1) + ' kWh/mÂ² a day; ', gradeOf(s), '.'));
+        h('p', { class: 'more' }, num(Math.abs(heat.sun_coef), 1) + ' min per kWh/m² of sun' + (heat.interval ? ' (90% range ' + range(heat.interval.map(Math.abs).sort((a, b) => a - b), 1) + ')' : '') + ', on ' + num(heat.mean_sun_kwh, 1) + ' kWh/m² a day; ', gradeOf(s), '.'));
     } else answer.append(waiting(s.ok ? 'Heating season: ' + ((heat && heat.refusal) || 'no result yet') : s.message));
     if (s.ok && cool && cool.ok) answer.append(h('p', { class: 'more' }, 'On an average cooling day it adds about ' + num(Math.abs(cool.effect_min_per_day), 0) + ' min of cooling.'));
     else if (s.ok && cool) answer.append(h('p', { class: 'more' }, 'Cooling season: ' + sentence(cool.refusal || 'no result yet')));
@@ -1182,7 +1272,7 @@
     const cards = document.getElementById('sun-cards');
     const night = j.night, allDay = j.all_day, t = j.today;
     cards.append(night.ok
-      ? h('p', {}, isEarly(night) ? 'Early estimate, ' + (night.early.days_have != null ? night.early.days_have + ' of ' + night.early.days_needed + ' days: a' : 'a') + 'fter dark the heat-loss index is ' : 'After dark the heat-loss index is ' + num(night.values.heat_loss_index, 1) + ' min per Â°F-day' + (range(night.intervals.heat_loss_index, 1) ? ' (' + range(night.intervals.heat_loss_index, 1) + ')' : '')
+      ? h('p', {}, isEarly(night) ? 'Early estimate, ' + (night.early.days_have != null ? night.early.days_have + ' of ' + night.early.days_needed + ' days: a' : 'a') + 'fter dark the heat-loss index is ' : 'After dark the heat-loss index is ' + num(night.values.heat_loss_index, 1) + ' min per °F-day' + (range(night.intervals.heat_loss_index, 1) ? ' (' + range(night.intervals.heat_loss_index, 1) + ')' : '')
         + (allDay.ok && allDay.values.heat_loss_index != null ? ', against ' + num(allDay.values.heat_loss_index, 1) + ' over whole days: the night-only figure leaves the sun out' : '') + '. From ' + night.n + ' nights, two hours after sunset to sunrise.')
       : waitingFor({ message: 'Night-only heat loss: ' + night.message }, true));
     const nc = j.night_cool, dc = j.all_day_cool;
@@ -1190,11 +1280,11 @@
       const e = nc.early || {};
       const iv = range(nc.intervals.heat_gain_index, 1);
       cards.append(h('p', {}, (isEarly(nc) ? 'Early estimate' + (e.days_have != null ? ', ' + e.days_have + ' of ' + e.days_needed + ' days' : '') + ': a' : 'A') + 'fter dark the heat-gain index is '
-        + num(nc.values.heat_gain_index, 1) + ' min per Â°F-day' + (iv ? ' (' + iv + ')' : '')
+        + num(nc.values.heat_gain_index, 1) + ' min per °F-day' + (iv ? ' (' + iv + ')' : '')
         + (dc.ok && dc.values.heat_gain_index != null ? ', against ' + num(dc.values.heat_gain_index, 1) + ' over whole days: the night-only figure leaves the sun out' : '')
         + '. From ' + nc.n + ' nights, two hours after sunset to sunrise.'));
     } else if (dc.ok) cards.append(waitingFor({ message: 'Night-only heat gain: ' + nc.message }, true));
-    cards.append(h('p', {}, t.sun_kwh == null ? 'No sun figure yet today.' : 'Sun so far today: ' + num(t.sun_kwh, 2) + ' kWh/mÂ²' + (t.sun_saved_min == null ? '.' : ', which saved about ' + num(t.sun_saved_min, 0) + ' min of heating (same-day effect only: the warmth the sun stores in the house shows up later and is not counted).')));
+    cards.append(h('p', {}, t.sun_kwh == null ? 'No sun figure yet today.' : 'Sun so far today: ' + num(t.sun_kwh, 2) + ' kWh/m²' + (t.sun_saved_min == null ? '.' : ', which saved about ' + num(t.sun_saved_min, 0) + ' min of heating (same-day effect only: the warmth the sun stores in the house shows up later and is not counted).')));
 
     summerSun(j);
 
@@ -1203,12 +1293,12 @@
     if (!p.ok) sum.append(waiting(p.message));
     else {
       sum.append(h('p', {}, 'On overcast days the heat pump ran ', ...N(p.values.runtime_diff_min, 0, 'min'), ' longer than on matching clear days.'),
-        h('p', { class: 'more' }, (p.intervals.runtime_diff_min ? '90% range ' + range(p.intervals.runtime_diff_min, 0) + ' min, ' : '') + 'across ' + p.n + ' pairs with about ' + num(p.values.sun_diff_kwh, 1) + ' kWh/mÂ² less sun.'));
+        h('p', { class: 'more' }, (p.intervals.runtime_diff_min ? '90% range ' + range(p.intervals.runtime_diff_min, 0) + ' min, ' : '') + 'across ' + p.n + ' pairs with about ' + num(p.values.sun_diff_kwh, 1) + ' kWh/m² less sun.'));
       const rows = j.pair_rows.map(r => h('tr', {}, h('td', {}, r.clear), h('td', {}, num(r.clear_sun_kwh, 1)), h('td', {}, duration(r.clear_runtime_min)),
         h('td', {}, r.cloudy), h('td', {}, num(r.cloudy_sun_kwh, 1)), h('td', {}, duration(r.cloudy_runtime_min)),
         h('td', {}, Math.round(r.cloudy_runtime_min - r.clear_runtime_min) + ' min')));
       document.getElementById('sun-pairs').append(h('div', { class: 'scroll' }, h('table', { class: 'table' },
-        h('thead', {}, h('tr', {}, ...['Clear day', 'Sun kWh/mÂ²', 'Runtime', 'Overcast day', 'Sun kWh/mÂ²', 'Runtime', 'Difference'].map(c => h('th', {}, c)))),
+        h('thead', {}, h('tr', {}, ...['Clear day', 'Sun kWh/m²', 'Runtime', 'Overcast day', 'Sun kWh/m²', 'Runtime', 'Difference'].map(c => h('th', {}, c)))),
         h('tbody', {}, rows))));
     }
 
@@ -1249,9 +1339,9 @@
 
     const o = j.overshoot_f;
     const os = document.getElementById('sun-overshoot');
-    const side = v => num(Math.abs(v), 1) + ' Â°F ' + (v >= 0 ? 'above' : 'below');
+    const side = v => num(Math.abs(v), 1) + ' °F ' + (v >= 0 ? 'above' : 'below');
     os.append(o && o.clear != null && o.cloudy != null
-      ? h('p', {}, 'Between noon and 5 pm, with the heat off, the warmest reading was on average ', ...NT(num(Math.abs(o.clear), 1), 'Â°F'), ' ' + (o.clear >= 0 ? 'above' : 'below') + ' the heating setting on clear days (' + o.n_clear + ' days), and ' + side(o.cloudy) + ' on overcast days (' + o.n_cloudy + ' days).')
+      ? h('p', {}, 'Between noon and 5 pm, with the heat off, the warmest reading was on average ', ...NT(num(Math.abs(o.clear), 1), '°F'), ' ' + (o.clear >= 0 ? 'above' : 'below') + ' the heating setting on clear days (' + o.n_clear + ' days), and ' + side(o.cloudy) + ' on overcast days (' + o.n_cloudy + ' days).')
       : waiting('Not enough data yet: ' + (p.ok ? 'no idle afternoon hours on the paired days.' : 'there are no sunny and cloudy pairs to compare.')));
   }
 
@@ -1270,7 +1360,7 @@
     }
     const holder = document.getElementById('hum-trend');
     if (t.length) {
-      holder.append(h('div', { id: 'hum-trend-chart', class: 'figure short' }));
+      holder.append(h('div', { id: 'hum-trend-chart', class: 'figure short', role: 'img', 'aria-label': 'Monthly air-exchange index trend with 90% confidence band' }));
       chartIn('hum-trend-chart').setOption({
         animation: false, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 30, bottom: 30 },
         xAxis: { type: 'category', data: t.map(p => p.date) }, yAxis: { type: 'value', scale: true },
@@ -1287,8 +1377,8 @@
     if (sc.dT.length) {
       chartIn('hum-scatter').setOption({
         animation: false, grid: { left: 52, right: 16, top: 36, bottom: 44 },
-        tooltip: { trigger: 'item', formatter: p => p.data && fin(p.data[0]) && fin(p.data[1]) ? esc(p.data[2]) + '<br>' + p.data[0].toFixed(1) + ' Â°F, ' + p.data[1].toFixed(2) + ' g/kg' : '' },
-        xAxis: { type: 'value', name: 'indoor âˆ’ outdoor Â°F', scale: true, nameLocation: 'middle', nameGap: 26 },
+        tooltip: { trigger: 'item', formatter: p => p.data && fin(p.data[0]) && fin(p.data[1]) ? esc(p.data[2]) + '<br>' + p.data[0].toFixed(1) + ' °F, ' + p.data[1].toFixed(2) + ' g/kg' : '' },
+        xAxis: { type: 'value', name: 'indoor − outdoor °F', scale: true, nameLocation: 'middle', nameGap: 26 },
         yAxis: { type: 'value', name: 'moisture added, g/kg', scale: true },
         series: [{ type: 'scatter', name: 'Days', color: C.action, data: sc.dT.map((x, i) => [x, sc.dW[i] * 1000, sc.dates[i]]) }],
       });
@@ -1309,7 +1399,7 @@
       cards.append(h('div', { class: 'details' }, h('h3', {}, 'Summer moisture, ', gradeOf(ms), ', from ' + ms.n + ' days'), fieldTable(rows)));
     }
     const rows = comfort.map(c => h('tr', {}, h('td', {}, 'Last ' + c.days + ' days'), h('td', {}, num(c.mould_risk_h, 0) + ' h'),
-      h('td', {}, num(c.dry_h, 0) + ' h'), h('td', {}, c.indoor_dew_point_mean == null ? 'no readings' : num(c.indoor_dew_point_mean, 1) + ' Â°F')));
+      h('td', {}, num(c.dry_h, 0) + ' h'), h('td', {}, c.indoor_dew_point_mean == null ? 'no readings' : num(c.indoor_dew_point_mean, 1) + ' °F')));
     document.getElementById('hum-comfort').append(h('div', { class: 'scroll' }, h('table', { class: 'table' }, h('thead', {}, h('tr', {}, h('th', {}, ''), h('th', {}, 'Humid (above 60%)'), h('th', {}, 'Dry (below 25%)'), h('th', {}, 'Mean indoor dew point'))), h('tbody', {}, rows))));
   }
 
@@ -1330,17 +1420,17 @@
     const answer = document.getElementById('hot-answer');
     if (best) {
       const r = best[1], iv = range(r.intervals.limit_f, 0);
-      answer.replaceChildren(h('p', {}, 'Up to about ', ...N(r.values.limit_f, 0, 'Â°F'), '. Hotter than that, the heat pump runs flat out and the house starts to warm.'),
-        h('p', { class: 'more' }, 'From the ' + best[0] + (iv ? ', 90% range ' + iv + ' Â°F' : '') + ', ', gradeOf(r), '.'
-          + (phys.ok && emp.ok ? ' The measured hours put it at ' + num(emp.values.limit_f, 0) + ' Â°F.' : '')));
+      answer.replaceChildren(h('p', {}, 'Up to about ', ...N(r.values.limit_f, 0, '°F'), '. Hotter than that, the heat pump runs flat out and the house starts to warm.'),
+        h('p', { class: 'more' }, 'From the ' + best[0] + (iv ? ', 90% range ' + iv + ' °F' : '') + ', ', gradeOf(r), '.'
+          + (phys.ok && emp.ok ? ' The measured hours put it at ' + num(emp.values.limit_f, 0) + ' °F.' : '')));
     } else answer.replaceChildren(waiting((phys.message || emp.message).replace(/\.?$/, '.') + ' The limit is worked out every night from hot days of cooling, so it appears after the first hot spell.'));
 
     const rows = [];
-    const lim = (label, r, key) => { if (r.ok && r.values[key] != null) { const iv = r.intervals[key]; rows.push(fieldRow(label, r.values[key], 'Â°F', 0, iv && iv[0], iv && iv[1])); } };
+    const lim = (label, r, key) => { if (r.ok && r.values[key] != null) { const iv = r.intervals[key]; rows.push(fieldRow(label, r.values[key], '°F', 0, iv && iv[0], iv && iv[1])); } };
     lim('Limit from the hours lived through (daytime cooling hours, resampled by day)', emp, 'limit_f');
     lim('Limit from the thermal model (sunny afternoon, daytime gains, usual setting)', phys, 'limit_f');
     lim('The same with no sun', phys, 'limit_nosun_f');
-    if (hot.design_temp_f != null) rows.push(fieldRow('Design high: hotter than this for only 1% of hours in a typical year', hot.design_temp_f, 'Â°F', 0));
+    if (hot.design_temp_f != null) rows.push(fieldRow('Design high: hotter than this for only 1% of hours in a typical year', hot.design_temp_f, '°F', 0));
     const cc = document.getElementById('hot-cards');
     if (rows.length) cc.append(fieldTable(rows).firstChild.parentNode);
     if (best && !emp.ok) cc.append(waiting('Measured limit: ' + emp.message));
@@ -1352,13 +1442,13 @@
     if (!d.ok) box.append(waiting(d.message));
     else {
       const verdict = hotVerdict(d.high_f, best ? best[1].values.limit_f : null);
-      box.append(h('p', {}, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null, d.day === 'today' ? 'The hottest still to come is ' : 'The forecast high is ', ...N(d.high_f, 0, 'Â°F'), ' around ' + clock(Date.parse(d.at)) + '.'));
-      box.append(d.hold_h != null ? h('p', { class: 'more' }, 'With the cooling off from the ' + num(d.setpoint_f, 0) + ' Â°F setting, the house would take about ' + num(d.hold_h, 1) + ' h to warm 10 Â°F at that temperature.')
-        : d.message ? waiting('Hold time: ' + d.message) : h('p', { class: 'more' }, 'With the cooling off the house would not warm 10 Â°F within 72 hours at that temperature.'));
+      box.append(h('p', {}, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null, d.day === 'today' ? 'The hottest still to come is ' : 'The forecast high is ', ...N(d.high_f, 0, '°F'), ' around ' + clock(Date.parse(d.at)) + '.'));
+      box.append(d.hold_h != null ? h('p', { class: 'more' }, 'With the cooling off from the ' + num(d.setpoint_f, 0) + ' °F setting, the house would take about ' + num(d.hold_h, 1) + ' h to warm 10 °F at that temperature.')
+        : d.message ? waiting('Hold time: ' + d.message) : h('p', { class: 'more' }, 'With the cooling off the house would not warm 10 °F within 72 hours at that temperature.'));
     }
 
     const sc = hot.scatter;
-    text('hot-scatter-note', sc.points.length ? 'Each dot is one daytime hour of cooling (' + sc.points.length + ' shown): the share of the hour the heat pump ran, coloured by the outdoor temperature. The line runs through the busiest 10% of hours' + (sc.line ? ' and reaches 100% at ' + num(sc.line.limit_f, 0) + ' Â°F.' : '.') : '');
+    text('hot-scatter-note', sc.points.length ? 'Each dot is one daytime hour of cooling (' + sc.points.length + ' shown): the share of the hour the heat pump ran, coloured by the outdoor temperature. The line runs through the busiest 10% of hours' + (sc.line ? ' and reaches 100% at ' + num(sc.line.limit_f, 0) + ' °F.' : '.') : '');
     if (sc.points.length) {
       const xs = sc.points.map(p => p[0]), lo = Math.min(...xs), hi = Math.max(...xs);
       const series = [{ name: 'Hours', type: 'scatter', symbolSize: 5, color: C.action, itemStyle: { opacity: 0.7 }, data: sc.points }];
@@ -1367,7 +1457,7 @@
       chartIn('hot-scatter').setOption({
         animation: false, grid: { left: 52, right: 16, top: 36, bottom: 44 }, tooltip: { trigger: 'item' },
         visualMap: [thermalMap(0, 0)],
-        xAxis: { type: 'value', name: 'outdoor Â°F', scale: true, nameLocation: 'middle', nameGap: 26 },
+        xAxis: { type: 'value', name: 'outdoor °F', scale: true, nameLocation: 'middle', nameGap: 26 },
         yAxis: { type: 'value', name: 'share of the hour running', nameTextStyle: { align: 'left' }, min: 0, max: 1.1 }, series,
       });
     } else {
@@ -1380,15 +1470,15 @@
     if (!f.ok) { fa.append(waiting(f.message)); emptyChart('hot-forecast'); return; }
     const worst = f.days.reduce((a, x) => (x.max_over_f || 0) > (a ? a.max_over_f || 0 : -1) ? x : a, null);
     const hottest = f.days.reduce((a, x) => !a || x.high_f > a.high_f ? x : a, null);
-    if (worst && worst.max_over_f > 0.5) fa.append(h('p', {}, h('span', { class: 'status-caution' }, 'A shortfall is possible.'), ' On ' + day(worst.date) + ' the house may rise ', ...N(worst.max_over_f, 1, 'Â°F'), ' above the setting.'));
-    else fa.append(h('p', {}, h('span', { class: 'status-ok' }, 'No shortfall expected.'), hottest ? [' The hottest is ' + day(hottest.date) + ', up to ', ...N(hottest.high_f, 0, 'Â°F'), '.'] : null));
+    if (worst && worst.max_over_f > 0.5) fa.append(h('p', {}, h('span', { class: 'status-caution' }, 'A shortfall is possible.'), ' On ' + day(worst.date) + ' the house may rise ', ...N(worst.max_over_f, 1, '°F'), ' above the setting.'));
+    else fa.append(h('p', {}, h('span', { class: 'status-ok' }, 'No shortfall expected.'), hottest ? [' The hottest is ' + day(hottest.date) + ', up to ', ...N(hottest.high_f, 0, '°F'), '.'] : null));
     text('hot-forecast-note', 'Simulated with the thermal model under last week\'s setpoints for the same hours. A shortfall right after the setting is lowered is normal catching up and is not counted.');
     const pts = key => f.rows.map(r => [wall(r.ts), r[key]]);
     chartIn('hot-forecast').setOption({
       animation: false, useUTC: true, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 52, top: 54, bottom: 30 },
       visualMap: [thermalMap(0, 1)],
       xAxis: { type: 'time' },
-      yAxis: [{ type: 'value', name: 'Â°F', scale: true }, { type: 'value', name: 'min per hour', min: 0, max: 60, splitLine: { show: false } }],
+      yAxis: [{ type: 'value', name: '°F', scale: true }, { type: 'value', name: 'min per hour', min: 0, max: 60, splitLine: { show: false } }],
       series: [
         { name: 'Outside', type: 'line', showSymbol: false, color: C.warm, lineStyle: { width: 2 }, data: pts('temp') },
         { name: 'Indoor (simulated)', type: 'line', showSymbol: false, color: C.ink, data: pts('sim_indoor_f') },
@@ -1396,9 +1486,9 @@
         { name: 'Expected runtime', type: 'bar', yAxisIndex: 1, color: rgba(C.action, 0.35), data: pts('expected_min') },
       ],
     });
-    const rows2 = f.days.map(x => h('tr', {}, h('td', {}, day(x.date)), h('td', {}, num(x.low_f, 0) + ' to ' + num(x.high_f, 0) + ' Â°F'),
-      h('td', {}, x.expected_min == null ? 'â€“' : duration(x.expected_min)), h('td', {}, duration(x.sim_min)),
-      h('td', {}, x.max_over_f > 0.5 ? num(x.max_over_f, 1) + ' Â°F' : 'none')));
+    const rows2 = f.days.map(x => h('tr', {}, h('td', {}, day(x.date)), h('td', {}, num(x.low_f, 0) + ' to ' + num(x.high_f, 0) + ' °F'),
+      h('td', {}, x.expected_min == null ? '–' : duration(x.expected_min)), h('td', {}, duration(x.sim_min)),
+      h('td', {}, x.max_over_f > 0.5 ? num(x.max_over_f, 1) + ' °F' : 'none')));
     document.getElementById('hot-days').append(h('div', { class: 'scroll' }, h('table', { class: 'table' },
       h('thead', {}, h('tr', {}, ...['Day', 'Outside', 'Expected runtime', 'Model runtime', 'Worst above the setting'].map(c => h('th', {}, c)))),
       h('tbody', {}, rows2))));
@@ -1412,9 +1502,9 @@
     if (best) {
       const r = best[1], iv = range(r.intervals.limit_f, 0);
       const isCont = (r.details || {}).limit_kind === 'continuous_run';
-      answer.replaceChildren(h('p', {}, isCont ? 'Runs continuously below about ' : 'Down to about ', ...N(r.values.limit_f, 0, 'Â°F'), isCont ? '. On a variable-speed heat pump this is normal operation, not necessarily falling behind.' : '. Colder than that, the heat pump runs flat out and the house starts to cool.'),
-        h('p', { class: 'more' }, 'From the ' + best[0] + (iv ? ', 90% range ' + iv + ' Â°F' : '') + ', ', gradeOf(r), '.'
-          + (phys.ok && emp.ok ? ' The measured hours put it at ' + num(emp.values.limit_f, 0) + ' Â°F.' : '')));
+      answer.replaceChildren(h('p', {}, isCont ? 'Runs continuously below about ' : 'Down to about ', ...N(r.values.limit_f, 0, '°F'), isCont ? '. On a variable-speed heat pump this is normal operation, not necessarily falling behind.' : '. Colder than that, the heat pump runs flat out and the house starts to cool.'),
+        h('p', { class: 'more' }, 'From the ' + best[0] + (iv ? ', 90% range ' + iv + ' °F' : '') + ', ', gradeOf(r), '.'
+          + (phys.ok && emp.ok ? ' The measured hours put it at ' + num(emp.values.limit_f, 0) + ' °F.' : '')));
     } else answer.replaceChildren(waiting((phys.message || emp.message).replace(/\.?$/, '.') + ' The limit is worked out every night from heating hours in cold weather, so it appears after the first cold spell.'));
     const t = j.tonight;
     const marks = [];
@@ -1428,11 +1518,11 @@
     else document.getElementById('hot-part').hidden = true;
 
     const rows = [];
-    const lim = (label, r, key) => { if (r.ok && r.values[key] != null) { const iv = r.intervals[key]; rows.push(fieldRow(label, r.values[key], 'Â°F', 0, iv && iv[0], iv && iv[1])); } };
+    const lim = (label, r, key) => { if (r.ok && r.values[key] != null) { const iv = r.intervals[key]; rows.push(fieldRow(label, r.values[key], '°F', 0, iv && iv[0], iv && iv[1])); } };
     lim('Limit from the hours lived through (sun-free heating hours, resampled by day)', emp, 'limit_f');
     lim('Limit from the thermal model (no sun, night-time gains, usual setting)', phys, 'limit_f');
     lim('The same with a 10 mph wind', phys, 'limit_wind10_f');
-    if (j.design_temp_f != null) rows.push(fieldRow('Design low: colder than this for only 1% of hours in a typical year', j.design_temp_f, 'Â°F', 0));
+    if (j.design_temp_f != null) rows.push(fieldRow('Design low: colder than this for only 1% of hours in a typical year', j.design_temp_f, '°F', 0));
     const cc = document.getElementById('cold-cards');
     if (rows.length) cc.append(fieldTable(rows).firstChild.parentNode);
     if (best && !emp.ok) cc.append(waiting('Measured limit: ' + emp.message));
@@ -1444,13 +1534,13 @@
     if (!t.ok) box.append(waiting(t.message));
     else {
       const verdict = climit == null ? null : t.low_f <= climit ? ['status-problem', 'Yes, it may be.'] : t.low_f <= climit + 5 ? ['status-caution', 'Possibly.'] : ['status-ok', 'No.'];
-      box.append(h('p', {}, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null, 'The forecast low is ', ...N(t.low_f, 0, 'Â°F'), ' around ' + clock(Date.parse(t.at)) + '.'));
-      box.append(t.hold_h != null ? h('p', { class: 'more' }, 'With the heat off from the ' + num(t.setpoint_f, 0) + ' Â°F setting, the house would take about ' + num(t.hold_h, 1) + ' h to fall 10 Â°F at that temperature.')
-        : t.message ? waiting('Hold time: ' + t.message) : h('p', { class: 'more' }, 'With the heat off the house would not fall 10 Â°F within 72 hours at that temperature.'));
+      box.append(h('p', {}, verdict ? h('span', { class: verdict[0] }, verdict[1]) : null, verdict ? ' ' : null, 'The forecast low is ', ...N(t.low_f, 0, '°F'), ' around ' + clock(Date.parse(t.at)) + '.'));
+      box.append(t.hold_h != null ? h('p', { class: 'more' }, 'With the heat off from the ' + num(t.setpoint_f, 0) + ' °F setting, the house would take about ' + num(t.hold_h, 1) + ' h to fall 10 °F at that temperature.')
+        : t.message ? waiting('Hold time: ' + t.message) : h('p', { class: 'more' }, 'With the heat off the house would not fall 10 °F within 72 hours at that temperature.'));
     }
 
     const sc = j.scatter;
-    text('cold-scatter-note', sc.points.length ? 'Each dot is one sun-free hour of heating (' + sc.points.length + ' shown): the share of the hour the heat pump ran, coloured by the outdoor temperature. The line runs through the busiest 10% of hours' + (sc.line ? ' and reaches 100% (continuous running) at ' + num(sc.line.limit_f, 0) + ' Â°F.' : '.') : '');
+    text('cold-scatter-note', sc.points.length ? 'Each dot is one sun-free hour of heating (' + sc.points.length + ' shown): the share of the hour the heat pump ran, coloured by the outdoor temperature. The line runs through the busiest 10% of hours' + (sc.line ? ' and reaches 100% (continuous running) at ' + num(sc.line.limit_f, 0) + ' °F.' : '.') : '');
     if (sc.points.length) {
       const xs = sc.points.map(p => p[0]), lo = Math.min(...xs), hi = Math.max(...xs);
       const series = [{ name: 'Hours', type: 'scatter', symbolSize: 5, color: C.warm, itemStyle: { opacity: 0.7 }, data: sc.points }];
@@ -1459,7 +1549,7 @@
       chartIn('cold-scatter').setOption({
         animation: false, grid: { left: 52, right: 16, top: 36, bottom: 44 }, tooltip: { trigger: 'item' },
         visualMap: [thermalMap(0, 0)],
-        xAxis: { type: 'value', name: 'outdoor Â°F', scale: true, nameLocation: 'middle', nameGap: 26 },
+        xAxis: { type: 'value', name: 'outdoor °F', scale: true, nameLocation: 'middle', nameGap: 26 },
         yAxis: { type: 'value', name: 'share of the hour running', nameTextStyle: { align: 'left' }, min: 0, max: 1.1 }, series,
       });
     } else {
@@ -1472,15 +1562,15 @@
     if (!f.ok) { fa.append(waiting(f.message)); emptyChart('cold-forecast'); return; }
     const worst = f.days.reduce((a, d) => (d.max_deficit_f || 0) > (a ? a.max_deficit_f || 0 : -1) ? d : a, null);
     const coldest = f.days.reduce((a, d) => !a || d.low_f < a.low_f ? d : a, null);
-    if (worst && worst.max_deficit_f > 0.5) fa.append(h('p', {}, h('span', { class: 'status-caution' }, 'A shortfall is possible.'), ' On ' + day(worst.date) + ' the house may fall ', ...N(worst.max_deficit_f, 1, 'Â°F'), ' below the setting.'));
-    else fa.append(h('p', {}, h('span', { class: 'status-ok' }, 'No shortfall expected.'), coldest ? [' The coldest is ' + day(coldest.date) + ', down to ', ...N(coldest.low_f, 0, 'Â°F'), '.'] : null));
+    if (worst && worst.max_deficit_f > 0.5) fa.append(h('p', {}, h('span', { class: 'status-caution' }, 'A shortfall is possible.'), ' On ' + day(worst.date) + ' the house may fall ', ...N(worst.max_deficit_f, 1, '°F'), ' below the setting.'));
+    else fa.append(h('p', {}, h('span', { class: 'status-ok' }, 'No shortfall expected.'), coldest ? [' The coldest is ' + day(coldest.date) + ', down to ', ...N(coldest.low_f, 0, '°F'), '.'] : null));
     text('cold-forecast-note', 'Simulated with the thermal model under last week\'s setpoints for the same hours. A shortfall right after a setpoint rise is a normal recovery and is not counted.');
     const pts = key => f.rows.map(r => [wall(r.ts), r[key]]);
     chartIn('cold-forecast').setOption({
       animation: false, useUTC: true, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 52, top: 54, bottom: 30 },
       visualMap: [thermalMap(0, 1)],
       xAxis: { type: 'time' },
-      yAxis: [{ type: 'value', name: 'Â°F', scale: true }, { type: 'value', name: 'min per hour', min: 0, max: 60, splitLine: { show: false } }],
+      yAxis: [{ type: 'value', name: '°F', scale: true }, { type: 'value', name: 'min per hour', min: 0, max: 60, splitLine: { show: false } }],
       series: [
         { name: 'Outside', type: 'line', showSymbol: false, color: C.warm, lineStyle: { width: 2 }, data: pts('temp') },
         { name: 'Indoor (simulated)', type: 'line', showSymbol: false, color: C.ink, data: pts('sim_indoor_f') },
@@ -1488,15 +1578,23 @@
         { name: 'Expected runtime', type: 'bar', yAxisIndex: 1, color: rgba(C.action, 0.35), data: pts('expected_min') },
       ],
     });
-    const rows2 = f.days.map(d => h('tr', {}, h('td', {}, day(d.date)), h('td', {}, num(d.low_f, 0) + ' to ' + num(d.high_f, 0) + ' Â°F'),
-      h('td', {}, d.expected_min == null ? 'â€“' : duration(d.expected_min)), h('td', {}, duration(d.sim_min)),
-      h('td', {}, d.max_deficit_f > 0.5 ? num(d.max_deficit_f, 1) + ' Â°F' : 'none')));
+    const rows2 = f.days.map(d => h('tr', {}, h('td', {}, day(d.date)), h('td', {}, num(d.low_f, 0) + ' to ' + num(d.high_f, 0) + ' °F'),
+      h('td', {}, d.expected_min == null ? '–' : duration(d.expected_min)), h('td', {}, duration(d.sim_min)),
+      h('td', {}, d.max_deficit_f > 0.5 ? num(d.max_deficit_f, 1) + ' °F' : 'none')));
     document.getElementById('cold-days').append(h('div', { class: 'scroll' }, h('table', { class: 'table' },
       h('thead', {}, h('tr', {}, ...['Day', 'Outside', 'Expected runtime', 'Model runtime', 'Worst shortfall'].map(c => h('th', {}, c)))),
       h('tbody', {}, rows2))));
   }
 
   // header connection status pill on every page
+  function setOfflinePill() {
+    const pill = document.getElementById('nav-status');
+    const txt = document.getElementById('nav-status-text');
+    if (!pill || !txt) return;
+    pill.className = 'status-pill is-problem';
+    txt.textContent = 'Offline';
+    pill.hidden = false;
+  }
   function applyStatusPill(s) {
     const pill = document.getElementById('nav-status');
     const txt = document.getElementById('nav-status-text');
@@ -1513,7 +1611,7 @@
   }
   let pillTimer = null;
   async function updateStatusPill() {
-    try { applyStatusPill(await api('/api/status')); } catch (e) { /* keep hidden if offline */ }
+    try { applyStatusPill(await api('/api/status')); } catch (e) { setOfflinePill(); }
   }
   if (PAGE !== 'now') {
     const schedulePill = () => {
@@ -1527,7 +1625,26 @@
     window.addEventListener('pagehide', () => clearTimeout(pillTimer));
   }
 
+  // ---- Subnav scroll indicator & auto-centering ---------------------------------------------------
+  const subnav = document.querySelector('.subnav');
+  if (subnav) {
+    const activePill = subnav.querySelector('a.active, a[aria-current]');
+    const updateSubnavFade = () => {
+      subnav.classList.toggle('is-end', subnav.scrollWidth - subnav.clientWidth - subnav.scrollLeft <= 6);
+    };
+    if (activePill) {
+      subnav.scrollLeft = Math.max(0, activePill.offsetLeft - subnav.clientWidth / 2 + activePill.offsetWidth / 2);
+    }
+    updateSubnavFade();
+    subnav.addEventListener('scroll', updateSubnavFade, { passive: true });
+    window.addEventListener('resize', updateSubnavFade);
+  }
+
   // ---- Plain / Technical explanation toggle -------------------------------------------------------
+  function syncExplainToggle() {
+    const has = !!document.querySelector('.explain-pair, .g-tech');
+    document.querySelectorAll('.explain-toggle').forEach(el => { el.hidden = !has; });
+  }
   function applyExplainMode(mode) {
     const tech = mode === 'tech';
     if (tech) document.documentElement.dataset.explain = 'tech';
@@ -1536,7 +1653,19 @@
       btn.setAttribute('aria-pressed', String(btn.dataset.explainSet === (tech ? 'tech' : 'plain')));
     });
   }
-  applyExplainMode(localStorage.getItem('hvac-explain-mode') === 'tech' ? 'tech' : 'plain');
+  let savedExplain = 'plain';
+  try { if (localStorage.getItem('hvac-explain-mode') === 'tech') savedExplain = 'tech'; } catch (e) {}
+  applyExplainMode(savedExplain);
+  syncExplainToggle();
+  const mainEl = document.getElementById('main');
+  if (mainEl && window.MutationObserver) {
+    let toggleQueued = false;
+    new MutationObserver(() => {
+      if (toggleQueued) return;
+      toggleQueued = true;
+      requestAnimationFrame(() => { toggleQueued = false; syncExplainToggle(); });
+    }).observe(mainEl, { childList: true, subtree: true });
+  }
   document.addEventListener('click', ev => {
     const btn = ev.target.closest('[data-explain-set]');
     if (!btn) return;

@@ -1,11 +1,12 @@
-"""Import utility hourly kWh CSV exports (Clark Energy SmartHub, Green Button CSV, etc.)
-into the ``power`` table as ``whole_home`` readings and regress hourly kWh against
+"""Import utility hourly and daily kWh CSV exports (SmartHub, Green Button CSV, etc.)
+into the ``power`` table as ``whole_home`` readings and regress usage against
 thermostat runtime to estimate real heat-pump kW draw without dedicated CT clamps.
 """
 from __future__ import annotations
 
 import csv
 import io
+import json
 import logging
 import shutil
 import sqlite3
@@ -14,15 +15,19 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+from scipy import stats as sps
 
 from hvac import config
-from hvac.analysis.frames import hourly_frame
+from hvac.analysis.frames import as_utc_ts, hourly_frame, load_gaps, load_samples
+from hvac.weather.store import load_weather
 
 log = logging.getLogger(__name__)
 
 _TIME_COLS = ("date/time", "datetime", "timestamp", "read time", "start time", "date time", "time", "date")
+_DAILY_DATE_COLS = ("date", "day", "read date", "start date", "bill date")
 _KWH_COLS = ("kwh", "usage", "usage (kwh)", "consumption", "energy", "value", "total usage")
 _STEP_S = 300  # 5-minute points across each hour (<= power.MAX_GAP_S = 600s) so power.integrate() has 100% coverage
+_MIN_PLAUSIBLE_UTC = pd.Timestamp("2000-01-01", tz="UTC")
 
 
 def _pick_col(headers: list[str], candidates: tuple[str, ...]) -> int | None:
@@ -34,7 +39,14 @@ def _pick_col(headers: list[str], candidates: tuple[str, ...]) -> int | None:
     return None
 
 
-def parse_hourly_csv(text: str, tz: str = "America/New_York") -> pd.DataFrame:
+def _max_plausible_utc(now: pd.Timestamp | None = None) -> pd.Timestamp:
+    ref = pd.Timestamp.now(tz="UTC") if now is None else as_utc_ts(now)
+    return ref + pd.Timedelta(days=2)
+
+
+def parse_hourly_csv(
+    text: str, tz: str = "America/New_York", now: pd.Timestamp | None = None
+) -> pd.DataFrame:
     """Parse a SmartHub / utility hourly kWh CSV into a UTC-indexed DataFrame with column ``kwh``."""
     lines = [ln for ln in (text or "").splitlines() if ln.strip()]
     if len(lines) < 2:
@@ -61,6 +73,8 @@ def parse_hourly_csv(text: str, tz: str = "America/New_York") -> pd.DataFrame:
         raise ValueError("CSV must contain a timestamp (or Date/Time) column and a kWh/Usage column")
 
     zone = ZoneInfo(tz)
+    max_utc = _max_plausible_utc(now)
+    saw_time_token = dt_i is not None or (time_i is not None and time_i != date_i)
     rows: list[tuple[pd.Timestamp, float]] = []
     for rec in reader:
         if len(rec) <= kwh_i:
@@ -82,6 +96,8 @@ def parse_hourly_csv(text: str, tz: str = "America/New_York") -> pd.DataFrame:
             continue
         if not raw_ts:
             continue
+        if ":" in raw_ts or "am" in raw_ts.lower() or "pm" in raw_ts.lower():
+            saw_time_token = True
         try:
             ts = pd.Timestamp(raw_ts)
             if ts.tzinfo is None:
@@ -93,8 +109,12 @@ def parse_hourly_csv(text: str, tz: str = "America/New_York") -> pd.DataFrame:
             ts = ts.tz_convert("UTC").floor("h")
         except (TypeError, ValueError):
             continue
+        if ts < _MIN_PLAUSIBLE_UTC or ts > max_utc:
+            continue
         rows.append((ts, val))
 
+    if not saw_time_token:
+        raise ValueError("CSV contains dates without hourly timestamps")
     if not rows:
         return pd.DataFrame(columns=["kwh"], index=pd.DatetimeIndex([], tz="UTC", name="ts"))
     df = pd.DataFrame(rows, columns=["ts", "kwh"]).set_index("ts").sort_index()
@@ -102,36 +122,138 @@ def parse_hourly_csv(text: str, tz: str = "America/New_York") -> pd.DataFrame:
     return df.astype("float64")
 
 
+def _ols_with_se(x: np.ndarray, y: np.ndarray, weights: np.ndarray | None = None) -> tuple[float, float, float, float, float]:
+    """Return ``(intercept, slope, slope_se, r2, p_value)`` for ``y ~ 1 + x`` (optionally weighted)."""
+    n = len(y)
+    w = np.ones(n, dtype=float) if weights is None else np.asarray(weights, dtype=float)
+    X = np.column_stack([np.ones_like(x), x])
+    sw = np.sqrt(w)
+    beta, *_ = np.linalg.lstsq(X * sw[:, None], y * sw, rcond=None)
+    yhat = X @ beta
+    y_bar = float(np.average(y, weights=w))
+    ss_res = float(np.sum(w * (y - yhat) ** 2))
+    ss_tot = float(np.sum(w * (y - y_bar) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+    dof = max(n - 2, 1)
+    eff_dof = max(float(np.sum(w)) - 2.0, 1.0)
+    s2 = ss_res / eff_dof
+    x_bar = float(np.average(x, weights=w))
+    sxx = float(np.sum(w * (x - x_bar) ** 2))
+    slope = float(beta[1])
+    se = float(np.sqrt(s2 / sxx)) if sxx > 1e-12 and s2 > 0.0 else 0.0
+    if se <= 1e-12:
+        p_val = 0.0 if slope > 1e-9 else 1.0
+    else:
+        t_stat = slope / se
+        p_val = float(2.0 * sps.t.sf(abs(t_stat), df=dof))
+    return float(beta[0]), slope, se, float(r2), p_val
+
+
+def _huber_ols(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float, float, float]:
+    """Huber IRLS robust simple linear regression returning ``(intercept, slope, slope_se, r2, p_value)``."""
+    b0, b1, se, r2, p_val = _ols_with_se(x, y)
+    resid = y - (b0 + b1 * x)
+    mad = float(np.median(np.abs(resid - np.median(resid)))) / 0.6745
+    if mad <= 1e-9:
+        return b0, b1, se, r2, p_val
+    w = np.ones_like(y)
+    for _ in range(15):
+        c = 1.345 * mad
+        abs_r = np.abs(resid)
+        w = np.where(abs_r <= c, 1.0, c / np.maximum(abs_r, 1e-12))
+        b0, b1, se, r2, p_val = _ols_with_se(x, y, weights=w)
+        resid = y - (b0 + b1 * x)
+        mad_next = float(np.median(np.abs(resid - np.median(resid)))) / 0.6745
+        if mad_next > 1e-9:
+            mad = mad_next
+    return b0, b1, se, r2, p_val
+
+
+def _hour_flags(samples: pd.DataFrame, index: pd.DatetimeIndex) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(has_aux, has_cool)`` boolean masks over ``[H, H+1h)`` for each ``H`` in ``index``."""
+    n = len(index)
+    if samples.empty or n == 0:
+        return np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
+    s_sorted = samples.sort_index(kind="stable")
+    s_idx = pd.DatetimeIndex(s_sorted.index).as_unit("ns")
+    h_idx = pd.DatetimeIndex(index).as_unit("ns")
+    h_end = h_idx + pd.Timedelta(hours=1)
+    pos = np.searchsorted(s_idx, h_idx, side="right") - 1
+
+    has_aux = np.zeros(n, dtype=bool)
+    if "aux_power" in s_sorted.columns and s_sorted["aux_power"].fillna(False).any():
+        s_aux = s_sorted["aux_power"].fillna(False).to_numpy(dtype=bool)
+        s_run = (s_sorted["equipment_status"] == 1).fillna(False).to_numpy(dtype=bool) if "equipment_status" in s_sorted.columns else np.ones(len(s_sorted), dtype=bool)
+        active_aux = s_aux & s_run
+        at_start = np.where(pos >= 0, active_aux[np.clip(pos, 0, None)], False)
+        aux_times = s_idx[active_aux]
+        if len(aux_times):
+            nxt = np.searchsorted(aux_times, h_idx, side="right")
+            inside = (nxt < len(aux_times)) & (aux_times[np.clip(nxt, 0, len(aux_times) - 1)] < h_end)
+        else:
+            inside = np.zeros(n, dtype=bool)
+        has_aux = at_start | inside
+
+    has_cool = np.zeros(n, dtype=bool)
+    if "mode_name" in s_sorted.columns:
+        s_cool = (s_sorted["mode_name"] == "cool").to_numpy(dtype=bool)
+        if s_cool.any():
+            at_start_c = np.where(pos >= 0, s_cool[np.clip(pos, 0, None)], False)
+            cool_times = s_idx[s_cool]
+            nxt_c = np.searchsorted(cool_times, h_idx, side="right")
+            inside_c = (nxt_c < len(cool_times)) & (cool_times[np.clip(nxt_c, 0, len(cool_times) - 1)] < h_end)
+            has_cool = at_start_c | inside_c
+    return has_aux, has_cool
+
+
 def estimate_hp_draw(conn: sqlite3.Connection, hourly_kwh: pd.DataFrame, tz: str) -> dict | None:
-    """Regress whole-home hourly kWh on thermostat ``run_frac`` (+ outdoor temp) to estimate heat-pump kW."""
+    """Regress whole-home hourly kWh on thermostat ``run_frac`` over heating/idle hours to estimate heat-pump kW."""
     if hourly_kwh.empty or len(hourly_kwh) < 24:
         return None
     start = hourly_kwh.index[0].to_pydatetime()
     end = (hourly_kwh.index[-1] + pd.Timedelta(hours=1)).to_pydatetime()
-    hf = hourly_frame(conn, start, end)
-    if hf.empty or "run_frac" not in hf.columns:
+    samples = load_samples(conn, start, end)
+    if samples.empty:
         return None
-    joined = hourly_kwh.join(hf[["run_frac", "temp", "mode"]], how="inner")
+    wx = load_weather(conn, start, end, "1h")
+    gaps = load_gaps(conn, start, end)
+    hf = hourly_frame(samples, wx, start, end, gaps=gaps)
+    if hf.empty or "run_frac" not in hf.columns or "mode_name" not in hf.columns:
+        return None
+    has_aux, has_cool = _hour_flags(samples, hf.index)
+    hf = hf.copy()
+    hf["_aux"] = has_aux
+    hf["_cool"] = has_cool
+
+    hk = hourly_kwh.copy()
+    hk.index = pd.DatetimeIndex(hk.index).as_unit("ns")
+    joined = hk.join(hf[["run_frac", "temp", "mode_name", "_aux", "_cool"]], how="inner")
     joined = joined[joined["run_frac"].notna() & joined["kwh"].notna()]
+    joined = joined[~joined["_aux"] & ~joined["_cool"]]
+    heating_or_idle = (joined["mode_name"] == "heat") | (
+        (joined["run_frac"] == 0.0) & (~joined["mode_name"].isin(["cool", "unknown"]))
+    )
+    joined = joined[heating_or_idle]
     if len(joined) < 24 or float(joined["run_frac"].std()) < 0.05:
         return None
 
     y = joined["kwh"].to_numpy(dtype=float)
     r = joined["run_frac"].to_numpy(dtype=float)
-    X = np.column_stack([np.ones_like(r), r])
-    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
-    yhat = X @ beta
-    ss_res = float(np.sum((y - yhat) ** 2))
-    ss_tot = float(np.sum((y - y.mean()) ** 2))
-    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
-    return {
+    b0, hp_kw, hp_kw_se, r2, p_val = _ols_with_se(r, y)
+    est = {
         "n_hours": int(len(joined)),
-        "baseload_kw": round(max(float(beta[0]), 0.0), 2),
-        "avg_hp_kw": round(max(float(beta[1]), 0.0), 2),
-        "r2": round(float(r2), 3),
+        "baseload_kw": round(max(b0, 0.0), 2),
+        "avg_hp_kw": round(max(hp_kw, 0.0), 2),
+        "hp_kw_se": round(hp_kw_se, 4),
+        "p_value": round(p_val, 6),
+        "r2": round(r2, 3),
         "total_kwh": round(float(y.sum()), 1),
-        "est_hp_kwh": round(float(max(float(beta[1]), 0.0) * r.sum()), 1),
+        "est_hp_kwh": round(float(max(hp_kw, 0.0) * r.sum()), 1),
     }
+    if len(joined) >= 48 and 0.3 <= hp_kw <= 15.0 and r2 >= 0.20:
+        config.set_setting(conn, "utility_hp_kw", f"{hp_kw:.4f}")
+        config.set_setting(conn, "utility_hp_kw_meta", json.dumps(est))
+    return est
 
 
 def import_hourly_csv(conn: sqlite3.Connection, text: str, tz: str | None = None) -> dict:
@@ -168,18 +290,26 @@ def import_hourly_csv(conn: sqlite3.Connection, text: str, tz: str | None = None
 
 def import_daily_csv(conn: sqlite3.Connection, text: str) -> dict:
     """Parse a daily ``date,kwh`` utility CSV, regress against complete heating days, and persist ``utility_hp_kw``."""
-    import json
-
     lines = [ln for ln in (text or "").splitlines() if ln.strip()]
     if len(lines) < 2:
         raise ValueError("CSV has no data rows")
-    reader = csv.reader(io.StringIO("\n".join(lines)))
+
+    header_idx = 0
+    for idx, ln in enumerate(lines[:15]):
+        cells = next(csv.reader([ln]))
+        if _pick_col(cells, _KWH_COLS) is not None and _pick_col(cells, _DAILY_DATE_COLS) is not None:
+            header_idx = idx
+            break
+
+    reader = csv.reader(io.StringIO("\n".join(lines[header_idx:])))
     headers = next(reader, [])
-    date_i = _pick_col(headers, ("date", "day", "read date"))
+    date_i = _pick_col(headers, _DAILY_DATE_COLS)
     kwh_i = _pick_col(headers, _KWH_COLS)
     if date_i is None or kwh_i is None:
         raise ValueError("daily CSV must contain date and kWh columns")
 
+    min_date = _MIN_PLAUSIBLE_UTC.date()
+    max_date = _max_plausible_utc().date()
     daily_map: dict[str, float] = {}
     for rec in reader:
         if len(rec) <= max(date_i, kwh_i):
@@ -187,23 +317,31 @@ def import_daily_csv(conn: sqlite3.Connection, text: str) -> dict:
         raw_d = rec[date_i].strip()
         raw_k = rec[kwh_i].strip().replace(",", "")
         try:
-            iso = pd.Timestamp(raw_d).date().isoformat()
+            d_obj = pd.Timestamp(raw_d).date()
             val = float(raw_k)
         except (TypeError, ValueError):
             continue
-        if np.isfinite(val) and 0.0 <= val <= 500.0:
-            daily_map[iso] = val
+        if min_date <= d_obj <= max_date and np.isfinite(val) and 0.0 <= val <= 500.0:
+            daily_map[d_obj.isoformat()] = val
     if not daily_map:
         raise ValueError("no valid daily kWh rows found in CSV")
 
     matched_kwh: list[float] = []
     matched_h: list[float] = []
-    for d, raw_json, cov in conn.execute("SELECT date, data_json, coverage_pct FROM day ORDER BY date").fetchall():
-        if d not in daily_map or not cov or cov < 95.0 or not raw_json:
+    for d, raw_json, cov, excl in conn.execute(
+        "SELECT date, data_json, coverage_pct, excluded_reason FROM day ORDER BY date"
+    ).fetchall():
+        if d not in daily_map or not cov or cov < 95.0 or not raw_json or excl is not None:
             continue
         try:
             rec = json.loads(raw_json)
         except ValueError:
+            continue
+        if rec.get("season") == "cooling":
+            continue
+        if float(rec.get("runtime_cool_min") or 0.0) != 0.0:
+            continue
+        if float(rec.get("runtime_aux_min") or 0.0) != 0.0:
             continue
         matched_kwh.append(daily_map[d])
         matched_h.append(float(rec.get("runtime_heat_min") or 0.0) / 60.0)
@@ -213,23 +351,19 @@ def import_daily_csv(conn: sqlite3.Connection, text: str) -> dict:
         y = np.asarray(matched_kwh, dtype=float)
         h = np.asarray(matched_h, dtype=float)
         if float(h.std()) >= 0.5:
-            X = np.column_stack([np.ones_like(h), h])
-            beta, *_ = np.linalg.lstsq(X, y, rcond=None)
-            yhat = X @ beta
-            ss_res = float(np.sum((y - yhat) ** 2))
-            ss_tot = float(np.sum((y - y.mean()) ** 2))
-            r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
-            hp_kw = float(beta[1])
-            baseload = max(float(beta[0]), 0.0)
+            b0, hp_kw, hp_kw_se, r2, p_val = _huber_ols(h, y)
+            baseload = max(b0, 0.0)
             est = {
                 "n_days": int(len(y)),
                 "baseload_kwh_day": round(baseload, 1),
                 "avg_hp_kw": round(max(hp_kw, 0.0), 2),
-                "r2": round(float(r2), 3),
+                "hp_kw_se": round(hp_kw_se, 4),
+                "p_value": round(p_val, 6),
+                "r2": round(r2, 3),
                 "mean_kwh_day": round(float(y.mean()), 1),
                 "mean_heat_h_day": round(float(h.mean()), 2),
             }
-            if 0.3 <= hp_kw <= 15.0 and r2 >= 0.15:
+            if 0.3 <= hp_kw <= 15.0 and r2 >= 0.25 and p_val < 0.05:
                 config.set_setting(conn, "utility_hp_kw", f"{hp_kw:.4f}")
                 config.set_setting(conn, "utility_hp_kw_meta", json.dumps(est))
 
@@ -248,7 +382,7 @@ def import_any_csv(conn: sqlite3.Connection, text: str, tz: str | None = None) -
     """Auto-detect hourly vs. daily SmartHub / utility CSV and import it."""
     lines = [ln for ln in (text or "").splitlines() if ln.strip()]
     if len(lines) >= 2:
-        sample = "\n".join(lines[:5]).lower()
+        sample = "\n".join(lines[:15]).lower()
         has_time = any(tok in sample for tok in (":", "am", "pm", "hour", "datetime", "date/time", "timestamp"))
         if not has_time:
             return import_daily_csv(conn, text)
@@ -256,6 +390,9 @@ def import_any_csv(conn: sqlite3.Connection, text: str, tz: str | None = None) -
         return import_hourly_csv(conn, text, tz=tz)
     except ValueError:
         return import_daily_csv(conn, text)
+
+
+_SKIPPED_IMPORTS: set[tuple[str, int]] = set()
 
 
 def scan_import_folder(conn: sqlite3.Connection, folder: Path) -> list[dict]:
@@ -266,13 +403,22 @@ def scan_import_folder(conn: sqlite3.Connection, folder: Path) -> list[dict]:
     results: list[dict] = []
     for path in sorted(folder.glob("*.csv")):
         try:
+            sig = (str(path.resolve()), path.stat().st_mtime_ns)
+        except OSError:
+            sig = (str(path), 0)
+        try:
             text = path.read_text(encoding="utf-8-sig", errors="replace")
-            res = import_hourly_csv(conn, text)
+            res = import_any_csv(conn, text)
             done_dir.mkdir(parents=True, exist_ok=True)
             shutil.move(str(path), str(done_dir / path.name))
             res["file"] = path.name
             results.append(res)
-            log.info("auto-imported SmartHub CSV %s (%d hours)", path.name, res["hours"])
+            if "hours" in res:
+                log.info("auto-imported utility CSV %s (%d hours)", path.name, res["hours"])
+            else:
+                log.info("auto-imported utility CSV %s (%d days)", path.name, res.get("days", 0))
         except Exception as exc:
-            log.warning("skipped CSV %s in imports folder: %s", path.name, exc)
+            if sig not in _SKIPPED_IMPORTS:
+                _SKIPPED_IMPORTS.add(sig)
+                log.info("skipped non-utility CSV %s in imports folder: %s", path.name, exc)
     return results

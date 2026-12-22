@@ -46,7 +46,7 @@ _STATE_COLUMNS = [
     "indoor_temp", "indoor_rh", "mode", "mode_name", "heat_sp", "cool_sp", "equipment_status",
     "stage", "fan_running", "aux_power", "preset_id", "hold_active",
 ]
-HOURLY_STATE_COLUMNS = ["run_frac", "coverage", "indoor_temp", "indoor_rh", "heat_sp", "cool_sp", "mode_name", "preset_id"]
+HOURLY_STATE_COLUMNS = ["run_frac", "coverage", "indoor_temp", "indoor_rh", "heat_sp", "cool_sp", "mode_name", "preset_id", "aux_frac"]
 
 
 # ---- small helpers --------------------------------------------------------------
@@ -226,6 +226,7 @@ def state_on_grid(
         state["mode_name"] = "unknown"
         out = state
         out["run_frac"] = np.nan
+        out["aux_frac"] = np.nan
         out["coverage"] = 0.0
         out["temp_steps"] = pd.Series([[] for _ in range(n)], index=grid, dtype="object")
         return out
@@ -234,6 +235,10 @@ def state_on_grid(
     t = secs(samples.index)
     status = samples["equipment_status"].astype("Float64").to_numpy(dtype="float64", na_value=np.nan)
     sct = samples["status_changed_ts"].astype("Float64").to_numpy(dtype="float64", na_value=np.nan)
+    if "aux_power" in samples.columns:
+        aux_arr = samples["aux_power"].astype("boolean").fillna(False).to_numpy(dtype=bool)
+    else:
+        aux_arr = np.zeros(len(samples), dtype=bool)
 
     # Exact transition times: a status change took effect at status_changed_ts, if that is
     # consistent with the sample times around it.
@@ -249,17 +254,21 @@ def state_on_grid(
     ge = np.maximum(ge, gs)
 
     # Elementary segments between every breakpoint; indicators are constant on each.
-    bp = np.unique(np.concatenate([tau, [ku], gs, ge, [tau[0]]]))
+    bp = np.unique(np.concatenate([tau, t, [ku], gs, ge, [tau[0]]]))
     bp = bp[np.isfinite(bp)]
     mid = (bp[:-1] + bp[1:]) / 2
     pos = np.searchsorted(tau, mid, side="right") - 1
+    apos = np.searchsorted(t, mid, side="right") - 1
     seg_status = np.where(pos >= 0, status[np.clip(pos, 0, None)], np.nan)
+    seg_aux = np.where(apos >= 0, aux_arr[np.clip(apos, 0, None)], False)
     known = (pos >= 0) & (mid < ku) & ~_inside(mid, gs, ge) & ~np.isnan(seg_status)
     length = np.diff(bp)
     cum_known = np.concatenate([[0.0], np.cumsum(np.where(known, length, 0.0))])
     cum_on = np.concatenate([[0.0], np.cumsum(np.where(known & (seg_status == 1), length, 0.0))])
+    cum_aux = np.concatenate([[0.0], np.cumsum(np.where(known & (seg_status == 1) & seg_aux, length, 0.0))])
     known_s = np.diff(np.interp(edges, bp, cum_known))
     on_s = np.diff(np.interp(edges, bp, cum_on))
+    aux_s = np.diff(np.interp(edges, bp, cum_aux))
     coverage = known_s / step_s
     full = coverage >= 1 - 1e-9
 
@@ -274,6 +283,7 @@ def state_on_grid(
         state[col] = state[col].mask(unknown, "unknown") if col == "mode_name" else state[col].mask(unknown)
     out = state
     out["run_frac"] = np.where(full, on_s / step_s, np.nan)
+    out["aux_frac"] = np.where(full, aux_s / step_s, np.nan)
     out["coverage"] = coverage
 
     # Indoor temperature steps (skipping jumps that span a gap: those are not real steps).

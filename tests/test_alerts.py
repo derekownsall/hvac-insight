@@ -399,7 +399,7 @@ async def test_api_alerts_test_sends_via_ntfy(tmp_path, ntfy):
     config.set_setting(conn, "ntfy_server", ntfy.url)
     conn.close()
     r = await asyncio.to_thread(c.post, "/api/alerts/test")
-    assert r.json()["sent"] is True and "my-topic" in r.json()["message"]
+    assert r.json()["sent"] is True and "my-topic" not in r.json()["message"] and "ntfy" in r.json()["message"]
     assert ntfy.requests[0]["path"] == "/my-topic" and ntfy.requests[0]["headers"]["Click"] == "http://localhost:8765/"
     shown = c.get("/api/alerts").json()
     assert shown["topic_set"] is True and shown["alerts"][0]["state"] == "sent"
@@ -479,3 +479,97 @@ def test_idle_power_is_worked_out_once_a_day_even_when_it_cannot_be_judged(conn,
     for _ in range(2):
         assert alerts._standby_rise(SimpleNamespace(conn=conn), ZoneInfo("UTC"), date(2026, 1, 5), False) is None
     assert len(calls) == 1
+
+
+def test_falling_behind_suppressed_during_90m_setpoint_recovery_and_defrost_dip(conn):
+    # 1. Setpoint rose from 62 to 68 sixty minutes ago, integer 1 F thermostat sitting at 65 F: suppressed!
+    rows_rec = [
+        (T - 70 * 60, 62.0, 40.0, 1, 62.0, 0),
+        (T - 60 * 60, 63.0, 40.0, 1, 68.0, 1),
+        (T - 45 * 60, 65.0, 40.0, 1, 68.0, 1),
+        (T - 20 * 60, 65.0, 40.0, 1, 68.0, 1),
+        (T - 5 * 60, 65.0, 40.0, 1, 68.0, 1),
+    ]
+    assert alerts.falling_behind(make_ctx(conn, state_rows(rows_rec))) == []
+
+    # 2. Constant setpoint 70, brief V-shaped mid-window defrost dip (66.0 -> 64.8 -> 66.0): suppressed!
+    dip = heating_frame([66.0, 66.0, 64.8, 65.8, 66.0], setpoint=70.0)
+    assert alerts.falling_behind(make_ctx(conn, dip)) == []
+
+
+def test_weather_stale_and_analysis_stale_rules(conn):
+    # Without location, weather_stale stays quiet
+    assert alerts.weather_stale(make_ctx(conn, state_rows([]))) == []
+
+    # Location set and only an 8-hour-old weather row -> fires
+    cfg = {"lat": "41.98", "lon": "-87.90"}
+    with conn:
+        conn.execute("INSERT INTO weather(ts, resolution, source, temp) VALUES (?, '1h', 'obs', 32.0)", (T - 8 * 3600,))
+    got_wx = alerts.weather_stale(make_ctx(conn, state_rows([]), settings=cfg))
+    assert len(got_wx) == 1 and got_wx[0].kind == "weather_stale"
+
+    # Fresh obs within 6h -> clears
+    with conn:
+        conn.execute("INSERT INTO weather(ts, resolution, source, temp) VALUES (?, '1h', 'obs', 33.0)", (T - 3600,))
+    assert alerts.weather_stale(make_ctx(conn, state_rows([]), settings=cfg)) == []
+
+    # analysis_stale: < 3 days of samples -> quiet
+    with conn:
+        conn.execute("INSERT INTO sample(ts, indoor_temp) VALUES (?, 68.0)", (T - 2 * 86400,))
+        conn.execute("INSERT INTO sample(ts, indoor_temp) VALUES (?, 68.0)", (T - 60,))
+    assert alerts.analysis_stale(make_ctx(conn, state_rows([]))) == []
+
+    # > 3 days of samples and last_analysis_run 48h ago -> fires
+    with conn:
+        conn.execute("INSERT INTO sample(ts, indoor_temp) VALUES (?, 68.0)", (T - 5 * 86400,))
+    config.set_setting(conn, "last_analysis_run", f'{{"at": {T - 48 * 3600}}}')
+    got_an = alerts.analysis_stale(make_ctx(conn, state_rows([])))
+    assert len(got_an) == 1 and got_an[0].kind == "analysis_stale"
+
+    # Fresh last_analysis_run 2h ago -> clears
+    config.set_setting(conn, "last_analysis_run", f'{{"at": {T - 2 * 3600}}}')
+    assert alerts.analysis_stale(make_ctx(conn, state_rows([]))) == []
+
+
+async def test_heartbeat_ping_and_secondary_system_alerts(tmp_path, monkeypatch, http, ntfy):
+    from hvac import systems
+
+    monkeypatch.setenv("HVAC_DATA", str(tmp_path))
+    main_conn = db.connect(tmp_path / "hvac.sqlite3")
+    pings = []
+
+    async def hb_handler(request):
+        pings.append(request.path)
+        return web.Response(status=200, text="ok")
+
+    hb_app = web.Application()
+    hb_app.router.add_get("/ping", hb_handler)
+    hb_srv = TestServer(hb_app)
+    await hb_srv.start_server()
+    try:
+        hb_url = f"http://127.0.0.1:{hb_srv.port}/ping"
+        config.set_setting(main_conn, "heartbeat_url", hb_url)
+        assert await alerts.maybe_ping_heartbeat(main_conn, http) is True
+        assert len(pings) == 1
+
+        # Suppressed when connection_down or weather_stale is active
+        alerts._set_active(main_conn, "weather_stale", True)
+        assert await alerts.maybe_ping_heartbeat(main_conn, http) is False
+        assert len(pings) == 1
+        alerts._set_active(main_conn, "weather_stale", False)
+
+        # Secondary system alert check
+        config.set_setting(main_conn, "ntfy_server", ntfy.url)
+        config.set_setting(main_conn, "ntfy_topic", "sec-topic")
+        sys2 = systems.add(main_conn, "Upstairs", "smarthvac", device_mac="AABBCCDDEE11")
+        other = systems.open_system(main_conn, sys2["id"])
+        with other:
+            other.execute("INSERT INTO raw_event(received_at, source, payload_json) VALUES (?, 'live', '{}')", (T - 3600,))
+        other.close()
+        ctx_stub = runner.AppContext(conn_factory=lambda: db.connect(tmp_path / "hvac.sqlite3"), http=http, collector=None, stop=asyncio.Event())
+        ctx_stub.system_statuses = {sys2["id"]: {"last_event_ts": T - 3600}}
+        announced = await alerts.check_secondary_systems(main_conn, http, ctx=ctx_stub, now=NOW)
+        assert any(a.kind == "connection_down" and "Upstairs:" in a.title for a in announced)
+    finally:
+        main_conn.close()
+        await hb_srv.close()

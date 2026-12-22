@@ -17,6 +17,7 @@ import logging
 import re
 from datetime import date, timedelta
 
+import aiohttp
 import numpy as np
 import pandas as pd
 
@@ -32,6 +33,10 @@ USER_AGENT = "HVACInsight/0.1 (local residential analytics)"
 NWS_HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/geo+json"}
 
 STATION_RE = re.compile(r"^[A-Z0-9]{3,5}$")
+ICAO_K_RE = re.compile(r"^K[A-Z0-9]{3}$")
+ICAO_4_RE = re.compile(r"^[A-Z][A-Z0-9]{3}$")
+HISTORY_CHUNK_DAYS = 90
+HISTORY_TIMEOUT_S = 90
 STATION_COLS = ["temp", "rh", "dew_point", "wind", "gust", "wind_dir"]
 MAX_GAP_MIN = 90
 LATEST_CARRY_MIN = 20
@@ -45,7 +50,7 @@ _WIND_TO_MPH = {
 
 
 def clean_station(code: str) -> str:
-    """Normalise an NWS station code setting: ``""`` (auto), ``"off"``, or an ICAO/FAA ID such as ``"KIOB"``."""
+    """Normalise an NWS station code setting: ``""`` (auto), ``"off"``, or an ICAO/FAA ID such as ``"KORD"``."""
     raw = (code or "").strip()
     if not raw:
         return ""
@@ -53,12 +58,12 @@ def clean_station(code: str) -> str:
         return "off"
     upper = raw.upper()
     if not STATION_RE.fullmatch(upper):
-        raise ValueError("station code must be 3-5 letters/digits (e.g. KIOB), 'off', or blank for auto")
+        raise ValueError("station code must be 3-5 letters/digits (e.g. KORD), 'off', or blank for auto")
     return upper
 
 
 def iem_station_code(station: str) -> str:
-    """Convert a 4-letter US ICAO code (``KIOB``) to the 3-letter IEM ASOS code (``IOB``)."""
+    """Convert a 4-letter US ICAO code (``KORD``) to the 3-letter IEM ASOS code (``ORD``)."""
     code = clean_station(station)
     if len(code) == 4 and code.startswith("K"):
         return code[1:]
@@ -334,17 +339,27 @@ async def discover_station(http, lat: float, lon: float) -> tuple[str, str] | No
     if not stations_url or not str(stations_url).startswith("https://api.weather.gov/"):
         return None
     async with http.get(stations_url, headers=NWS_HEADERS) as resp:
-        if resp.status != 200:
+        if resp.status == 404:
             return None
+        resp.raise_for_status()
         data = await resp.json(content_type=None)
+    candidates: list[tuple[str, str]] = []
     for feat in (data.get("features") or []) if isinstance(data, dict) else []:
         props = feat.get("properties") if isinstance(feat, dict) else None
         if not isinstance(props, dict):
             continue
         sid = props.get("stationIdentifier")
         if sid and STATION_RE.fullmatch(str(sid).upper()):
-            return str(sid).upper(), str(props.get("name") or sid)
-    return None
+            code = str(sid).upper()
+            candidates.append((code, str(props.get("name") or code)))
+    if not candidates:
+        return None
+    nearby = candidates[:10]
+    for pattern in (ICAO_K_RE, ICAO_4_RE):
+        hit = next((c for c in nearby if pattern.fullmatch(c[0])), None)
+        if hit is not None:
+            return hit
+    return candidates[0]
 
 
 async def fetch_recent(http, station_id: str, limit: int = 120, hours: int = 48) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -375,19 +390,35 @@ async def fetch_recent(http, station_id: str, limit: int = 120, hours: int = 48)
 
 
 async def fetch_history(http, station_id: str, start: date, end: date) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Fetch historical ASOS/AWOS METAR observations from Iowa Environmental Mesonet for ``[start, end]`` (inclusive)."""
+    """Fetch historical ASOS/AWOS METAR observations from Iowa Environmental Mesonet for ``[start, end]`` (inclusive),
+    chunked into 90-day windows with a 90-second per-request timeout."""
+    if start > end:
+        return to_weather_frames(parse_iem_csv(""))
     iem_code = iem_station_code(station_id)
-    end_excl = end + timedelta(days=1)
-    params = [
-        ("station", iem_code),
-        ("data", "tmpf"), ("data", "dwpf"), ("data", "relh"),
-        ("data", "drct"), ("data", "sknt"), ("data", "gust"),
-        ("year1", str(start.year)), ("month1", str(start.month)), ("day1", str(start.day)),
-        ("year2", str(end_excl.year)), ("month2", str(end_excl.month)), ("day2", str(end_excl.day)),
-        ("tz", "Etc/UTC"), ("format", "onlycomma"),
-        ("latlon", "no"), ("elev", "no"), ("missing", "M"), ("trace", "T"),
-    ]
-    async with http.get(IEM_ASOS_URL, params=params, headers={"User-Agent": USER_AGENT}) as resp:
-        resp.raise_for_status()
-        text = await resp.text()
-    return to_weather_frames(parse_iem_csv(text))
+    timeout = aiohttp.ClientTimeout(total=HISTORY_TIMEOUT_S)
+    raw_chunks: list[pd.DataFrame] = []
+    chunk_start = start
+    while chunk_start <= end:
+        chunk_end = min(chunk_start + timedelta(days=HISTORY_CHUNK_DAYS - 1), end)
+        end_excl = chunk_end + timedelta(days=1)
+        params = [
+            ("station", iem_code),
+            ("data", "tmpf"), ("data", "dwpf"), ("data", "relh"),
+            ("data", "drct"), ("data", "sknt"), ("data", "gust"),
+            ("year1", str(chunk_start.year)), ("month1", str(chunk_start.month)), ("day1", str(chunk_start.day)),
+            ("year2", str(end_excl.year)), ("month2", str(end_excl.month)), ("day2", str(end_excl.day)),
+            ("tz", "Etc/UTC"), ("format", "onlycomma"),
+            ("latlon", "no"), ("elev", "no"), ("missing", "M"), ("trace", "T"),
+        ]
+        async with http.get(IEM_ASOS_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=timeout) as resp:
+            resp.raise_for_status()
+            text = await resp.text()
+        parsed = parse_iem_csv(text)
+        if not parsed.empty:
+            raw_chunks.append(parsed)
+        chunk_start = chunk_end + timedelta(days=1)
+    if not raw_chunks:
+        return to_weather_frames(parse_iem_csv(""))
+    combined = pd.concat(raw_chunks).sort_index()
+    combined = combined[~combined.index.duplicated(keep="last")]
+    return to_weather_frames(combined)

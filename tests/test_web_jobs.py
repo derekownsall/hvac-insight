@@ -118,3 +118,31 @@ def test_data_version_moves_with_new_days(conn):
     with conn:
         conn.execute("INSERT INTO day(date, data_json, coverage_pct) VALUES ('2027-01-01', '{}', 100)")
     assert jobs.data_version(conn) != v0
+
+
+def test_compare_date_validation_and_queue_full_returns_429(client, monkeypatch):
+    # Inverted date range and >365-day span are rejected with 422
+    r_inv = client.post("/api/compare", json={
+        "before_start": "2027-01-31", "before_end": "2027-01-01",
+        "after_start": "2027-02-01", "after_end": "2027-02-28",
+    })
+    assert r_inv.status_code == 422
+
+    r_long = client.post("/api/compare", json={
+        "before_start": "2025-01-01", "before_end": "2026-03-01",
+        "after_start": "2026-03-02", "after_end": "2026-04-01",
+    })
+    assert r_long.status_code == 422 and "365" in r_long.json()["detail"]
+
+    def full(*a, **kw):
+        raise jobs.QueueFullError("queue full")
+
+    monkeypatch.setattr(jobs.Jobs, "submit", full)
+    r_cmp = client.post("/api/compare", json={
+        "before_start": "2027-01-01", "before_end": "2027-01-31",
+        "after_start": "2027-02-01", "after_end": "2027-02-28",
+    })
+    assert r_cmp.status_code == 429 and "too many background runs queued" in r_cmp.json()["detail"]
+
+    r_wi = client.post("/api/whatif", json={"preset": "attic_insulation"})
+    assert r_wi.status_code == 429 and "too many background runs queued" in r_wi.json()["detail"]

@@ -6,12 +6,15 @@ them to the `tz` setting. Days are ISO local dates. Missing values are null, nev
 from __future__ import annotations
 
 import csv
+import inspect
 import io
 import json
 import math
 import re
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -65,6 +68,18 @@ STATION_FRESH_S = 60 * 60
 HEALTH_DAYS = 90
 RAW_EVENT_TEXT_BYTES = 2048
 _ONE_MIN = pd.Timedelta(minutes=1)
+_NOW_CACHE_LOCK = threading.Lock()
+_YESTERDAY_CACHE: OrderedDict[tuple, tuple[float, np.ndarray, np.ndarray] | None] = OrderedDict()
+_BUILD_NOW_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_MAX_YESTERDAY_CACHE = 32
+_MAX_BUILD_NOW_CACHE = 8
+
+
+def _forecast_7d(conn: sqlite3.Connection, now: pd.Timestamp, tz_name: str, cold_info: dict | None = None) -> dict:
+    params = inspect.signature(forecast_strip.forecast_7d).parameters
+    if cold_info is not None and "cold_info" in params:
+        return forecast_strip.forecast_7d(conn, now, tz_name, cold_info=cold_info)
+    return forecast_strip.forecast_7d(conn, now, tz_name)
 
 
 # ---- helpers -----------------------------------------------------------------------------------------
@@ -175,22 +190,65 @@ def _today(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp, heard_s: i
 def _yesterday(conn: sqlite3.Connection, tz: ZoneInfo, today, elapsed: pd.Timedelta) -> dict | None:
     """Yesterday's runtime, in all and up to this time of day; None unless nearly the whole day was recorded."""
     a, b = local_day_bounds(today - timedelta(days=1), tz)
-    samples = load_samples(conn, a, b)
-    if len(samples) == 0:
+    a_s, b_s = int(a.timestamp()), int(b.timestamp())
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2] or str(id(conn))
+    sig_s = conn.execute("SELECT COUNT(*), MAX(ts) FROM sample WHERE ts BETWEEN ? AND ?", (a_s - 7200, b_s)).fetchone()
+    if not sig_s or sig_s[0] == 0:
         return None
-    grid = state_on_grid(samples, "1min", a, b, gaps=load_gaps(conn, a, b))
-    if float(grid["coverage"].mean()) < 0.9:   # a half-recorded day would look like a quiet one
+    sig_g = conn.execute(
+        "SELECT COUNT(*), MAX(start_ts), MAX(COALESCE(end_ts, 0)) FROM gap WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ?)",
+        (b_s, a_s),
+    ).fetchone()
+    cache_key = (db_path, tz.key, today.isoformat(), tuple(sig_s), tuple(sig_g))
+    with _NOW_CACHE_LOCK:
+        hit = cache_key in _YESTERDAY_CACHE
+        cached = _YESTERDAY_CACHE[cache_key] if hit else None
+        if hit:
+            _YESTERDAY_CACHE.move_to_end(cache_key)
+    if not hit:
+        samples = load_samples(conn, a, b)
+        if len(samples) == 0:
+            cached = None
+        else:
+            grid = state_on_grid(samples, "1min", a, b, gaps=load_gaps(conn, a, b))
+            if float(grid["coverage"].mean()) < 0.9:   # a half-recorded day would look like a quiet one
+                cached = None
+            else:
+                run = grid["run_frac"].fillna(0.0)
+                cached = (round(float(run.sum()), 1), np.asarray(secs(grid.index), dtype="float64").copy(), run.to_numpy(dtype="float64", copy=True))
+        with _NOW_CACHE_LOCK:
+            _YESTERDAY_CACHE[cache_key] = cached
+            while len(_YESTERDAY_CACHE) > _MAX_YESTERDAY_CACHE:
+                _YESTERDAY_CACHE.popitem(last=False)
+    if cached is None:
         return None
-    run = grid["run_frac"].fillna(0.0)
-    return {"runtime_min": round(float(run.sum()), 1), "by_now_min": round(float(run[grid.index < a + elapsed].sum()), 1)}
+    full_min, idx_s, run_vals = cached
+    cutoff_s = (a + elapsed).timestamp()
+    return {"runtime_min": full_min, "by_now_min": round(float(run_vals[idx_s < cutoff_s].sum()), 1)}
+
+
+_OUTDOOR_COLS = ("cloud", "snow_depth", "sun_elevation", "ghi", "wind", "rh")
 
 
 def _outdoor(conn: sqlite3.Connection, now: pd.Timestamp) -> dict | None:
-    w15 = load_weather(conn, now - pd.Timedelta(hours=4), now, "15min")
-    w15 = w15[(w15.index <= now) & w15["temp"].notna()]
-    w1h = load_weather(conn, now - pd.Timedelta(hours=4), now, "1h")
-    w1h = w1h[(w1h.index <= now) & w1h["temp"].notna()]
     sid = config.get_setting(conn, "nws_station")
+    w15 = None
+    w1h = None
+
+    def get_w15():
+        nonlocal w15
+        if w15 is None:
+            df = load_weather(conn, now - pd.Timedelta(hours=4), now, "15min")
+            w15 = df[(df.index <= now) & df["temp"].notna()]
+        return w15
+
+    def get_w1h():
+        nonlocal w1h
+        if w1h is None:
+            df = load_weather(conn, now - pd.Timedelta(hours=4), now, "1h")
+            w1h = df[(df.index <= now) & df["temp"].notna()]
+        return w1h
+
     if sid and sid.lower() != "off":
         now_s = int(now.timestamp())
         st_row = conn.execute(
@@ -213,35 +271,45 @@ def _outdoor(conn: sqlite3.Connection, now: pd.Timestamp) -> dict | None:
                 "snow_depth": None,
                 "station": sid,
             }
-            for frame in (w15, w1h):
+            for getter in (get_w15, get_w1h):
+                if all(out[c] is not None and not pd.isna(out[c]) for c in _OUTDOOR_COLS):
+                    break
+                frame = getter()
                 if frame.empty:
                     continue
                 fallback = frame.iloc[-1]
-                for c in ("cloud", "snow_depth", "sun_elevation", "ghi", "wind", "rh"):
+                for c in _OUTDOOR_COLS:
                     if (out[c] is None or pd.isna(out[c])) and pd.notna(fallback.get(c)):
                         out[c] = fallback[c]
             return out
-    if not w15.empty and now - w15.index[-1] <= pd.Timedelta(hours=3):
-        ts = w15.index[-1]
-        row = w15.iloc[-1].copy()
-        if not w1h.empty:
-            fallback = w1h.iloc[-1]
-            for c in ("cloud", "snow_depth", "sun_elevation", "ghi", "wind", "rh"):
-                if pd.isna(row.get(c)) and pd.notna(fallback.get(c)):
-                    row[c] = fallback[c]
-    elif not w1h.empty and now - w1h.index[-1] <= pd.Timedelta(hours=3):
-        ts = w1h.index[-1]
-        row = w1h.iloc[-1]
+    f15 = get_w15()
+    if not f15.empty and now - f15.index[-1] <= pd.Timedelta(hours=3):
+        ts = f15.index[-1]
+        row = f15.iloc[-1].copy()
+        if any(pd.isna(row.get(c)) for c in _OUTDOOR_COLS):
+            f1h = get_w1h()
+            if not f1h.empty:
+                fallback = f1h.iloc[-1]
+                for c in _OUTDOOR_COLS:
+                    if pd.isna(row.get(c)) and pd.notna(fallback.get(c)):
+                        row[c] = fallback[c]
     else:
-        return None
+        f1h = get_w1h()
+        if not f1h.empty and now - f1h.index[-1] <= pd.Timedelta(hours=3):
+            ts = f1h.index[-1]
+            row = f1h.iloc[-1]
+        else:
+            return None
     return {"ts": epoch_ms(ts)} | {c: row[c] for c in ("temp", "rh", "wind", "cloud", "ghi", "sun_elevation", "snow_depth")}
 
 
-def _sun_today(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp) -> dict:
+def _sun_today(conn: sqlite3.Connection, tz: ZoneInfo, now: pd.Timestamp, *, cp_heat=None, cp_cool=None) -> dict:
     """Sun so far today (kWh/m2) and the heating runtime it saved, ``-sun_coef * sun`` of the heating baseline."""
     kwh = solar.sun_so_far_kwh(conn, tz, now)
-    return {"sun_kwh": kwh, "sun_saved_min": solar.sun_saved_min(engine.latest(conn, "cp_heat"), kwh),
-            "sun_added_min": solar.sun_added_min(engine.latest(conn, "cp_cool"), kwh)}
+    h_fit = cp_heat if cp_heat is not None else engine.latest(conn, "cp_heat")
+    c_fit = cp_cool if cp_cool is not None else engine.latest(conn, "cp_cool")
+    return {"sun_kwh": kwh, "sun_saved_min": solar.sun_saved_min(h_fit, kwh),
+            "sun_added_min": solar.sun_added_min(c_fit, kwh)}
 
 
 def _heat_progress(result: dict) -> dict | None:
@@ -326,9 +394,39 @@ def _normal_year(conn: sqlite3.Connection) -> dict:
     return shown
 
 
+def _now_db_sig(conn: sqlite3.Connection, now_s: int) -> tuple:
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2] or str(id(conn))
+    top_sample = conn.execute(
+        "SELECT ts, equipment_status, status_changed_ts, indoor_temp, indoor_rh, mode, heat_sp, cool_sp, aux_power"
+        " FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1",
+        (now_s,),
+    ).fetchone()
+    counts = conn.execute(
+        "SELECT"
+        " (SELECT COUNT(*) FROM sample),"
+        " (SELECT MAX(received_at) FROM raw_event WHERE received_at <= ?),"
+        " (SELECT COUNT(*) || ':' || COALESCE(MAX(start_ts), 0) || ':' || COALESCE(MAX(COALESCE(end_ts, 0)), 0) FROM cycle),"
+        " (SELECT COUNT(*) || ':' || COALESCE(MAX(start_ts), 0) || ':' || COALESCE(MAX(COALESCE(end_ts, 0)), 0) FROM gap),"
+        " (SELECT COUNT(*) || ':' || COALESCE(MAX(ts), 0) || ':' || COALESCE(MAX(fetched_at), 0) FROM weather),"
+        " (SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) || ':' || COALESCE(MAX(created_at), 0) FROM model_fit),"
+        " (SELECT COUNT(*) || ':' || COALESCE(MAX(date), '') FROM day),"
+        " (SELECT COUNT(*) || ':' || COALESCE(MAX(ts), 0) FROM power),"
+        " (SELECT COUNT(*) || ':' || COALESCE(MAX(added_at), 0) || ':' || COALESCE(SUM(confirmed), 0) FROM bill)",
+        (now_s,),
+    ).fetchone()
+    settings = tuple(conn.execute("SELECT key, value FROM setting ORDER BY key").fetchall())
+    return (db_path, None if top_sample is None else tuple(top_sample), tuple(counts), settings)
+
+
 def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
-    tz = get_tz(conn)
     now_s = int(now.timestamp())
+    coll_sig = None if collector is None else tuple(sorted((str(k), repr(v)) for k, v in (collector.status or {}).items()))
+    cache_key = (now_s, coll_sig, _now_db_sig(conn, now_s))
+    with _NOW_CACHE_LOCK:
+        if cache_key in _BUILD_NOW_CACHE:
+            _BUILD_NOW_CACHE.move_to_end(cache_key)
+            return json.loads(json.dumps(_BUILD_NOW_CACHE[cache_key]))
+    tz = get_tz(conn)
     heard = _heard(conn, collector, now_s)
     link = _connection(collector, heard, now_s)
     row = conn.execute(
@@ -340,7 +438,7 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
     if row is not None:
         fresh = link["silent_s"] is not None and link["silent_s"] <= STALE_AFTER_S
         mode = effective_mode_name(row["mode"], row["action_source"])   # auto: what the equipment last did
-        running = None if row["equipment_status"] is None or not fresh else bool(row["equipment_status"] == 1)
+        running = None if row["equipment_status"] is None or not fresh else bool(row["equipment_status"] >= 1)
         changed = row["status_changed_ts"] if row["status_changed_ts"] is not None and row["status_changed_ts"] <= row["ts"] else row["ts"]
         state = {
             "ts": row["ts"] * 1000, "fresh": fresh, "running": running, "mode_name": mode,
@@ -356,7 +454,10 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
         if running is False and row["status_changed_ts"] is not None:
             state["idle_since"] = changed * 1000
     cp_heat = engine.latest(conn, "cp_heat")
+    cp_cool = engine.latest(conn, "cp_cool")
+    rc_heat = engine.latest(conn, "rc_heat")
     expected_res = engine.latest(conn, "expected")
+    cold_info = coldlimit.now_summary(conn, now, tz.key)
     out = {
         "now": now_s * 1000,
         "tz": tz.key,
@@ -367,24 +468,28 @@ def build_now(conn: sqlite3.Connection, collector, now: pd.Timestamp) -> dict:
         "collector": link,
         "banner": _banner(link, tz),
         "heat_loss": render_result(cp_heat),
-        "heat_gain": render_result(engine.latest(conn, "cp_cool")),
-        "sun": _sun_today(conn, tz, now),
+        "heat_gain": render_result(cp_cool),
+        "sun": _sun_today(conn, tz, now, cp_heat=cp_heat, cp_cool=cp_cool),
         "normal_year": _normal_year(conn),
-        "cold": coldlimit.now_summary(conn, now, tz.key),
+        "cold": cold_info,
         "hot": hotlimit.now_summary(conn, now, tz.key),
     }
     out["heat_progress"] = _heat_progress(out["heat_loss"])
     out["cooling_weather"] = _cooling_weather(conn, tz, now, state)
     out["cool_progress"] = _cool_progress(out["heat_gain"]) if out["cooling_weather"] else None
-    out["unlocking"] = _unlocking_soon(conn, {"cp_heat": cp_heat, "expected": expected_res})
+    out["unlocking"] = _unlocking_soon(conn, {"cp_heat": cp_heat, "expected": expected_res, "rc_heat": rc_heat})
     out["yesterday_expected"] = _yesterday_expected(conn, now.tz_convert(tz).date(), expected_res)
     out["ratings"] = ratings.scorecard(conn)
-    fc7 = forecast_strip.forecast_7d(conn, now, tz.key)
+    fc7 = _forecast_7d(conn, now, tz.key, cold_info=cold_info)
     out["forecast_7d"] = fc7
     out["advisor"] = forecast_strip.preheat_advisor(conn, now, tz.key, fc7)
     measured = power.now_summary(conn, now, tz.key)
     if measured is not None:   # only with a power monitor
         out["power"] = measured
+    with _NOW_CACHE_LOCK:
+        _BUILD_NOW_CACHE[cache_key] = out
+        while len(_BUILD_NOW_CACHE) > _MAX_BUILD_NOW_CACHE:
+            _BUILD_NOW_CACHE.popitem(last=False)
     return out
 
 
@@ -412,7 +517,7 @@ def build_report(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
     rate = cost.per_running_hour(conn, today)
     draw = cost.power_draw(conn)
     price_info = cost.price(conn, today)
-    fc7 = forecast_strip.forecast_7d(conn, now, tz.key)
+    fc7 = _forecast_7d(conn, now, tz.key, cold_info=cold_info)
     adv = forecast_strip.preheat_advisor(conn, now, tz.key, fc7)
     sc = ratings.scorecard(conn)
 
@@ -992,6 +1097,18 @@ def validate_setting(key: str, value) -> str:
         except Exception:
             raise HTTPException(422, "tz must be an IANA time zone name such as America/New_York") from None
         return text
+    if key == "housing_type":
+        if text == "":
+            return "site_built"
+        if text not in ("site_built", "manufactured_hud"):
+            raise HTTPException(422, "housing_type must be 'site_built' or 'manufactured_hud'")
+        return text
+    if key == "heartbeat_url":
+        return "" if text == "" else _url(key, text)
+    if key == "sensor_token":
+        if len(text) > 128:
+            raise HTTPException(422, "sensor_token must be at most 128 characters")
+        return text
     if key in ("ntfy_server", "dashboard_url"):
         return _url(key, text)
     if key == "ntfy_topic" and text and not _TOPIC.match(text):
@@ -1007,32 +1124,65 @@ def validate_setting(key: str, value) -> str:
     return text
 
 
-def _settings_view(conn: sqlite3.Connection) -> dict:
+_SECRET_KEYS = ("ntfy_topic", "sensor_token")
+_CLEAR_SECRET_KEYS = ("clear_ntfy_topic", "clear_sensor_token")
+
+
+def _raw_settings(conn: sqlite3.Connection) -> dict:
     return {k: config.get_setting(conn, k) for k in config.DEFAULTS}
+
+
+def _masked_settings(raw: dict) -> tuple[dict, bool, bool]:
+    masked = {**raw, "ntfy_topic": "", "sensor_token": ""}
+    return masked, bool(raw.get("ntfy_topic")), bool(raw.get("sensor_token"))
 
 
 @router.get("/api/settings")
 def get_settings(request: Request):
     with db_session(request) as conn:
-        return {"settings": _settings_view(conn), "defaults": dict(config.DEFAULTS), "restart_keys": list(_RESTART_KEYS)}
+        masked, ntfy_set, sensor_set = _masked_settings(_raw_settings(conn))
+        return {
+            "settings": masked,
+            "ntfy_topic_set": ntfy_set,
+            "sensor_token_set": sensor_set,
+            "defaults": dict(config.DEFAULTS),
+            "restart_keys": list(_RESTART_KEYS),
+        }
 
 
 @router.put("/api/settings")
 def put_settings(request: Request, payload: dict = Body(...)):
-    unknown = sorted(k for k in payload if k not in config.DEFAULTS)
+    unknown = sorted(k for k in payload if k not in config.DEFAULTS and k not in _CLEAR_SECRET_KEYS)
     if unknown:
         raise HTTPException(422, f"unknown setting: {', '.join(map(str, unknown))}")
     with db_session(request) as conn:
+        items = {k: v for k, v in payload.items() if k not in _CLEAR_SECRET_KEYS}
+        for sk, ck in (("ntfy_topic", "clear_ntfy_topic"), ("sensor_token", "clear_sensor_token")):
+            clear_flag = bool(payload.get(ck))
+            if sk in items:
+                if isinstance(items[sk], str) and items[sk].strip() == "":
+                    if not clear_flag:
+                        items.pop(sk, None)
+                    else:
+                        items[sk] = ""
+            elif clear_flag:
+                items[sk] = ""
         # The Settings page sends every field back. An address that is stored but not up at the moment (Tailscale not
         # started yet) must not stop the other fields from being saved, so an unchanged web_host is left alone.
-        if str(payload.get("web_host", "")).strip() == config.get_setting(conn, "web_host"):
-            payload = {k: v for k, v in payload.items() if k != "web_host"}
-        clean = {k: validate_setting(k, v) for k, v in payload.items()}  # all checked before any is stored
-        before = _settings_view(conn)
+        if "web_host" in items and isinstance(items["web_host"], str) and items["web_host"].strip() == config.get_setting(conn, "web_host"):
+            items = {k: v for k, v in items.items() if k != "web_host"}
+        clean = {k: validate_setting(k, v) for k, v in items.items()}  # all checked before any is stored
+        before = _raw_settings(conn)
         for k, v in clean.items():
             config.set_setting(conn, k, v)
-        after = _settings_view(conn)
-    return {"settings": after, "restart_required": [k for k in _RESTART_KEYS if before[k] != after[k]]}
+        after = _raw_settings(conn)
+        masked_after, ntfy_set, sensor_set = _masked_settings(after)
+    return {
+        "settings": masked_after,
+        "ntfy_topic_set": ntfy_set,
+        "sensor_token_set": sensor_set,
+        "restart_required": [k for k in _RESTART_KEYS if before[k] != after[k]],
+    }
 
 
 # ---- /api/alerts -------------------------------------------------------------------------------------------------------
@@ -1066,7 +1216,7 @@ async def post_test_alert(request: Request):
         sent = await alerts.send_ntfy(ctx.http, s["ntfy_server"], s["ntfy_topic"], alert, s["dashboard_url"])
         alerts._record(conn, alert, int(now_utc(request).timestamp()), sent=sent, muted=False)
     if sent:
-        return {"sent": True, "message": f"Test alert sent to topic {s['ntfy_topic']}. Check your phone."}
+        return {"sent": True, "message": "Test alert sent to your configured ntfy topic. Check your phone."}
     return {"sent": False, "message": f"The ntfy server {s['ntfy_server']} did not accept the alert. Check the server address and your internet connection."}
 
 

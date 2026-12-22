@@ -396,3 +396,55 @@ def test_no_beam_reaches_a_wall_while_the_sun_is_below_the_horizon():
     # with the sun down a wall gets at most the diffuse and ground parts: no more than ghi + diffuse
     walls = night[["wall_n", "wall_e", "wall_s", "wall_w"]].to_numpy()
     assert (walls <= 10.0 + 1e-9).all()
+
+
+async def test_openmeteo_retries_transient_503_and_fetcher_scrubs_coords_in_logs(conn, monkeypatch, caplog):
+    import logging
+
+    import aiohttp
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(openmeteo, "RETRY_BACKOFF_S", 0.01)
+    attempts = {"n": 0}
+
+    class RetryResp:
+        def __init__(self, status, data):
+            self.status = status
+            self._data = data
+            self.headers = {}
+
+        def raise_for_status(self):
+            if self.status >= 400:
+                raise aiohttp.ClientResponseError(SimpleNamespace(real_url="http://x"), (), status=self.status)
+
+        async def json(self):
+            return self._data
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class RetryHTTP:
+        def get(self, url, params=None):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                return RetryResp(503, {})
+            return RetryResp(200, fixture("openmeteo_forecast.json"))
+
+    got = await openmeteo._get_json(RetryHTTP(), openmeteo.FORECAST_URL, {})
+    assert attempts["n"] == 3 and "hourly" in got
+
+    # Verify latitude=/longitude= and /points/lat,lon are scrubbed before logging
+    err = RuntimeError("GET https://api.open-meteo.com/v1/forecast?latitude=38.45&longitude=-84.94&hourly=temp failed and https://api.weather.gov/points/38.4500,-84.9400")
+    scrubbed = fetcher.scrub_location_text(err)
+    assert "38.45" not in scrubbed and "-84.94" not in scrubbed
+    assert "latitude=[redacted]" in scrubbed and "longitude=[redacted]" in scrubbed and "/points/[redacted]" in scrubbed
+
+    config.set_setting(conn, "lat", "38.45")
+    config.set_setting(conn, "lon", "-84.94")
+    jobs = fetcher.WeatherJobs(conn, FakeHttp(lambda u, p: (_ for _ in ()).throw(err)))
+    with caplog.at_level(logging.WARNING):
+        await jobs._guarded("recent", jobs.refresh_recent)
+    assert "38.45" not in caplog.text and "-84.94" not in caplog.text

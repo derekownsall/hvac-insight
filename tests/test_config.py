@@ -32,5 +32,6 @@ def test_defaults_keys():
         "thermostat_source", "power_source", "ha_url", "ha_climate_entity", "ha_power_heat_pump",
         "ha_power_air_handler", "ha_power_whole_home", "shelly_host", "shelly_heat_pump_channel",
         "shelly_air_handler_channel", "electricity_price", "nws_station", "nws_station_name", "elevation_m", "floor_area_sqft",
+        "housing_type", "heartbeat_url", "sensor_token",
     }
     assert config.DEFAULTS["web_port"] == "8765"

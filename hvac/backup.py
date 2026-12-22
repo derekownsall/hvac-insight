@@ -117,6 +117,28 @@ def _tables(conn: sqlite3.Connection) -> list[str]:
     return [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
 
 
+def _replace_secret_in_json(value, secret: str):
+    if isinstance(value, dict):
+        return {k: _replace_secret_in_json(v, secret) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_replace_secret_in_json(v, secret) for v in value]
+    if isinstance(value, str):
+        return value.replace(secret, REMOVED)
+    return value
+
+
+def _scrub_secret_in_text(text: str, secret: str) -> str:
+    """Replace ``secret`` inside ``text`` without ever corrupting JSON syntax or schema keys."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text.replace(secret, REMOVED)
+    if isinstance(parsed, (dict, list, str)):
+        cleaned = _replace_secret_in_json(parsed, secret)
+        return text if cleaned == parsed else json.dumps(cleaned)
+    return text
+
+
 def _scrub(conn: sqlite3.Connection, known: set[str]) -> None:
     """Remove secrets from a copy of a database, then rewrite the file so that no old page still holds them."""
     conn.execute("PRAGMA journal_mode=DELETE")
@@ -136,6 +158,12 @@ def _scrub(conn: sqlite3.Connection, known: set[str]) -> None:
                         conn.execute("UPDATE setting SET value = ? WHERE key = ?", (cleaned, key))
                 elif isinstance(value, str) and _URL_SIGN_IN.search(value):
                     conn.execute("UPDATE setting SET value = ? WHERE key = ?", (_URL_SIGN_IN.sub(r"\1", value), key))
+        if "heat_system" in tables:
+            conn.execute(
+                "UPDATE heat_system SET device_mac = CASE WHEN device_mac <> '' THEN ? ELSE '' END, "
+                "entities = '', power_entity = ''",
+                (REMOVED,),
+            )
         # both tables of stored thermostat messages
         for table in (t for t in ("raw_event", "unrecognized_message") if t in tables):
             where = " OR ".join(["payload_json LIKE ?"] * len(_MAY_HOLD_SECRETS))
@@ -161,24 +189,45 @@ def _scrub(conn: sqlite3.Connection, known: set[str]) -> None:
                     cleaned = redact_json_text(text)
                     if cleaned != text:
                         conn.execute(f'UPDATE config_change SET "{col}" = ? WHERE rowid = ?', (cleaned, row_id))
-        scrub_values = {s for s in known if len(s) >= 6} | topics
+        scrub_values = {s for s in known if len(s) >= 6} | {t for t in topics if len(t) >= 8}
         for secret in scrub_values:
+            escaped_secret = json.dumps(secret)[1:-1]
             for table in tables:
                 for column in [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")') if r[2].upper() == "TEXT"]:
-                    conn.execute(f'UPDATE OR REPLACE "{table}" SET "{column}" = replace("{column}", ?, ?) '
-                                 f'WHERE instr("{column}", ?) > 0', (secret, REMOVED, secret))
+                    rows = conn.execute(
+                        f'SELECT rowid, "{column}" FROM "{table}" '
+                        f'WHERE instr("{column}", ?) > 0 OR instr("{column}", ?) > 0',
+                        (secret, escaped_secret),
+                    ).fetchall()
+                    if not rows:
+                        continue
+                    updates = []
+                    for row_id, cell in rows:
+                        if isinstance(cell, str):
+                            cleaned = _scrub_secret_in_text(cell, secret)
+                            if cleaned != cell:
+                                updates.append((cleaned, row_id))
+                    if updates:
+                        conn.executemany(f'UPDATE OR REPLACE "{table}" SET "{column}" = ? WHERE rowid = ?', updates)
     conn.execute("VACUUM")
 
 
-def _copy_database(source: Path, target: Path, known: set[str]) -> None:
+def _copy_database(source: Path, target: Path, known: set[str], full: bool = False) -> None:
     with contextlib.closing(sqlite3.connect(source, timeout=30)) as src, contextlib.closing(sqlite3.connect(target)) as copy:
         src.backup(copy)
-        _scrub(copy, known)
+        if full:
+            copy.execute("PRAGMA journal_mode=DELETE")
+        else:
+            _scrub(copy, known)
 
 
 # ---- backup -------------------------------------------------------------------------------------------------------------
-def write_backup(folder: Path, out: Path) -> dict:
-    """Write a backup of the data folder ``folder`` to the new file ``out``."""
+def write_backup(folder: Path, out: Path, full: bool = False) -> dict:
+    """Write a backup of the data folder ``folder`` to the new file ``out``.
+
+    By default ``full=False`` scrubs secrets, tokens, topics, URLs and device MACs so the zip is share-safe.
+    With ``full=True``, ``_scrub()`` is skipped so local disaster-recovery backups retain full MACs, topics and URLs.
+    """
     folder, out = Path(folder), Path(out)
     if out.exists():
         raise BackupError(f"{out} already exists; choose another name")
@@ -186,17 +235,24 @@ def write_backup(folder: Path, out: Path) -> dict:
     if not databases:
         raise BackupError(f"there is nothing to back up yet in {folder}")
     attachments = _attachments(folder)
-    known = _known_secrets(folder)
+    known = set() if full else _known_secrets(folder)
+    out.parent.mkdir(parents=True, exist_ok=True)
     part = out.with_name(out.name + ".part")
     try:
         # the copies are cleaned inside the data folder, never in a shared temporary folder
         with tempfile.TemporaryDirectory(prefix=".backup-", dir=folder, ignore_cleanup_errors=True) as staging:
             with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED) as z:
-                z.writestr("manifest.json", json.dumps(
-                    {"app": APP, "format": FORMAT, "created": datetime.now(timezone.utc).isoformat(timespec="seconds")}))
+                manifest = {
+                    "app": APP,
+                    "format": FORMAT,
+                    "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }
+                if full:
+                    manifest["full"] = True
+                z.writestr("manifest.json", json.dumps(manifest))
                 for database in databases:
                     copy = Path(staging) / database.name
-                    _copy_database(database, copy, known)
+                    _copy_database(database, copy, known, full=full)
                     z.write(copy, database.name)
                     copy.unlink()
                 for name, path in attachments:
@@ -210,7 +266,44 @@ def write_backup(folder: Path, out: Path) -> dict:
         raise BackupError(f"the backup could not be written: {exc}") from exc
     finally:
         part.unlink(missing_ok=True)
-    return {"databases": len(databases), "attachments": len(attachments), "size": out.stat().st_size}
+    return {"databases": len(databases), "attachments": len(attachments), "size": out.stat().st_size, "full": bool(full)}
+
+
+AUTO_BACKUP_KEEP = 4
+AUTO_BACKUP_EVERY_DAYS = 7
+_AUTO_BACKUP_RE = re.compile(r"^auto-(\d{4}-\d{2}-\d{2})\.zip$")
+
+
+def maybe_auto_backup(folder: Path, now: datetime | None = None) -> Path | None:
+    """Write a weekly local full backup to ``<folder>/backups/auto-YYYY-MM-DD.zip`` and keep the newest 4."""
+    folder = Path(folder)
+    if not _databases(folder):
+        return None
+    today = (now or datetime.now(timezone.utc)).date()
+    backups_dir = folder / "backups"
+    existing: list[tuple[str, Path]] = []
+    if backups_dir.is_dir():
+        for p in sorted(backups_dir.glob("auto-*.zip")):
+            m = _AUTO_BACKUP_RE.match(p.name)
+            if m and p.is_file():
+                existing.append((m.group(1), p))
+    if existing:
+        try:
+            newest_date = datetime.strptime(existing[-1][0], "%Y-%m-%d").date()
+            if (today - newest_date).days < AUTO_BACKUP_EVERY_DAYS:
+                return None
+        except ValueError:
+            pass
+    backups_dir.mkdir(parents=True, exist_ok=True)
+    target = backups_dir / f"auto-{today.isoformat()}.zip"
+    if target.exists():
+        return None
+    write_backup(folder, target, full=True)
+    all_auto = sorted(p for p in backups_dir.glob("auto-*.zip") if _AUTO_BACKUP_RE.match(p.name) and p.is_file())
+    for old in all_auto[:-AUTO_BACKUP_KEEP]:
+        with contextlib.suppress(OSError):
+            old.unlink(missing_ok=True)
+    return target
 
 
 # ---- restore ------------------------------------------------------------------------------------------------------------

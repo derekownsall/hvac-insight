@@ -10,12 +10,14 @@ thermostat. This guide covers running it day to day. Commands are run from the p
   http://localhost:8765). Stop with Ctrl+C; it finishes what it is doing and exits.
 - Collector and jobs without the dashboard: `python -m hvac run --no-web`.
 - Only one copy can run per data folder (`hvac.lock`). A second start refuses and says so.
-- Scheduled-task copy: `schtasks /End /TN "HVAC Insight"` stops it, `schtasks /Run /TN "HVAC Insight"` starts it.
+- Scheduled-task copy: `python -m hvac stop` signals a clean shutdown (or `schtasks /End /TN "HVAC Insight"`), and `schtasks /Run /TN "HVAC Insight"` starts it.
 
-## Start at sign-in
+## Start at sign-in or boot
 
 `python -m hvac install-startup` registers a Windows task "HVAC Insight" that runs the app (no console window) when you
-sign in. `python -m hvac install-startup --remove` removes it. Nothing is registered unless you run the command. The app
+sign in, with a 15-minute watchdog. Add `--at-boot` from an Administrator prompt to register boot-time `S4U` startup so
+the collector resumes automatically after overnight Windows Update reboots before anyone signs in.
+`python -m hvac install-startup --remove` removes it. Nothing is registered unless you run the command. The app
 restarts a crashed job itself after 60 seconds; start-up errors go to `data/logs/hvac.log`.
 
 ## Signing in again
@@ -46,8 +48,9 @@ Folder from the environment variable `HVAC_DATA` (default: `data` in the project
 
 ## Backup and restore
 
-The easy way is `python -m hvac backup` or the Setup page's download button, and `python -m hvac restore` (see the
-README). To copy the files by hand instead:
+The easy way is `python -m hvac backup` (share-safe redacted backup, or `python -m hvac backup --full` for an unredacted
+local disaster-recovery backup) or the Setup page's download button, and `python -m hvac restore` (see the
+README). While running, HVAC Insight also saves rolling weekly local backups under `data/backups/`. To copy the files by hand instead:
 
 With more than one heat pump there is also a `system-2.sqlite3` (and so on) beside it: back these up the same way.
 
@@ -91,6 +94,8 @@ Settings are on the Settings page or `python -m hvac settings set KEY VALUE` (`p
   auto-detect the nearest airport; set to `off` to use Open-Meteo only. Run `python -m hvac weather station` to
   backfill or refresh station observations.
 - `elevation_m` site elevation in metres (used for barometric pressure fallbacks in psychrometric calculations).
+- `floor_area_sqft` conditioned floor area in square feet (unlocks envelope load-per-ft² benchmarking on the Scorecard and Printable Report).
+- `housing_type` `site_built` (IECC envelope benchmarks, default) or `manufactured_hud` (HUD 24 CFR 3280 thermal standards and underbelly/crossover-duct guidance).
 
 Spike recordings from earlier experiments can be loaded with `python -m hvac import-raw FILE.jsonl`.
 
@@ -98,7 +103,7 @@ Spike recordings from earlier experiments can be loaded with `python -m hvac imp
 
 The thermostat does not report the heat pump's make, model or size, so the ratings come from ENERGY STAR's public
 certification records (data.energystar.gov, no account needed; only the model number is sent). On the "Your heat pump"
-page type the model number from the outdoor unit's label (for this house `MVP-24-HP-C-230A00-O`), press
+page type the model number from the outdoor unit's label (for example `MVP-24-HP-C-230A00-O`), press
 "Look up certified ratings", pick the installed indoor unit (the air handler's label) and press "Use the chosen
 pairing's ratings". From a command prompt:
 
@@ -169,10 +174,11 @@ is the next period's start, so two bills that share a read date do not overlap.
 
 The price in use is the saved bill covering today, else the latest saved bill, else the `electricity_price` setting.
 
-Dollar figures (typical-year heating cost on the bills page; What-if and Before/after) need both a price and the heat
-pump's power draw while heating. The draw is the power monitor's measured average once it has an hour of heating;
-until then it is a rough estimate from the certified rating (BTU/h at 47 F / HSPF2, or BTU/h at 5 F / COP at 5 F).
-Backup heat strips are not counted.
+Dollar figures (typical-year heating cost on the bills page; 7-day forecast strip; Printable Report; What-if and Before/after) need both a price and the heat
+pump's power draw while heating. The draw comes from: (1) the dedicated heat-pump power monitor once it has enough running coverage,
+else (2) whole-home utility CSV regression (`POST /api/bills/smarthub` or CSVs placed in `data/imports/`, supporting both hourly and daily SmartHub / utility kWh exports),
+else (3) a rough estimate from the certified rating.
+Backup heat strips are tracked separately.
 
 The typical year's cooling cost on the bills page works the same way: the measured average draw once the monitor has an
 hour of cooling, until then a rough estimate (rated cooling BTU/h / SEER2). Once there has been cooling, the table of
@@ -234,6 +240,8 @@ With a power monitor (chosen on the Setup page) readings land in the `power` tab
 4. In Settings set `ntfy_topic` to the same name (and `ntfy_server` if not ntfy.sh), and `dashboard_url` as above.
 5. Without a topic, alerts are only recorded in the alert history, not sent. `alerts_muted` takes a comma-separated list of
    alert kinds to silence (they are still recorded, marked muted).
+6. `digest_hour` (default `7`, or empty/negative to disable) sends a short morning summary of yesterday's runtime, estimated cost, and tonight's forecast low.
+7. `heartbeat_url` (optional, e.g. Healthchecks.io or Uptime Kuma) is pinged every 5 minutes whenever the thermostat connection and weather feed are healthy, providing an out-of-band dead-man's switch if the PC or home internet goes down.
 
 ## What each alert means
 

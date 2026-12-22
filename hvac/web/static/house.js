@@ -6,7 +6,7 @@
   var COMPASS = ["north", "north-northeast", "northeast", "east-northeast", "east", "east-southeast", "southeast",
     "south-southeast", "south", "south-southwest", "southwest", "west-southwest", "west", "west-northwest",
     "northwest", "north-northwest"];
-  var state = { house: null, candidate: null, area: null, building: null, front: null, busy: false };
+  var state = { house: null, candidate: null, area: null, building: null, front: null, busy: false, zoom: 1 };
 
   function $(id) { return document.getElementById(id); }
   function el(tag, attrs, text) {
@@ -46,10 +46,16 @@
   }
   function waiting(id, text) { clear($(id)).appendChild(el("p", { "class": "waiting" }, text)); }
 
+  function redirectLogin() {
+    location.assign("/login?next=" + encodeURIComponent(location.pathname + location.search));
+    return new Promise(function () {});
+  }
+
   function post(url, body) {
     return fetch(url, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {})
     }).then(function (r) {
+      if (r.status === 401) return redirectLogin();
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok) throw new Error(j.detail || "The request failed (HTTP " + r.status + ").");
         return j;
@@ -112,13 +118,15 @@
       if (!area.buildings.length) {
         state.building = null;
         $("house-plan").hidden = true;
+        if ($("house-plan-zoom")) $("house-plan-zoom").hidden = true;
         $("house-fronts").hidden = true;
         $("house-save").hidden = true;
         say("house-pick-msg", area.message, "caution");
         return;
       }
+      state.zoom = 1;
       $("house-save").hidden = false;
-      say("house-pick-msg", "Click your house on the plan. North is up.");
+      say("house-pick-msg", "Tap or click your house on the plan. North is up.");
       var first = area.buildings.filter(function (b) { return b.id === area.suggested; })[0] || area.buildings[0];
       pick(first);
     }).catch(function (e) {
@@ -138,10 +146,17 @@
   }
 
   function drawPlan() {
-    var area = state.area, box = $("house-plan");
+    var area = state.area, box = $("house-plan"), zoomBar = $("house-plan-zoom");
     box.hidden = false;
+    if (zoomBar) zoomBar.hidden = false;
     var R = 70;
-    var root = svg("svg", { viewBox: (-R) + " " + (-R) + " " + (2 * R) + " " + (2 * R), role: "img",
+    var z = Math.max(1, Math.min(5, state.zoom || 1));
+    var half = R / z;
+    var focus = state.building ? centre(state.building) : [0, 0];
+    var cx = z > 1 ? Math.max(-R + half, Math.min(R - half, focus[0])) : 0;
+    var cy = z > 1 ? Math.max(-R + half, Math.min(R - half, -focus[1])) : 0;
+    var vbX = (cx - half).toFixed(2), vbY = (cy - half).toFixed(2), vbW = (2 * half).toFixed(2);
+    var root = svg("svg", { viewBox: vbX + " " + vbY + " " + vbW + " " + vbW, role: "img",
       "aria-label": "Plan of the buildings and streets around the house, north up" });
     root.appendChild(svg("rect", { x: -R, y: -R, width: 2 * R, height: 2 * R, "class": "plan-ground" }));
     area.streets.forEach(function (s) {
@@ -218,6 +233,7 @@
     state.house = j.house;
     state.building = null;          // the stored house is shown from now on
     $("house-plan").hidden = true;
+    if ($("house-plan-zoom")) $("house-plan-zoom").hidden = true;
     $("house-pick-actions").hidden = true;
     var r = j.result || {};
     var note = what;
@@ -316,7 +332,7 @@
   function drawSky(h) {
     var box = $("house-sky");
     box.hidden = false;
-    var W = 720, H = 240, top = 10, bottom = 28, left = 34, right = 10, maxEl = 80;
+    var W = 720, H = 250, top = 18, bottom = 32, left = 42, right = 14, maxEl = 80;
     function x(az) { return left + (az / 360) * (W - left - right); }
     function y(e) { return top + (1 - Math.max(e, 0) / maxEl) * (H - top - bottom); }
     var root = svg("svg", { viewBox: "0 0 " + W + " " + H, role: "img",
@@ -357,11 +373,24 @@
   }
 
   function load() {
-    fetch("/api/house").then(function (r) { return r.json(); }).then(function (h) {
+    fetch("/api/house").then(function (r) {
+      if (r.status === 401) return redirectLogin();
+      return r.json();
+    }).then(function (h) {
+      if (!h) return;
       state.house = h;
       render();
     }).catch(function () { waiting("house-where", "Could not load the house details. Reload the page to try again."); });
   }
+
+  function setZoom(next) {
+    if (!state.area) return;
+    state.zoom = Math.max(1, Math.min(5, next));
+    drawPlan();
+  }
+  if ($("house-zoom-in")) $("house-zoom-in").addEventListener("click", function () { setZoom((state.zoom || 1) * 1.5); });
+  if ($("house-zoom-out")) $("house-zoom-out").addEventListener("click", function () { setZoom((state.zoom || 1) / 1.5); });
+  if ($("house-zoom-reset")) $("house-zoom-reset").addEventListener("click", function () { setZoom(1); });
 
   $("house-find").addEventListener("submit", find);
   $("house-manual").addEventListener("submit", manual);
@@ -370,6 +399,7 @@
   $("house-compass").addEventListener("click", function () {
     state.building = null;
     $("house-plan").hidden = true;
+    if ($("house-plan-zoom")) $("house-plan-zoom").hidden = true;
     clearWhat("walls", "house-pick-msg", "The walls face straight north, east, south and west again.");
   });
   $("house-horizon-clear").addEventListener("click", function () {

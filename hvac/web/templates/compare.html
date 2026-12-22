@@ -36,7 +36,7 @@
       <button type="submit" class="btn">Compare these periods</button>
     </form>
   </div>
-  <p id="cmp-busy" class="waiting" role="status" hidden>Comparing… this takes about 3 minutes for each season.</p>
+  <p id="cmp-busy" class="waiting" hidden><span id="cmp-busy-say" role="status">Comparing… this takes about 3 minutes for each season.</span><span id="cmp-busy-elapsed" aria-hidden="true"></span></p>
   <div id="cmp-answer" aria-live="polite">
     <p class="waiting">No comparison yet. Pick an entry or two date ranges above; each side needs at least 14 usable heating days or 14 usable cooling days.</p>
   </div>
@@ -45,7 +45,7 @@
 <section aria-labelledby="cmp-chart-ask">
   <h2 class="ask" id="cmp-chart-ask">How did each day compare with the old house?</h2>
   <p class="lede"><span id="cmp-chart-unit">Running minutes</span> per day. The dots are what happened; the lines are what the house as it was before would have needed in the same weather.</p>
-  <div id="cmp-chart" class="figure chart tool-chart" hidden></div>
+  <div id="cmp-chart" class="figure chart tool-chart" role="img" aria-label="Daily runtime before and after the change compared with old-house baseline predictions" hidden></div>
   <p id="cmp-chart-empty" class="waiting">The chart appears after a comparison has run.</p>
 </section>
 <section aria-labelledby="cmp-detail-ask" class="details">

@@ -479,7 +479,8 @@ def _windows(x: RCInputs, events: pd.DataFrame, tz: str, mode: str) -> tuple[lis
 
 
 def simulated(fit: RCFit, inputs: RCInputs, events: pd.DataFrame, *, tz: str = DEFAULT_TZ,
-              n_draws: int = N_DRAWS, seed: int = 0, mode: str = "heat") -> AnalysisResult:
+              n_draws: int = N_DRAWS, seed: int = 0, mode: str = "heat",
+              rc_grade: str | None = None) -> AnalysisResult:
     """Net runtime of the setbacks, by simulating the fitted house (kind ``setback_simulated``).
 
     For every event the house starts at the pre-setback setpoint, warms up for three hours, then runs for 24 hours
@@ -536,8 +537,22 @@ def simulated(fit: RCFit, inputs: RCInputs, events: pd.DataFrame, *, tz: str = D
                 "including recovery and a terminal stored-energy correction; unit is runtime minutes, not energy (kWh), "
                 "because recovery runs at colder outdoor temps and higher compressor speed",
     }
+    if not values:
+        sim_grade = "insufficient"
+    else:
+        if not intervals:
+            sim_grade = "C"
+        elif len(wins) >= 10:
+            sim_grade = "A"
+        elif len(wins) >= 5:
+            sim_grade = "B"
+        else:
+            sim_grade = "C"
+        if rc_grade in ("A", "B", "C"):
+            order = {"A": 0, "B": 1, "C": 2}
+            sim_grade = max(sim_grade, rc_grade, key=order.get)
     return AnalysisResult(kind=kind, ok=bool(values), refusal=None if values else "no usable setback events", n=len(wins),
-                          grade="insufficient", values=values, intervals=intervals, details=details)
+                          grade=sim_grade, values=values, intervals=intervals, details=details)
 
 
 # ---------------------------------------------------------------------------------- stored fits
@@ -551,9 +566,10 @@ def _tz(inp: EngineInput) -> str:
 
 def _run_measured(inp: EngineInput, mode: str) -> AnalysisResult:
     fit_baseline = changepoint.fit_heating if mode == "heat" else changepoint.fit_cooling
-    cp = fit_baseline(inp.days, extended=False)
+    tz = _tz(inp)
+    cp = fit_baseline(inp.days, extended=False, hours=inp.hours, tz=tz, adjust_indoor=False)
     gaps = load_gaps(inp.conn, inp.start, inp.end)
-    return measured(inp.days, detect_events(inp.samples, gaps, mode), cp, tz=_tz(inp), mode=mode)
+    return measured(inp.days, detect_events(inp.samples, gaps, mode), cp, tz=tz, mode=mode)
 
 
 def run_measured(inp: EngineInput) -> AnalysisResult:
@@ -581,7 +597,7 @@ def _run_simulated(inp: EngineInput, mode: str) -> AnalysisResult:
     gaps = load_gaps(inp.conn, start, end)
     wx = load_weather(inp.conn, start - pd.Timedelta(hours=2), end + pd.Timedelta(hours=2), "5min")
     x = rc_model.build_inputs(inp.samples, wx, start, end, tz, mode, gaps=gaps, known_until=inp.samples.attrs.get("known_until"))
-    return simulated(fit_, x, events, tz=tz, mode=mode)
+    return simulated(fit_, x, events, tz=tz, mode=mode, rc_grade=stored.grade if stored is not None else None)
 
 
 def run_simulated(inp: EngineInput) -> AnalysisResult:
