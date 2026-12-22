@@ -242,7 +242,7 @@ def _design_margin_rating(conn: sqlite3.Connection, design_f: float | None) -> d
 
     if is_cont:
         status = "ok" if margin >= 0 else "caution"
-        plain = "Steady runner on cold days" if margin < 0 else "Plenty of headroom"
+        plain = f"Steady below {lim:.0f} °F" if margin < 0 else "Plenty of headroom"
         tech = f"{margin:+.1f}°F vs continuous-run"
         detail_plain = f"Typical winter lows hit {design_f:.0f} °F; this unit runs steadily below about {lim:.0f} °F (normal for variable-speed)."
     elif margin >= 5:
@@ -335,13 +335,19 @@ def _envelope_rating(conn: sqlite3.Connection, design_f: float | None, cp_heat) 
         missing.append("square footage in Settings")
     if ua is None:
         missing.append("the thermal model (10 days of indoor temps)")
+    if sqft is None or sqft <= 0:
+        short_plain = "Needs sq ft & model" if ua is None else "Needs sq ft"
+        short_tech = "Missing floor_area_sqft"
+    else:
+        short_plain = "Needs 10d model"
+        short_tech = "Waiting on RC fit"
     bp_note = f" Heating starts around {bp:.0f} °F." if _fin(bp) else ""
     return {
         "id": "envelope",
         "title": "House insulation & tightness",
         "status": "waiting",
-        "label_plain": "Needs " + missing[0],
-        "label_tech": "Waiting on " + ", ".join(missing),
+        "label_plain": short_plain,
+        "label_tech": short_tech,
         "detail_plain": "Add " + " and ".join(missing) + " to benchmark against other homes." + bp_note,
         "detail_tech": f"{zone_short} UA/ft² benchmark requires UA (rc_heat) and floor_area_sqft.{bp_note}",
     }

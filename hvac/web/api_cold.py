@@ -28,12 +28,18 @@ def build_cold(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
     baseline = engine._baseline(conn, now, first_ts)
     start = max(now - pd.Timedelta(days=WINDOW_DAYS), baseline)
     inp = engine._make_input(conn, start, now, baseline, engine._settings(conn))
+    def _pack(res):
+        out = render_result(res)
+        if res is not None and res.ok and res.details and res.details.get("limit_kind"):
+            out["limit_kind"] = res.details["limit_kind"]
+        return out
+
     page = coldlimit.cold_page(inp)
-    page["empirical"] = render_result(page["empirical"])
-    page["physical"] = render_result(page["physical"])
+    page["empirical"] = _pack(page["empirical"])
+    page["physical"] = _pack(page["physical"])
     hot = hotlimit.hot_page(inp)
-    hot["empirical"] = render_result(hot["empirical"])
-    hot["physical"] = render_result(hot["physical"])
+    hot["empirical"] = _pack(hot["empirical"])
+    hot["physical"] = _pack(hot["physical"])
     page["hot"] = hot
     page["season"] = "cooling" if hotlimit.cooling_weather(conn, now) else "heating"
     return page

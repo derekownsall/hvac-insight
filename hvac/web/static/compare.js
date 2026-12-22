@@ -234,8 +234,8 @@
     chart.setOption({
       animation: false,
       tooltip: { trigger: 'axis' },
-      legend: { bottom: 0, type: 'scroll', textStyle: { color: c.ink2 } },
-      grid: { left: 48, right: 16, top: 32, bottom: 56 },
+      legend: { bottom: 0, type: 'plain', itemGap: 10, textStyle: { color: c.ink2 } },
+      grid: { left: 48, right: 16, top: 32, bottom: 72 },
       xAxis: { type: 'time', axisLine: { lineStyle: { color: c.ink } }, axisLabel: { color: c.ink2 }, splitLine: { show: false } },
       yAxis: { type: 'value', name: season + ' min a day', nameTextStyle: { color: c.ink2, align: 'left' }, axisLabel: { color: c.ink2 }, splitLine: { lineStyle: { color: c.rule } } },
       series,

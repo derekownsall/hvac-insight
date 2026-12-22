@@ -84,56 +84,85 @@ try { if (localStorage.getItem('hvac-explain-mode') === 'tech') document.documen
     const pos = t => (t - lo) / (hi - lo) * len;             // distance from the cold end
     const along = (node, d) => { if (flat) node.style.left = d + 'px'; else node.style.bottom = d + 'px'; };
 
-    // markers: pin at the true temperature, label spread out to avoid overlaps, a leader where they differ
+    // markers: on phones (flat) render crisp tick pins on the bar + a clean wrapped pill-chip strip underneath (zero text overlap!)
+    const chips = root.querySelector('.rail-chips');
+    if (flat) {
+      const sorted = marks.slice().sort((a, b) => a.temp - b.temp);
+      for (const m of sorted) {
+        const pin = el('div', 'rail-pin kind-' + m.kind + (m.approx ? ' approx' : ''));
+        along(pin, pos(m.temp));
+        scale.append(pin);
+        if (m.kind === 'now' && animateNow && !animated) {
+          animated = true;
+          if (!reduced()) {
+            pin.style.transition = 'none';
+            pin.style.transform = 'translateX(' + (-pos(m.temp)) + 'px)';
+            void scale.offsetWidth;
+            pin.style.transition = 'transform 900ms cubic-bezier(.2,.7,.2,1)';
+            pin.style.transform = '';
+          }
+        }
+      }
+      scale.style.height = '14px';
+      const chipWrap = chips || root.appendChild(el('div', 'rail-chips'));
+      chipWrap.setAttribute('aria-hidden', 'true');
+      chipWrap.replaceChildren(...sorted.map(m => {
+        const chip = el('span', 'rail-chip kind-' + m.kind + (m.approx ? ' approx' : ''));
+        const dot = el('i', 'rail-dot');
+        dot.style.background = m.kind === 'now' ? 'var(--action)' : color(m.temp);
+        const shortLbl = m.label
+          .replace(/^now outside$/i, 'now')
+          .replace(/^today's high$/i, 'high')
+          .replace(/^tomorrow's high$/i, 'tmrw high')
+          .replace(/^tonight's low$/i, 'low')
+          .replace(/^heating starts$/i, 'heat')
+          .replace(/^heating starts \(early\)$/i, 'heat (early)')
+          .replace(/^steady run below$/i, 'steady')
+          .replace(/^heat pump falls behind$/i, 'limit');
+        chip.append(dot, el('b', null, (m.approx ? '≈' : '') + deg(m.temp)), ' ', el('span', null, shortLbl));
+        return chip;
+      }));
+      // screen reader list
+      let list = root.querySelector('.rail-list');
+      if (!list) { list = root.appendChild(el('ul', 'sr-only rail-list')); }
+      list.replaceChildren(...sorted.slice().reverse().map(m => el('li', null, m.label + ': ' + (m.approx ? 'about ' : '') + deg(m.temp) + 'F')));
+      return;
+    }
+    if (chips) chips.remove();
+
     const items = [];
     for (const m of marks) {
       const label = el('div', 'rail-label kind-' + m.kind + (m.approx ? ' approx' : ''));
-      label.append(el('span', 'rail-temp', (m.approx ? '≈' : '') + deg(m.temp)), flat ? ' ' : '', el('span', 'rail-text', m.label));
+      label.append(el('span', 'rail-temp', (m.approx ? '≈' : '') + deg(m.temp)), '', el('span', 'rail-text', m.label));
       scale.append(label);
-      items.push({ m, label, want: pos(m.temp), size: flat ? label.offsetWidth : label.offsetHeight });
+      items.push({ m, label, want: pos(m.temp), size: label.offsetHeight });
     }
-    let nRows = 0;
-    if (flat) {   // rows under the strip; each label takes the first row where it fits (a new row if none, up to 3)
-      const rows = [];
-      const end = r => r[r.length - 1].at + r[r.length - 1].size + 6;
-      for (const it of items.sort((a, b) => a.want - b.want)) {
-        const left = Math.min(Math.max(0, it.want - it.size / 2), len - it.size);
-        const at = r => Math.max(left, end(r));   // a label may slide right a little to share a row
-        let row = rows.findIndex(r => at(r) - left <= 60 && at(r) + it.size <= len);
-        if (row < 0 && rows.length < 3) { rows.push([]); row = rows.length - 1; }
-        if (row < 0) row = rows.reduce((best, r, i) => at(r) < at(rows[best]) ? i : best, 0);
-        const r = rows[row];
-        it.at = r.length ? Math.min(at(r), len - it.size) : left;
-        it.row = row;
-        r.push(it);
-      }
-      nRows = rows.length;
-    } else spread(items, len, 4);
+    spread(items, len, 4);
 
     for (const it of items) {
       const pin = el('div', 'rail-pin kind-' + it.m.kind + (it.m.approx ? ' approx' : ''));
       along(pin, it.want);
       scale.append(pin);
-      if (flat) { it.label.style.left = it.at + 'px'; it.label.style.top = (18 + 18 * it.row) + 'px'; } else it.label.style.bottom = it.at + 'px';
+      it.label.style.bottom = it.at + 'px';
       const mid = it.at + it.size / 2;
       if (Math.abs(mid - it.want) > 2) {
         const lead = el('div', 'rail-lead');
         along(lead, Math.min(mid, it.want));
-        lead.style[flat ? 'width' : 'height'] = Math.abs(mid - it.want) + 'px';
+        lead.style.height = Math.abs(mid - it.want) + 'px';
         scale.append(lead);
       }
       if (it.m.kind === 'now' && animateNow && !animated) {
         animated = true;
         if (!reduced()) {
           const moving = [pin, it.label];
-          for (const n of moving) { n.style.transition = 'none'; n.style.transform = flat ? 'translateX(' + (-it.want) + 'px)' : 'translateY(' + it.want + 'px)'; }
+          for (const n of moving) { n.style.transition = 'none'; n.style.transform = 'translateY(' + it.want + 'px)'; }
           void scale.offsetWidth;
           for (const n of moving) { n.style.transition = 'transform 900ms cubic-bezier(.2,.7,.2,1)'; n.style.transform = ''; }
         }
       }
     }
 
-    scale.style.height = flat ? (20 + 18 * Math.max(1, nRows)) + 'px' : '';
+    scale.style.height = '';
 
     // ticks every 10 °F (20 on a phone), hidden where a marker sits
     const every = 10;

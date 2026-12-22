@@ -375,9 +375,9 @@
           fcStrip.replaceChildren(...fc.days.map(d => {
             const cls = 'fc-day' + (d.risk === 'problem' ? ' fc-problem' : d.risk === 'caution' ? ' fc-caution' : '');
             const riskBadge = d.risk === 'problem'
-              ? h('span', { class: 'fc-risk fc-risk-problem' }, 'Below limit')
+              ? h('span', { class: 'fc-risk fc-risk-problem' }, d.risk_label || 'Below limit')
               : d.risk === 'caution'
-                ? h('span', { class: 'fc-risk fc-risk-caution' }, 'Near limit')
+                ? h('span', { class: 'fc-risk fc-risk-caution' }, d.risk_label || 'Near limit')
                 : null;
             return h('div', { class: cls },
               h('span', { class: 'fc-label' }, d.label),
@@ -428,8 +428,9 @@
       text('now-sun', j.sun.sun_kwh == null ? 'No sun figure yet today.' : 'Sun so far today: ' + num(j.sun.sun_kwh, 2) + ' kWh/m².');
       text('now-sun-sub', effect == null ? '' : (cooling ? 'It added about ' + num(effect, 0) + ' min of cooling' : 'It saved about ' + num(effect, 0) + ' min of heating') + ' (same-day effect only).');
       const gain = j.heat_gain;
-      document.getElementById('now-cooling').hidden = !(gain && (gain.ok || j.cooling_weather));
-      if (gain && (gain.ok || j.cooling_weather)) {
+      const showCooling = !!(gain && (gain.ok || (j.cooling_weather && (!j.cool_progress || j.cool_progress.have > 0))));
+      document.getElementById('now-cooling').hidden = !showCooling;
+      if (showCooling) {
         dayMeter('cool-meter', 'now-heatgain', 'cooling days', j.cool_progress);
         hvacResult(document.getElementById('now-heatgain'), gain, { keys: ['heat_gain_index'], before: 'About ', unit: 'min', after: ' of cooling for each °F-day.', digits: 1, early: true });
         const year = j.normal_year && j.normal_year.ok ? j.normal_year.values.cooling_hours : null;
@@ -446,6 +447,15 @@
       const cd = j.cold, ct = cd && cd.tonight, lim = cd && cd.limit;
       const cold = document.getElementById('now-cold');
       text('now-cold-ask', j.hot ? 'Will ' + j.hot.day.day + ' be a problem?' : 'Will tonight be a problem?');
+      const coldPlain = document.getElementById('now-cold-plain');
+      if (coldPlain) {
+        coldPlain.replaceChildren(
+          j.hot
+            ? 'Shows the hottest temperature your heat pump handles comfortably before running nonstop. Details on the '
+            : 'Shows the coldest temperature your heat pump handles comfortably before running nonstop. Details on the ',
+          h('a', { href: '/cold' }, 'Hot and cold weather'), ' page.',
+        );
+      }
       if (j.hot) nowHot(j.hot, cold);
       else if (ct && ct.ok) {
         const verdict = !lim ? null : ct.low_f <= lim.limit_f ? ['status-problem', 'Yes, it may be.'] : ct.low_f <= lim.limit_f + 5 ? ['status-caution', 'Possibly.'] : ['status-ok', 'No.'];
@@ -520,8 +530,8 @@
       useUTC: true,
       animation: false,
       tooltip: { trigger: 'axis', confine: true },
-      legend: { type: 'scroll', top: 0, left: 0, right: 0 },
-      grid: { left: 48, right: 52, top: 54, bottom: coarse ? 84 : 76 },
+      legend: { type: 'plain', top: 0, left: 0, right: 0, itemGap: 10 },
+      grid: { left: 48, right: 52, top: window.innerWidth <= 760 ? 90 : 68, bottom: coarse ? 84 : 76 },
       dataZoom: coarse ? [{ type: 'slider', height: 28, bottom: 10 }] : [{ type: 'inside' }, { type: 'slider', height: 22, bottom: 12 }],
       visualMap: [thermalMap(2, 1)],
       xAxis: { type: 'time' },
@@ -665,7 +675,7 @@
       }
       const coarseDays = isCoarse();
       chart.setOption({
-        animation: false, tooltip: { trigger: 'axis' }, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, grid: { left: 48, right: 48, top: 54, bottom: coarseDays ? 68 : 60 },
+        animation: false, tooltip: { trigger: 'axis' }, legend: { type: 'plain', top: 0, left: 0, right: 0, itemGap: 10 }, grid: { left: 48, right: 48, top: window.innerWidth <= 760 ? 90 : 68, bottom: coarseDays ? 68 : 60 },
         dataZoom: coarseDays ? [{ type: 'slider', height: 28, bottom: 8 }] : [{ type: 'inside' }, { type: 'slider', height: 20, bottom: 8 }],
         xAxis: { type: 'category', data: days.map(d => d.date) },
         yAxis: [{ type: 'value', name: 'hours run' }, { type: 'value', name: '°F outside', scale: true, splitLine: { show: false } }],
@@ -891,7 +901,7 @@
       ['housing_type', 'Home construction', {
         options: [
           ['site_built', 'Site-built home (IECC)'],
-          ['manufactured_hud', 'Manufactured / HUD home (24 CFR 3280)'],
+          ['manufactured_hud', 'Manufactured home (HUD)'],
         ],
       }, 'Selects the envelope benchmark used on the House & heat-pump scorecard.'],
       ['floor_area_sqft', 'Conditioned floor area (sq ft)', { decimal: true }, 'Used to benchmark your house heat loss per sq ft against IECC / HUD homes.'],
@@ -930,7 +940,8 @@
     const secretControls = {};
     form.replaceChildren();
     for (const [legend, fields] of SETTING_GROUPS) {
-      const group = h('fieldset', { class: 'settings-group full' }, h('legend', {}, legend));
+      const collapsed = legend === 'Heat Pump Ratings' || legend === 'Network & Advanced';
+      const inner = h('div', { class: 'settings-grid' });
       for (const [key, label, spec, hint] of fields) {
         let control;
         let clearWrap = null;
@@ -956,9 +967,13 @@
             secretControls[key] = { control, clearWrap, cb, flagKey: spec.secret, clearKey: spec.clearKey };
           }
         }
-        group.append(h('label', { class: 'field' }, label, control, clearWrap, hint ? h('span', { class: 'hint' }, hint) : null));
+        inner.append(h('label', { class: 'field' }, label, control, clearWrap, hint ? h('span', { class: 'hint' }, hint) : null));
       }
-      form.append(group);
+      if (collapsed) {
+        form.append(h('details', { class: 'settings-details full' }, h('summary', {}, legend), inner));
+      } else {
+        form.append(h('fieldset', { class: 'settings-group full' }, h('legend', {}, legend), inner));
+      }
     }
     form.append(h('div', { class: 'full form-actions' }, h('button', { type: 'submit', class: 'btn-primary' }, 'Save settings')));
     form.addEventListener('submit', async ev => {
@@ -1084,7 +1099,7 @@
       const scChart = chartIn('perf-scatter');
       const coarseScatter = isCoarse();
       scChart.setOption({
-        animation: false, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, grid: { left: 52, right: 16, top: 54, bottom: 44 },
+        animation: false, legend: { type: 'plain', top: 0, left: 0, right: 0, itemWidth: 14, itemGap: 10, textStyle: { fontSize: 11 } }, grid: { left: 52, right: 16, top: window.innerWidth <= 760 ? 86 : 62, bottom: 44 },
         tooltip: {
           trigger: 'item', confine: true, enterable: coarseScatter,
           formatter: p => p.data && p.data[2]
@@ -1248,7 +1263,7 @@
     if (!(pr.clear && pr.cloudy)) { emptyChart('sun-cool-profile'); return; }
     text('sun-cool-profile-note', 'Mean cooling run time in each hour of the day (local time) on the clear and the overcast days of the pairs.');
     chartIn('sun-cool-profile').setOption({
-      animation: false, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 54, bottom: 30 },
+      animation: false, legend: { type: 'plain', top: 0, left: 0, right: 0, itemGap: 12 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 48, bottom: 30 },
       xAxis: { type: 'category', data: Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0') + ':00') }, yAxis: { type: 'value', name: 'min per hour', max: 60 },
       series: [
         { name: 'Clear days', type: 'line', color: C.sun, lineStyle: { width: 2.5 }, data: pr.clear },
@@ -1308,7 +1323,7 @@
     if (hasProfile) {
       const hoursAxis = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0') + ':00');
       chartIn('sun-profile').setOption({
-        animation: false, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 54, bottom: 30 },
+        animation: false, legend: { type: 'plain', top: 0, left: 0, right: 0, itemGap: 12 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 16, top: 48, bottom: 30 },
         xAxis: { type: 'category', data: hoursAxis }, yAxis: { type: 'value', name: 'min per hour', max: 60 },
         series: [
           { name: 'Clear days', type: 'line', color: C.sun, lineStyle: { width: 2.5 }, data: pr.clear },
@@ -1475,7 +1490,7 @@
     text('hot-forecast-note', 'Simulated with the thermal model under last week\'s setpoints for the same hours. A shortfall right after the setting is lowered is normal catching up and is not counted.');
     const pts = key => f.rows.map(r => [wall(r.ts), r[key]]);
     chartIn('hot-forecast').setOption({
-      animation: false, useUTC: true, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 52, top: 54, bottom: 30 },
+      animation: false, useUTC: true, legend: { type: 'plain', top: 0, left: 0, right: 0, itemWidth: 14, itemGap: 10, textStyle: { fontSize: 11 } }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 52, top: window.innerWidth <= 760 ? 84 : 62, bottom: 30 },
       visualMap: [thermalMap(0, 1)],
       xAxis: { type: 'time' },
       yAxis: [{ type: 'value', name: '°F', scale: true }, { type: 'value', name: 'min per hour', min: 0, max: 60, splitLine: { show: false } }],
@@ -1501,7 +1516,7 @@
     const answer = document.getElementById('cold-answer');
     if (best) {
       const r = best[1], iv = range(r.intervals.limit_f, 0);
-      const isCont = (r.details || {}).limit_kind === 'continuous_run';
+      const isCont = (r.limit_kind || (r.details || {}).limit_kind) === 'continuous_run';
       answer.replaceChildren(h('p', {}, isCont ? 'Runs continuously below about ' : 'Down to about ', ...N(r.values.limit_f, 0, '°F'), isCont ? '. On a variable-speed heat pump this is normal operation, not necessarily falling behind.' : '. Colder than that, the heat pump runs flat out and the house starts to cool.'),
         h('p', { class: 'more' }, 'From the ' + best[0] + (iv ? ', 90% range ' + iv + ' °F' : '') + ', ', gradeOf(r), '.'
           + (phys.ok && emp.ok ? ' The measured hours put it at ' + num(emp.values.limit_f, 0) + ' °F.' : '')));
@@ -1509,7 +1524,10 @@
     const t = j.tonight;
     const marks = [];
     if (phys.ok) marks.push({ temp: phys.values.limit_f, label: 'heat pump falls behind', kind: 'coldlimit' });
-    if (emp.ok) marks.push(phys.ok ? { temp: emp.values.limit_f, label: 'falls behind, measured', kind: 'custom' } : { temp: emp.values.limit_f, label: 'heat pump falls behind', kind: 'coldlimit' });
+    if (emp.ok) {
+      const empLbl = (emp.limit_kind || (emp.details || {}).limit_kind) === 'continuous_run' ? 'steady run below' : 'heat pump falls behind';
+      marks.push(phys.ok ? { temp: emp.values.limit_f, label: 'falls behind, measured', kind: 'custom' } : { temp: emp.values.limit_f, label: empLbl, kind: 'coldlimit' });
+    }
     if (j.design_temp_f != null) marks.push({ temp: j.design_temp_f, label: 'design low', kind: 'design' });
     if (t.ok) marks.push({ temp: t.low_f, label: 'tonight\'s low', kind: 'low' });
     rail(marks.concat(j.hot ? hotMarks(j) : []));   // an app not restarted since an update sends no hot half
@@ -1567,7 +1585,7 @@
     text('cold-forecast-note', 'Simulated with the thermal model under last week\'s setpoints for the same hours. A shortfall right after a setpoint rise is a normal recovery and is not counted.');
     const pts = key => f.rows.map(r => [wall(r.ts), r[key]]);
     chartIn('cold-forecast').setOption({
-      animation: false, useUTC: true, legend: { type: 'scroll', top: 0, left: 0, right: 0 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 52, top: 54, bottom: 30 },
+      animation: false, useUTC: true, legend: { type: 'plain', top: 0, left: 0, right: 0, itemGap: 10 }, tooltip: { trigger: 'axis' }, grid: { left: 52, right: 52, top: window.innerWidth <= 760 ? 84 : 62, bottom: 30 },
       visualMap: [thermalMap(0, 1)],
       xAxis: { type: 'time' },
       yAxis: [{ type: 'value', name: '°F', scale: true }, { type: 'value', name: 'min per hour', min: 0, max: 60, splitLine: { show: false } }],

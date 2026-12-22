@@ -106,8 +106,8 @@
     if (!chart) { chart = echarts.init($('rm-chart')); window.addEventListener('resize', () => chart && chart.resize()); }
     const zip = (t, v) => t.map((x, i) => [wall(x), v[i]]);
     chart.setOption({
-      useUTC: true, animation: false, legend: { top: 0, type: 'scroll' }, tooltip: { trigger: 'axis' },
-      grid: { left: 44, right: 14, top: 40, bottom: 30 },
+      useUTC: true, animation: false, legend: { top: 0, type: rooms.length > 5 ? 'scroll' : 'plain', itemGap: 10 }, tooltip: { trigger: 'axis' },
+      grid: { left: 44, right: 14, top: rooms.length > 2 ? 56 : 40, bottom: 30 },
       xAxis: { type: 'time' }, yAxis: { type: 'value', scale: true, axisLabel: { formatter: '{value}°' } },
       series: [{ name: 'Thermostat', type: 'line', showSymbol: false, data: zip(d.series.ts, d.series.indoor) }]
         .concat(rooms.map(r => ({ name: r.name, type: 'line', showSymbol: false, data: zip(r.ts, r.temp) }))),

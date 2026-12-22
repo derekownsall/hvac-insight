@@ -137,11 +137,14 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
             total_cost += day_cost
             has_cost = True
         if limit_f is not None and r["low_f"] <= limit_f:
-            risk = "problem"
+            if limit_kind == "continuous_run":
+                risk, risk_label = "caution", "Steady run"
+            else:
+                risk, risk_label = "problem", "Below limit"
         elif limit_f is not None and r["low_f"] <= limit_f + 5.0:
-            risk = "caution"
+            risk, risk_label = "caution", "Near steady" if limit_kind == "continuous_run" else "Near limit"
         else:
-            risk = "ok"
+            risk, risk_label = "ok", None
         days_out.append({
             "date": r["date"],
             "label": r["label"],
@@ -151,6 +154,7 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
             "heat_h": heat_h,
             "est_cost": day_cost,
             "risk": risk,
+            "risk_label": risk_label,
         })
 
     return {
@@ -192,6 +196,22 @@ def preheat_advisor(
         return None
 
     limit_f = fc.get("cold_limit_f")
+    limit_kind = fc.get("cold_limit_kind")
+    later_cold = [
+        d for d in days[2:]
+        if limit_f is not None and float(d["low_f"]) <= limit_f
+    ]
+    later_note_plain = ""
+    later_note_tech = ""
+    if later_cold:
+        coldest_later = min(later_cold, key=lambda d: float(d["low_f"]))
+        kind_desc = "steady continuous run" if limit_kind == "continuous_run" else "below your cold limit"
+        later_note_plain = (
+            f" Heads up: {coldest_later['label']} dips to {float(coldest_later['low_f']):.0f} °F ({kind_desc})."
+        )
+        later_note_tech = (
+            f" Later in 7d window: {coldest_later['label']} T_min = {float(coldest_later['low_f']):.1f} °F ({limit_kind or 'limit'})."
+        )
     rc = engine.latest(conn, "rc_heat")
     tau_h: float | None = None
     if rc is not None and rc.ok:
@@ -281,18 +301,20 @@ def preheat_advisor(
                 "swing_f": round(s_swing, 1),
             }
 
-    margin = f" ({low_f - limit_f:+.0f} °F above your {limit_f:.0f} °F limit)" if limit_f is not None else ""
+    margin = f" ({low_f - limit_f:+.0f} °F above your {limit_f:.0f} °F {'steady-run threshold' if limit_kind == 'continuous_run' else 'limit'})" if limit_f is not None else ""
     return {
         "level": "normal",
         "status": "ok",
-        "headline": "Normal schedule — mild weather ahead",
+        "headline": "Normal schedule — mild weather over the next 48 h" if later_cold else "Normal schedule — mild weather ahead",
         "plain": (
-            f"Upcoming lows stay around {low_f:.0f} °F{margin}. Your heat pump has plenty of headroom, "
+            f"Lows over the next 48 h stay around {low_f:.0f} °F{margin}. Your heat pump has plenty of headroom, "
             f"so your normal schedule or a modest 1–2 °F overnight setback works well."
+            + later_note_plain
         ),
         "tech": (
-            f"Forecast T_min = {low_f:.1f} °F, T_max = {high_f:.1f} °F (ΔT = {swing_f:.1f} °F)"
+            f"Next 48 h T_min = {low_f:.1f} °F, T_max = {high_f:.1f} °F (ΔT = {swing_f:.1f} °F)"
             + (f", margin {low_f - limit_f:+.1f} °F above T_limit = {limit_f:.1f} °F." if limit_f is not None else ".")
+            + later_note_tech
             + tau_note_tech
         ),
         "tau_h": tau_h,

@@ -60,9 +60,12 @@ def build_rail(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
 
     def limit():
         for kind in (coldlimit.PHYSICAL, coldlimit.EMPIRICAL):
-            v = _value(conn, kind, "limit_f")
-            if v is not None:
-                return v
+            r = engine.latest(conn, kind)
+            if r is not None and r.ok:
+                v = _num(r.values.get("limit_f"))
+                if v is not None:
+                    is_cont = (r.details or {}).get("limit_kind") == "continuous_run"
+                    return (v, False, "steady run below" if is_cont else "heat pump falls behind")
         return None
 
     def hot_limit():
