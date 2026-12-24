@@ -155,7 +155,11 @@ def _home_sync_signature(main: sqlite3.Connection, system: dict, sys_path: Path)
         main.execute("SELECT key, value FROM setting ORDER BY key").fetchall()
     )
     wx_agg = tuple(
-        main.execute("SELECT COUNT(*), MAX(fetched_at), MIN(ts), MAX(ts) FROM weather").fetchone()
+        main.execute(
+            "SELECT COUNT(*), MAX(fetched_at), MIN(ts), MAX(ts), "
+            "COALESCE(SUM(round(COALESCE(temp, 0) * 10)), 0), "
+            "COALESCE(SUM(round(COALESCE(wall_s, 0) * 10)), 0) FROM weather"
+        ).fetchone()
     )
     wx_top = main.execute(
         "SELECT ts, temp, ghi, wall_s FROM weather ORDER BY COALESCE(fetched_at, 0) DESC, ts DESC LIMIT 1"
