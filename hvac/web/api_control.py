@@ -45,9 +45,14 @@ def _recent_log(conn: sqlite3.Connection, limit: int = 12) -> list[dict[str, Any
     ]
 
 
+def _f_setting(conn: sqlite3.Connection, key: str, default: float) -> float:
+    val = config.get_float(conn, key)
+    return float(val) if val is not None else default
+
+
 def build_control(conn: sqlite3.Connection, now_dt) -> dict[str, Any]:
     dev = control._latest_device_context(conn)
-    decision = autopilot.decide(conn, now_dt)
+    decision = autopilot.decide(conn, now_dt, persist=False)
     return {
         "enabled": config.get_setting(conn, "control_enabled") == "1",
         "device_ready": bool(dev["mac_address"]),
@@ -62,14 +67,14 @@ def build_control(conn: sqlite3.Connection, now_dt) -> dict[str, Any]:
         },
         "autopilot": {
             "mode": (config.get_setting(conn, "autopilot_mode") or "dry_run").strip().lower(),
-            "home_heat": config.get_float(conn, "autopilot_home_heat") or 68.0,
-            "sleep_heat": config.get_float(conn, "autopilot_sleep_heat") or 66.0,
-            "home_cool": config.get_float(conn, "autopilot_home_cool") or 73.0,
-            "sleep_cool": config.get_float(conn, "autopilot_sleep_cool") or 72.0,
-            "sleep_start": int(config.get_float(conn, "autopilot_sleep_start") or 22),
-            "sleep_end": int(config.get_float(conn, "autopilot_sleep_end") or 6),
-            "override_hours": config.get_float(conn, "autopilot_override_hours") or 3.0,
-            "max_boost_f": config.get_float(conn, "autopilot_max_boost_f") or 2.0,
+            "home_heat": _f_setting(conn, "autopilot_home_heat", 68.0),
+            "sleep_heat": _f_setting(conn, "autopilot_sleep_heat", 66.0),
+            "home_cool": _f_setting(conn, "autopilot_home_cool", 73.0),
+            "sleep_cool": _f_setting(conn, "autopilot_sleep_cool", 72.0),
+            "sleep_start": int(_f_setting(conn, "autopilot_sleep_start", 22)),
+            "sleep_end": int(_f_setting(conn, "autopilot_sleep_end", 6)),
+            "override_hours": _f_setting(conn, "autopilot_override_hours", 3.0),
+            "max_boost_f": _f_setting(conn, "autopilot_max_boost_f", 2.0),
         },
         "decision": decision.to_dict(),
         "log": _recent_log(conn),
@@ -88,6 +93,7 @@ async def post_control_set(request: Request, payload: dict = Body(...)):
         return {"ok": False, "message": "Thermostat control is disabled in demo mode."}
     ctx = request.app.state.ctx
     http = ctx.http if ctx is not None else None
+    collector = ctx.collector if ctx is not None else None
     mode = payload.get("mode")
     heat_sp = payload.get("heat_sp")
     cool_sp = payload.get("cool_sp")
@@ -106,6 +112,7 @@ async def post_control_set(request: Request, payload: dict = Body(...)):
             reason=reason,
             dry_run=dry_run,
             force_off=force_off,
+            collector=collector,
         )
         state = build_control(conn, now_utc(request).to_pydatetime())
     return {
@@ -129,6 +136,7 @@ def post_control_autopilot(request: Request, payload: dict = Body(...)):
             config.set_setting(conn, "autopilot_mode", m)
         if payload.get("clear_override"):
             config.set_setting(conn, "autopilot_override_until", "")
+            config.set_setting(conn, "autopilot_override_cleared_at", str(int(now_utc(request).timestamp())))
         ranges = {
             "home_heat": ("autopilot_home_heat", control.HEAT_MIN_F, control.HEAT_MAX_F),
             "sleep_heat": ("autopilot_sleep_heat", control.HEAT_MIN_F, control.HEAT_MAX_F),
@@ -159,11 +167,12 @@ async def post_control_apply(request: Request):
         return {"ok": False, "message": "Thermostat control is disabled in demo mode."}
     ctx = request.app.state.ctx
     http = ctx.http if ctx is not None else None
+    collector = ctx.collector if ctx is not None else None
     now_dt = now_utc(request).to_pydatetime()
     with db_session(request) as conn:
-        d = autopilot.decide(conn, now_dt)
-        if d.action == "no_data":
-            return {"ok": False, "message": "Waiting for live thermostat data."}
+        d = autopilot.decide(conn, now_dt, persist=False)
+        if d.action != "adjust":
+            return {"ok": False, "message": d.headline or "Nothing to apply right now."}
         res = await control.send_thermostat_command(
             conn, http,
             mode=d.target_mode,
@@ -172,6 +181,7 @@ async def post_control_apply(request: Request):
             source="autopilot_apply",
             reason=d.headline,
             dry_run=False,
+            collector=collector,
         )
         state = build_control(conn, now_dt)
     return {"ok": res.ok, "ack": res.ack, "message": res.message, "state": state}

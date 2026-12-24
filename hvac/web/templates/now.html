@@ -81,6 +81,23 @@
         <button type="button" id="ctrl-ap-apply" class="btn small" hidden>Apply now</button>
         <button type="button" id="ctrl-ap-resume" class="btn small" hidden>Resume autopilot</button>
       </div>
+      <details class="ctrl-log-details ctrl-sched-details">
+        <summary>Autopilot schedule &amp; targets</summary>
+        <form id="ctrl-ap-form" class="ctrl-sched-grid">
+          <label>Home heat (°F)<input type="number" name="home_heat" min="55" max="80" step="1"></label>
+          <label>Sleep heat (°F)<input type="number" name="sleep_heat" min="55" max="80" step="1"></label>
+          <label>Home cool (°F)<input type="number" name="home_cool" min="62" max="88" step="1"></label>
+          <label>Sleep cool (°F)<input type="number" name="sleep_cool" min="62" max="88" step="1"></label>
+          <label>Sleep start (0–23h)<input type="number" name="sleep_start" min="0" max="23" step="1"></label>
+          <label>Sleep end (0–23h)<input type="number" name="sleep_end" min="0" max="23" step="1"></label>
+          <label>Manual yield (h)<input type="number" name="override_hours" min="0.5" max="24" step="0.5"></label>
+          <label>Max pre-heat (+°F)<input type="number" name="max_boost_f" min="0" max="3" step="1"></label>
+          <div class="ctrl-sched-actions">
+            <button type="submit" class="btn small">Save targets</button>
+            <span id="ctrl-ap-save-msg" class="hint" role="status"></span>
+          </div>
+        </form>
+      </details>
       <details class="ctrl-log-details">
         <summary>Recent control &amp; autopilot log</summary>
         <ul id="ctrl-log" class="details"></ul>

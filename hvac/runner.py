@@ -325,7 +325,7 @@ def _builtin_jobs() -> dict[str, JobFactory]:
         while not ctx.stop.is_set():
             conn = ctx.conn_factory()
             try:
-                await autopilot.step(conn, ctx.http)
+                await autopilot.step(conn, ctx.http, collector=ctx.collector)
             except Exception:
                 log.warning("autopilot step failed", exc_info=True)
             finally:

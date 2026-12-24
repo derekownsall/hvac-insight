@@ -16,6 +16,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from dataclasses import replace
@@ -262,6 +263,28 @@ class Collector:
         self._last_event: int | None = None
         self._last_config: dict[str, str] | None = None
         self._last_full_record_ts: int | None = None
+        self._ws: Any = None
+        self._ack_waiters: list[asyncio.Event] = []
+        self._send_lock = asyncio.Lock()
+
+    async def send_frame(self, payload: dict, ack_timeout: float = 6.0) -> bool:
+        """Send a JSON command frame over the active collector WebSocket and wait for a StateUpdate/Ack."""
+        async with self._send_lock:
+            ws = self._ws
+            if ws is None or getattr(ws, "closed", False):
+                raise ConnectionError("collector websocket is not connected")
+            ev = asyncio.Event()
+            self._ack_waiters.append(ev)
+            try:
+                await ws.send_json(payload)
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=ack_timeout)
+                    return True
+                except asyncio.TimeoutError:
+                    return False
+            finally:
+                if ev in self._ack_waiters:
+                    self._ack_waiters.remove(ev)
 
     # -- bookkeeping --
     def _note_error(self, exc: BaseException) -> None:
@@ -350,6 +373,17 @@ class Collector:
                     payload = json.loads(msg.data)
                 except ValueError:
                     payload = msg.data
+                if (
+                    self._ack_waiters
+                    and isinstance(payload, dict)
+                    and (
+                        payload.get("message_type") in ("StateUpdate", "ActionAck", "Ack")
+                        or payload.get("status") == "success"
+                    )
+                    and (not payload.get("mac_address") or not self.mac or mac_matches(payload.get("mac_address"), self.mac))
+                ):
+                    for ev in list(self._ack_waiters):
+                        ev.set()
                 self.handle("live", payload)
             elif msg.type == aiohttp.WSMsgType.PING:
                 await pong(ws, msg.data)
@@ -388,6 +422,7 @@ class Collector:
             connected_at = None
             try:
                 ws = await self.client.ws_connect()
+                self._ws = ws
                 self.status["connected"] = True
                 connected_at = self.now()
                 self._ws_connected_at = connected_at
@@ -395,6 +430,7 @@ class Collector:
             except Exception as exc:
                 self._note_error(exc)
             finally:
+                self._ws = None
                 self.status["connected"] = False
                 if ws is not None:
                     try:

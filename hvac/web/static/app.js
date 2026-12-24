@@ -496,8 +496,10 @@
       document.querySelectorAll('#ctrl-modes button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === curMode)));
       const hVal = document.getElementById('ctrl-heat-val');
       const cVal = document.getElementById('ctrl-cool-val');
-      if (hVal) hVal.textContent = Math.round(d.current_heat_sp != null ? d.current_heat_sp : 68) + '°';
-      if (cVal) cVal.textContent = Math.round(d.current_cool_sp != null ? d.current_cool_sp : 73) + '°';
+      if (!pendingNudgeTimer && !inFlightCtrl) {
+        if (hVal) hVal.textContent = Math.round(d.current_heat_sp != null ? d.current_heat_sp : 68) + '°';
+        if (cVal) cVal.textContent = Math.round(d.current_cool_sp != null ? d.current_cool_sp : 73) + '°';
+      }
       const hw = document.getElementById('ctrl-heat-wrap');
       const cw = document.getElementById('ctrl-cool-wrap');
       if (hw) hw.hidden = curMode === 'cool' || curMode === 'off';
@@ -512,6 +514,12 @@
       text('ctrl-ap-headline', d.headline || '');
       text('ctrl-ap-plain', d.plain || '');
       text('ctrl-ap-tech', d.tech || '');
+      const apForm = document.getElementById('ctrl-ap-form');
+      if (apForm && st.autopilot && !apForm.contains(document.activeElement)) {
+        for (const k of ['home_heat', 'sleep_heat', 'home_cool', 'sleep_cool', 'sleep_start', 'sleep_end', 'override_hours', 'max_boost_f']) {
+          if (apForm.elements[k] && st.autopilot[k] != null) apForm.elements[k].value = st.autopilot[k];
+        }
+      }
       const applyBtn = document.getElementById('ctrl-ap-apply');
       if (applyBtn) applyBtn.hidden = !(d.action === 'adjust' && apMode !== 'live');
       const resumeBtn = document.getElementById('ctrl-ap-resume');
@@ -524,6 +532,7 @@
           : [h('li', {}, 'No control actions logged yet.')]));
       }
     }
+    let pendingNudgeTimer = null, pendingHeat = null, pendingCool = null, pendingMode = null, inFlightCtrl = 0;
     async function loadControl() {
       try {
         const st = await api('/api/control');
@@ -531,23 +540,48 @@
       } catch (_) {}
     }
     async function sendCtrl(payload) {
+      inFlightCtrl += 1;
       text('ctrl-msg', 'Sending command…');
       try {
         const r = await sendJson('POST', '/api/control/set', payload);
         text('ctrl-msg', r.message || (r.ok ? 'Done.' : 'Failed.'));
         if (r.state) await renderControl(r.state);
-        setTimeout(() => load(), 1500);
+        setTimeout(() => { load(); loadControl(); }, 1500);
       } catch (err) { text('ctrl-msg', 'Could not send: ' + err.message); }
+      finally { inFlightCtrl = Math.max(0, inFlightCtrl - 1); }
     }
     document.querySelectorAll('#ctrl-modes button').forEach(b => {
-      b.addEventListener('click', () => sendCtrl({ mode: b.dataset.mode, reason: 'Manual mode: ' + b.dataset.mode }));
+      b.addEventListener('click', () => {
+        clearTimeout(pendingNudgeTimer); pendingNudgeTimer = null;
+        sendCtrl({ mode: b.dataset.mode, reason: 'Manual mode: ' + b.dataset.mode });
+      });
     });
     const nudge = (which, delta) => {
       if (!ctrlState || !ctrlState.decision) return;
       const d = ctrlState.decision;
-      const heat = Math.round((d.current_heat_sp != null ? d.current_heat_sp : 68) + (which === 'heat' ? delta : 0));
-      const cool = Math.round((d.current_cool_sp != null ? d.current_cool_sp : 73) + (which === 'cool' ? delta : 0));
-      sendCtrl({ mode: d.current_mode, heat_sp: heat, cool_sp: cool, reason: 'Manual ' + which + ' ' + (delta > 0 ? '+1' : '-1') + ' °F' });
+      const lim = ctrlState.limits || { heat_min: 55, heat_max: 80, cool_min: 62, cool_max: 88, min_auto_delta: 2 };
+      if (!pendingNudgeTimer) {
+        pendingMode = d.current_mode || 'heat';
+        pendingHeat = Math.round(d.current_heat_sp != null ? d.current_heat_sp : 68);
+        pendingCool = Math.round(d.current_cool_sp != null ? d.current_cool_sp : 73);
+      }
+      if (which === 'heat') pendingHeat = Math.max(lim.heat_min, Math.min(lim.heat_max, pendingHeat + delta));
+      if (which === 'cool') pendingCool = Math.max(lim.cool_min, Math.min(lim.cool_max, pendingCool + delta));
+      if (pendingMode === 'auto' && pendingCool < pendingHeat + (lim.min_auto_delta || 2)) {
+        if (which === 'heat') pendingCool = Math.min(lim.cool_max, pendingHeat + (lim.min_auto_delta || 2));
+        else pendingHeat = Math.max(lim.heat_min, pendingCool - (lim.min_auto_delta || 2));
+      }
+      const hVal = document.getElementById('ctrl-heat-val');
+      const cVal = document.getElementById('ctrl-cool-val');
+      if (hVal) hVal.textContent = pendingHeat + '°';
+      if (cVal) cVal.textContent = pendingCool + '°';
+      text('ctrl-msg', 'Pending ' + pendingHeat + '° / ' + pendingCool + '°…');
+      clearTimeout(pendingNudgeTimer);
+      pendingNudgeTimer = setTimeout(() => {
+        const payload = { mode: pendingMode, heat_sp: pendingHeat, cool_sp: pendingCool, reason: 'Manual ' + which + ' adjust' };
+        pendingNudgeTimer = null;
+        sendCtrl(payload);
+      }, 700);
     };
     const bindClick = (id, fn) => { const el = document.getElementById(id); if (el) el.addEventListener('click', fn); };
     bindClick('ctrl-heat-dn', () => nudge('heat', -1));
@@ -556,13 +590,48 @@
     bindClick('ctrl-cool-up', () => nudge('cool', 1));
     document.querySelectorAll('#ctrl-ap-seg button').forEach(b => {
       b.addEventListener('click', async () => {
+        const nextMode = b.dataset.ap;
+        const curAp = (ctrlState && ctrlState.autopilot && ctrlState.autopilot.mode) || 'dry_run';
+        if (nextMode === 'live' && curAp !== 'live') {
+          const ap = (ctrlState && ctrlState.autopilot) || {};
+          const ok = window.confirm(
+            'Enable LIVE Thermal Autopilot?\n\n'
+            + 'Autopilot will automatically adjust your thermostat every 15 min (max ±1 °F per step) using targets: '
+            + 'Home ' + Math.round(ap.home_heat || 68) + '°/' + Math.round(ap.home_cool || 73) + '° · '
+            + 'Sleep ' + Math.round(ap.sleep_heat || 66) + '°/' + Math.round(ap.sleep_cool || 72) + '°.\n\n'
+            + 'Any change made on the wall or phone app automatically pauses Autopilot for ' + (ap.override_hours || 3) + ' hours.'
+          );
+          if (!ok) return;
+        }
         try {
-          const r = await sendJson('POST', '/api/control/autopilot', { mode: b.dataset.ap });
+          const r = await sendJson('POST', '/api/control/autopilot', { mode: nextMode });
           if (r.state) await renderControl(r.state);
-          text('ctrl-msg', 'Autopilot set to ' + b.dataset.ap.replace('_', '-') + '.');
+          text('ctrl-msg', 'Autopilot set to ' + nextMode.replace('_', '-') + '.');
         } catch (err) { text('ctrl-msg', 'Could not update autopilot: ' + err.message); }
       });
     });
+    const apFormEl = document.getElementById('ctrl-ap-form');
+    if (apFormEl) {
+      apFormEl.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        const f = apFormEl.elements;
+        text('ctrl-ap-save-msg', 'Saving…');
+        try {
+          const r = await sendJson('POST', '/api/control/autopilot', {
+            home_heat: Number(f.home_heat.value),
+            sleep_heat: Number(f.sleep_heat.value),
+            home_cool: Number(f.home_cool.value),
+            sleep_cool: Number(f.sleep_cool.value),
+            sleep_start: Number(f.sleep_start.value),
+            sleep_end: Number(f.sleep_end.value),
+            override_hours: Number(f.override_hours.value),
+            max_boost_f: Number(f.max_boost_f.value),
+          });
+          if (r.state) await renderControl(r.state);
+          text('ctrl-ap-save-msg', 'Saved.');
+        } catch (err) { text('ctrl-ap-save-msg', 'Error: ' + err.message); }
+      });
+    }
     bindClick('ctrl-ap-apply', async () => {
       text('ctrl-msg', 'Applying autopilot recommendation…');
       try {
@@ -592,6 +661,7 @@
     const wake = () => {
       if (document.hidden) { clearTimeout(loadTimer); clearTimeout(chartTimer); return; }
       load().then(scheduleLoad);
+      loadControl();
       dayChart(currentNow(), chartHours).then(scheduleChart);
     };
     document.addEventListener('visibilitychange', wake);   // phone picked up again

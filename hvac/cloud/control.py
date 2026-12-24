@@ -83,6 +83,7 @@ def _latest_device_context(conn: sqlite3.Connection) -> dict[str, Any]:
 
     mac = str(rec.get("macAddress") or live.get("mac_address") or config.get_setting(conn, "device_mac") or "").strip()
     user_id = str(rec.get("userId") or rec.get("ownerId") or "").strip()
+    owner_id = str(rec.get("ownerId") or "").strip()
     fw_version = str(rec.get("fwVersion") or live.get("fw_version") or "1.0.1,1.0.1").strip()
     dtv = str(rec.get("deviceTypeVersion") or "MST04").strip()
     conn_src = _i(rec.get("connectionSource"), 1)
@@ -109,6 +110,7 @@ def _latest_device_context(conn: sqlite3.Connection) -> dict[str, Any]:
     return {
         "mac_address": mac,
         "user_id": user_id,
+        "owner_id": owner_id,
         "fw_version": fw_version,
         "device_type_version": dtv,
         "device_type": device_type,
@@ -176,13 +178,23 @@ def build_thermostat_frame(
     """Build the exact Cielo ``thermostatActions`` WebSocket JSON frame for THERMOSTAT-ECO (MST04)."""
     mode_code = MODE_NAME_TO_CODE[mode]
     at_id = ACTION_TYPE_ID.get(action_type, ACTION_TYPE_ID["temp"])
-    hs = f"{float(heat_sp):.1f}"
-    cs = f"{float(cool_sp):.1f}"
-    # In Auto mode, autoHeatSetPoint/autoCoolSetPoint carry the active pair; in Heat/Cool, heat/cool carry it
-    auto_hs = hs if mode == "auto" else f"{float(dev['auto_heat_sp']):.1f}"
-    auto_cs = cs if mode == "auto" else f"{float(dev['auto_cool_sp']):.1f}"
+    # In Auto mode, autoHeatSetPoint/autoCoolSetPoint carry the active pair while manual heat/cool stay untouched;
+    # in Heat/Cool/Off modes, manual heat/cool carry the pair while autoHeat/autoCool stay untouched.
+    if mode == "auto":
+        hs = f"{float(dev['heat_sp']):.1f}"
+        cs = f"{float(dev['cool_sp']):.1f}"
+        auto_hs = f"{float(heat_sp):.1f}"
+        auto_cs = f"{float(cool_sp):.1f}"
+    else:
+        hs = f"{float(heat_sp):.1f}"
+        cs = f"{float(cool_sp):.1f}"
+        auto_hs = f"{float(dev['auto_heat_sp']):.1f}"
+        auto_cs = f"{float(dev['auto_cool_sp']):.1f}"
     if float(auto_cs) < float(auto_hs) + MIN_AUTO_DELTA_F:
         auto_cs = f"{min(COOL_MAX_F, float(auto_hs) + MIN_AUTO_DELTA_F):.1f}"
+
+    owner_id = str(dev.get("owner_id") or "").strip()
+    mid = "WEB@C" if (owner_id and owner_id != "-1") else "WEB"
 
     action_string = ",".join([
         "S",
@@ -211,9 +223,10 @@ def build_thermostat_frame(
         "connection_source": int(dev["connection_source"]),
         "application_version": APP_VERSION,
         "action_string": action_string,
-        "mid": "WEB@C",
+        "mid": mid,
         "fw_version": dev["fw_version"],
         "device_type_version": dev["device_type_version"],
+        "ts": int(time.time()),
     }
 
 
@@ -251,6 +264,7 @@ async def send_thermostat_command(
     reason: str = "",
     dry_run: bool = False,
     force_off: bool = False,
+    collector: Any = None,
 ) -> CommandResult:
     """Validate, clamp, build, and send a ``thermostatActions`` command over Cielo WebSocket."""
     now_s = int(time.time())
@@ -262,7 +276,7 @@ async def send_thermostat_command(
         )
 
     dev = _latest_device_context(conn)
-    if not dev["mac_address"]:
+    if not dev["mac_address"] or not dev["user_id"]:
         return CommandResult(
             ok=False, dry_run=dry_run, mode=mode or "heat", heat_sp=heat_sp or 68.0, cool_sp=cool_sp or 73.0,
             preset_id=preset_id or 0, message="No SmartHVAC thermostat record found yet.", error="no_device",
@@ -270,8 +284,9 @@ async def send_thermostat_command(
 
     # Resolve preset if requested
     eff_preset = int(preset_id) if preset_id is not None else 0
-    eff_heat = dev["auto_heat_sp"] if (mode or MODE_CODE_TO_NAME.get(dev["mode_code"], "heat")) == "auto" else dev["heat_sp"]
-    eff_cool = dev["auto_cool_sp"] if (mode or MODE_CODE_TO_NAME.get(dev["mode_code"], "heat")) == "auto" else dev["cool_sp"]
+    raw_mode = (str(mode).strip().lower() if mode is not None else MODE_CODE_TO_NAME.get(dev["mode_code"], "heat"))
+    eff_heat = dev["auto_heat_sp"] if raw_mode == "auto" else dev["heat_sp"]
+    eff_cool = dev["auto_cool_sp"] if raw_mode == "auto" else dev["cool_sp"]
     if eff_preset > 0:
         match = next((p for p in dev["presets"] if p["id"] == eff_preset), None)
         if match:
@@ -281,7 +296,7 @@ async def send_thermostat_command(
         eff_heat = float(heat_sp)
     if cool_sp is not None:
         eff_cool = float(cool_sp)
-    eff_mode = mode if mode is not None else MODE_CODE_TO_NAME.get(dev["mode_code"], "heat")
+    eff_mode = raw_mode
 
     action_type = "preset" if (preset_id is not None and preset_id > 0) else (
         "mode" if (mode is not None and heat_sp is None and cool_sp is None) else "temp"
@@ -316,52 +331,75 @@ async def send_thermostat_command(
             payload=frame, ack=False,
         )
 
-    if http is None:
-        return CommandResult(
-            ok=False, dry_run=False, mode=eff_mode, heat_sp=eff_heat, cool_sp=eff_cool, preset_id=eff_preset,
-            message="Live HTTP session unavailable (is HVAC Insight service running?).", error="no_http",
-        )
-
-    session_path = config.data_dir() / "session.json"
-    client = CieloClient(http, session_path)
-    if not client.logged_in:
-        return CommandResult(
-            ok=False, dry_run=False, mode=eff_mode, heat_sp=eff_heat, cool_sp=eff_cool, preset_id=eff_preset,
-            message="Not signed in to SmartHVAC (session.json missing).", error="not_logged_in",
-        )
-
     ack = False
-    try:
-        async with await client.ws_connect() as ws:
-            await ws.send_json(frame)
-            deadline = time.monotonic() + ACK_TIMEOUT_S
-            while time.monotonic() < deadline:
-                rem = max(0.2, deadline - time.monotonic())
-                try:
-                    msg = await ws.receive(timeout=rem)
-                except asyncio.TimeoutError:
-                    break
-                if msg.type == aiohttp.WSMsgType.TEXT:
+    sent_via_collector = False
+    if collector is not None and hasattr(collector, "send_frame"):
+        try:
+            ack = await collector.send_frame(frame, ack_timeout=ACK_TIMEOUT_S)
+            sent_via_collector = True
+        except ConnectionError:
+            log.info("collector websocket unavailable; falling back to direct websocket send")
+        except (CloudError, aiohttp.ClientError, TimeoutError, OSError) as exc:
+            err = redact(f"{type(exc).__name__}: {exc}")
+            log.warning("thermostat command via collector failed: %s", err)
+            record_control_log(
+                conn, ts=now_s, source=source, mode=eff_mode, heat_sp=eff_heat, cool_sp=eff_cool,
+                preset_id=eff_preset, reason=reason, dry_run=False, status="error", error=err,
+            )
+            return CommandResult(
+                ok=False, dry_run=False, mode=eff_mode, heat_sp=eff_heat, cool_sp=eff_cool, preset_id=eff_preset,
+                message=f"Could not send command: {err}", payload=frame, ack=False, error=err,
+            )
+
+    if not sent_via_collector:
+        shared_client = getattr(collector, "client", None) if collector is not None else None
+        if shared_client is not None:
+            client = shared_client
+        else:
+            if http is None:
+                return CommandResult(
+                    ok=False, dry_run=False, mode=eff_mode, heat_sp=eff_heat, cool_sp=eff_cool, preset_id=eff_preset,
+                    message="Live HTTP session unavailable (is HVAC Insight service running?).", error="no_http",
+                )
+            session_path = config.data_dir() / "session.json"
+            client = CieloClient(http, session_path)
+        if not client.logged_in:
+            return CommandResult(
+                ok=False, dry_run=False, mode=eff_mode, heat_sp=eff_heat, cool_sp=eff_cool, preset_id=eff_preset,
+                message="Not signed in to SmartHVAC (session.json missing).", error="not_logged_in",
+            )
+
+        try:
+            async with await client.ws_connect() as ws:
+                await ws.send_json(frame)
+                deadline = time.monotonic() + ACK_TIMEOUT_S
+                while time.monotonic() < deadline:
+                    rem = max(0.2, deadline - time.monotonic())
                     try:
-                        data = json.loads(msg.data)
-                    except ValueError:
-                        continue
-                    if isinstance(data, dict) and data.get("message_type") in ("StateUpdate", "ActionAck", "Ack"):
-                        ack = True
+                        msg = await ws.receive(timeout=rem)
+                    except asyncio.TimeoutError:
                         break
-                elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                    break
-    except (CloudError, aiohttp.ClientError, TimeoutError, OSError) as exc:
-        err = redact(f"{type(exc).__name__}: {exc}")
-        log.warning("thermostat command failed: %s", err)
-        record_control_log(
-            conn, ts=now_s, source=source, mode=eff_mode, heat_sp=eff_heat, cool_sp=eff_cool,
-            preset_id=eff_preset, reason=reason, dry_run=False, status="error", error=err,
-        )
-        return CommandResult(
-            ok=False, dry_run=False, mode=eff_mode, heat_sp=eff_heat, cool_sp=eff_cool, preset_id=eff_preset,
-            message=f"Could not send command: {err}", payload=frame, ack=False, error=err,
-        )
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        try:
+                            data = json.loads(msg.data)
+                        except ValueError:
+                            continue
+                        if isinstance(data, dict) and data.get("message_type") in ("StateUpdate", "ActionAck", "Ack"):
+                            ack = True
+                            break
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        break
+        except (CloudError, aiohttp.ClientError, TimeoutError, OSError) as exc:
+            err = redact(f"{type(exc).__name__}: {exc}")
+            log.warning("thermostat command failed: %s", err)
+            record_control_log(
+                conn, ts=now_s, source=source, mode=eff_mode, heat_sp=eff_heat, cool_sp=eff_cool,
+                preset_id=eff_preset, reason=reason, dry_run=False, status="error", error=err,
+            )
+            return CommandResult(
+                ok=False, dry_run=False, mode=eff_mode, heat_sp=eff_heat, cool_sp=eff_cool, preset_id=eff_preset,
+                message=f"Could not send command: {err}", payload=frame, ack=False, error=err,
+            )
 
     # Record manual override window if command came from manual UI
     if source == "manual":
