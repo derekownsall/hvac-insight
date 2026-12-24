@@ -36,6 +36,7 @@ include = ["hvac*"]
 hvac = ["web/templates/*.html", "web/static/*"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 addopts = "-m 'not live'"
 filterwarnings = [
     "error",
