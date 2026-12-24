@@ -596,7 +596,7 @@
           const ap = (ctrlState && ctrlState.autopilot) || {};
           const ok = window.confirm(
             'Enable LIVE Thermal Autopilot?\n\n'
-            + 'Autopilot will automatically adjust your thermostat every 15 min (max ±1 °F per step) using targets: '
+            + 'Autopilot evaluates every minute and adjusts your thermostat (max ±1 °F per step, at least 45 min apart) using targets: '
             + 'Home ' + Math.round(ap.home_heat || 68) + '°/' + Math.round(ap.home_cool || 73) + '° · '
             + 'Sleep ' + Math.round(ap.sleep_heat || 66) + '°/' + Math.round(ap.sleep_cool || 72) + '°.\n\n'
             + 'Any change made on the wall or phone app automatically pauses Autopilot for ' + (ap.override_hours || 3) + ' hours.'

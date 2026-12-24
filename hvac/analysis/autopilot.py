@@ -10,8 +10,8 @@ Uses everything HVAC Insight has measured about the specific house and equipment
 
 Operates in three modes via ``setting.autopilot_mode``:
 - ``off``: evaluates on demand for display only; never sends commands
-- ``dry_run`` (default): evaluates every 15 min and logs decisions without changing the thermostat
-- ``live``: evaluates every 15 min and sends verified ``thermostatActions`` commands when action != hold
+- ``dry_run`` (default): evaluates every minute and logs decisions when targets change without touching the thermostat
+- ``live``: evaluates every minute and sends verified ``thermostatActions`` commands (rate-limited to 45 min between nudges)
 """
 from __future__ import annotations
 

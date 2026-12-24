@@ -331,7 +331,7 @@ def _builtin_jobs() -> dict[str, JobFactory]:
             finally:
                 conn.close()
             try:
-                await asyncio.wait_for(ctx.stop.wait(), 15 * 60.0)
+                await asyncio.wait_for(ctx.stop.wait(), 60.0)
             except TimeoutError:
                 pass
 
