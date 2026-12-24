@@ -124,7 +124,7 @@ def render_result(result: AnalysisResult | None) -> dict:
 # ---- per-request helpers -----------------------------------------------------------------------
 # what belongs to the home; everything else shows the heat pump picked at the top of the page
 _HOME_API = ("/api/settings", "/api/setup", "/api/systems", "/api/sensors", "/api/bills", "/api/house", "/api/health",
-             "/api/alerts", "/api/log", "/api/attachments", "/api/tags")
+             "/api/alerts", "/api/control", "/api/log", "/api/attachments", "/api/tags")
 _PICKED_PAGES = ("/power", "/report")   # pages whose first render reads the picked heat pump's data
 
 
@@ -502,6 +502,7 @@ def create_app(ctx=None, now: Callable[[], datetime] | None = None) -> FastAPI:
     from hvac.web import api_setbacks  # noqa: F401
     from hvac.web import api_sun  # noqa: F401
     from hvac.web import api_equipment  # noqa: F401
+    from hvac.web import api_control  # noqa: F401
     from hvac.web import api_cold  # noqa: F401
     from hvac.web import api_compare  # noqa: F401
     from hvac.web import api_whatif  # noqa: F401

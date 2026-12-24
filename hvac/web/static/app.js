@@ -478,10 +478,111 @@
       text('now-updated', 'Updated ' + clock(j.now) + '.');
     }
     await load();
+    let ctrlState = null;
+    async function renderControl(st) {
+      ctrlState = st;
+      const sec = document.getElementById('now-control');
+      if (!sec || !st || !st.device_ready) return;
+      sec.hidden = false;
+      const d = st.decision || {};
+      const apMode = (st.autopilot && st.autopilot.mode) || 'dry_run';
+      document.querySelectorAll('#ctrl-ap-seg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.ap === apMode)));
+      const badge = document.getElementById('ctrl-ap-badge');
+      if (badge) {
+        badge.textContent = apMode === 'live' ? 'Live' : apMode === 'dry_run' ? 'Dry-Run (Shadow)' : 'Off';
+        badge.className = 'grade ' + (apMode === 'live' ? 'grade-A' : apMode === 'dry_run' ? 'grade-C' : '');
+      }
+      const curMode = d.current_mode || 'heat';
+      document.querySelectorAll('#ctrl-modes button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === curMode)));
+      const hVal = document.getElementById('ctrl-heat-val');
+      const cVal = document.getElementById('ctrl-cool-val');
+      if (hVal) hVal.textContent = Math.round(d.current_heat_sp != null ? d.current_heat_sp : 68) + '°';
+      if (cVal) cVal.textContent = Math.round(d.current_cool_sp != null ? d.current_cool_sp : 73) + '°';
+      const hw = document.getElementById('ctrl-heat-wrap');
+      const cw = document.getElementById('ctrl-cool-wrap');
+      if (hw) hw.hidden = curMode === 'cool' || curMode === 'off';
+      if (cw) cw.hidden = curMode === 'heat' || curMode === 'off';
+      const pbox = document.getElementById('ctrl-presets');
+      if (pbox) {
+        pbox.replaceChildren(...(st.presets || []).map(p => h('button', {
+          type: 'button', class: 'btn small',
+          onclick: () => sendCtrl({ preset_id: p.id, reason: 'Preset: ' + p.title }),
+        }, p.title + ' (' + Math.round(p.heat_sp) + '°/' + Math.round(p.cool_sp) + '°)')));
+      }
+      text('ctrl-ap-headline', d.headline || '');
+      text('ctrl-ap-plain', d.plain || '');
+      text('ctrl-ap-tech', d.tech || '');
+      const applyBtn = document.getElementById('ctrl-ap-apply');
+      if (applyBtn) applyBtn.hidden = !(d.action === 'adjust' && apMode !== 'live');
+      const resumeBtn = document.getElementById('ctrl-ap-resume');
+      if (resumeBtn) resumeBtn.hidden = !d.override_until;
+      const ul = document.getElementById('ctrl-log');
+      if (ul) {
+        const rows = st.log || [];
+        ul.replaceChildren(...(rows.length
+          ? rows.map(r => h('li', {}, stamp(r.ts) + ' · [' + r.source + (r.dry_run ? ' dry-run' : '') + '] ' + (r.mode || '') + ' ' + Math.round(r.heat_sp) + '°/' + Math.round(r.cool_sp) + '° — ' + (r.reason || r.status) + (r.error ? ' (' + r.error + ')' : '')))
+          : [h('li', {}, 'No control actions logged yet.')]));
+      }
+    }
+    async function loadControl() {
+      try {
+        const st = await api('/api/control');
+        await renderControl(st);
+      } catch (_) {}
+    }
+    async function sendCtrl(payload) {
+      text('ctrl-msg', 'Sending command…');
+      try {
+        const r = await sendJson('POST', '/api/control/set', payload);
+        text('ctrl-msg', r.message || (r.ok ? 'Done.' : 'Failed.'));
+        if (r.state) await renderControl(r.state);
+        setTimeout(() => load(), 1500);
+      } catch (err) { text('ctrl-msg', 'Could not send: ' + err.message); }
+    }
+    document.querySelectorAll('#ctrl-modes button').forEach(b => {
+      b.addEventListener('click', () => sendCtrl({ mode: b.dataset.mode, reason: 'Manual mode: ' + b.dataset.mode }));
+    });
+    const nudge = (which, delta) => {
+      if (!ctrlState || !ctrlState.decision) return;
+      const d = ctrlState.decision;
+      const heat = Math.round((d.current_heat_sp != null ? d.current_heat_sp : 68) + (which === 'heat' ? delta : 0));
+      const cool = Math.round((d.current_cool_sp != null ? d.current_cool_sp : 73) + (which === 'cool' ? delta : 0));
+      sendCtrl({ mode: d.current_mode, heat_sp: heat, cool_sp: cool, reason: 'Manual ' + which + ' ' + (delta > 0 ? '+1' : '-1') + ' °F' });
+    };
+    const bindClick = (id, fn) => { const el = document.getElementById(id); if (el) el.addEventListener('click', fn); };
+    bindClick('ctrl-heat-dn', () => nudge('heat', -1));
+    bindClick('ctrl-heat-up', () => nudge('heat', 1));
+    bindClick('ctrl-cool-dn', () => nudge('cool', -1));
+    bindClick('ctrl-cool-up', () => nudge('cool', 1));
+    document.querySelectorAll('#ctrl-ap-seg button').forEach(b => {
+      b.addEventListener('click', async () => {
+        try {
+          const r = await sendJson('POST', '/api/control/autopilot', { mode: b.dataset.ap });
+          if (r.state) await renderControl(r.state);
+          text('ctrl-msg', 'Autopilot set to ' + b.dataset.ap.replace('_', '-') + '.');
+        } catch (err) { text('ctrl-msg', 'Could not update autopilot: ' + err.message); }
+      });
+    });
+    bindClick('ctrl-ap-apply', async () => {
+      text('ctrl-msg', 'Applying autopilot recommendation…');
+      try {
+        const r = await sendJson('POST', '/api/control/apply', {});
+        text('ctrl-msg', r.message || 'Done.');
+        if (r.state) await renderControl(r.state);
+      } catch (err) { text('ctrl-msg', 'Could not apply: ' + err.message); }
+    });
+    bindClick('ctrl-ap-resume', async () => {
+      try {
+        const r = await sendJson('POST', '/api/control/autopilot', { clear_override: true });
+        if (r.state) await renderControl(r.state);
+        text('ctrl-msg', 'Manual override cleared — autopilot resumed.');
+      } catch (err) { text('ctrl-msg', 'Could not resume: ' + err.message); }
+    });
+    await loadControl();
     const scheduleLoad = () => {
       clearTimeout(loadTimer);
       if (document.hidden) return;
-      loadTimer = setTimeout(async () => { await load(); scheduleLoad(); }, 15000);
+      loadTimer = setTimeout(async () => { await load(); await loadControl(); scheduleLoad(); }, 15000);
     };
     const scheduleChart = () => {
       clearTimeout(chartTimer);

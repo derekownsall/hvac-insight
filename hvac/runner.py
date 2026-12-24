@@ -314,9 +314,30 @@ def _builtin_jobs() -> dict[str, JobFactory]:
             except TimeoutError:
                 pass
 
+    async def autopilot_job(ctx: AppContext) -> None:
+        from hvac.analysis import autopilot
+
+        try:
+            await asyncio.wait_for(ctx.stop.wait(), 45.0)
+            return
+        except TimeoutError:
+            pass
+        while not ctx.stop.is_set():
+            conn = ctx.conn_factory()
+            try:
+                await autopilot.step(conn, ctx.http)
+            except Exception:
+                log.warning("autopilot step failed", exc_info=True)
+            finally:
+                conn.close()
+            try:
+                await asyncio.wait_for(ctx.stop.wait(), 15 * 60.0)
+            except TimeoutError:
+                pass
+
     return {"systems": systems_job, "sensors": sensors_job, "cycles": cycles_job, "collector": collector_job,
             "power": power_job, "weather": weather_job, "analysis": analysis_job, "alerts": alerts_job,
-            "maintenance": maintenance_job}
+            "autopilot": autopilot_job, "maintenance": maintenance_job}
 
 
 def _web_jobs(with_web: bool) -> dict[str, JobFactory]:

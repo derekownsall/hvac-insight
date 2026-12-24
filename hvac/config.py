@@ -90,6 +90,18 @@ DEFAULTS: dict[str, str] = {
     "shelly_heat_pump_channel": "",
     "shelly_air_handler_channel": "",
     "electricity_price": "",            # $/kWh typed by hand; confirmed bills override it
+    # thermostat control & physics-driven Thermal Autopilot
+    "control_enabled": "1",             # "1" allows manual/autopilot commands when signed into SmartHVAC
+    "autopilot_mode": "dry_run",        # off | dry_run | live
+    "autopilot_home_heat": "68",        # daytime comfort heating target (°F)
+    "autopilot_sleep_heat": "66",       # overnight heating target (°F; skipped during cold snaps)
+    "autopilot_home_cool": "73",        # daytime comfort cooling target (°F)
+    "autopilot_sleep_cool": "72",       # overnight cooling target (°F)
+    "autopilot_sleep_start": "22",      # local hour sleep schedule begins (0-23)
+    "autopilot_sleep_end": "6",         # local hour home schedule resumes (0-23)
+    "autopilot_override_hours": "3",    # hours to yield after any manual thermostat change
+    "autopilot_max_boost_f": "2",       # max afternoon pre-heat boost before a freeze (°F)
+    "autopilot_override_until": "",     # epoch seconds until which Autopilot yields to manual override
 }
 
 

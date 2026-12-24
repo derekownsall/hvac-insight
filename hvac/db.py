@@ -214,6 +214,22 @@ CREATE TABLE IF NOT EXISTS power (
     circuit TEXT,
     watts REAL
 );
+
+CREATE TABLE IF NOT EXISTS control_log (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    mode TEXT,
+    heat_sp REAL,
+    cool_sp REAL,
+    preset_id INTEGER,
+    reason TEXT,
+    dry_run INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_control_log_ts ON control_log(ts);
 CREATE INDEX IF NOT EXISTS idx_power_circuit_ts ON power(circuit, ts);
 CREATE INDEX IF NOT EXISTS idx_gap_start ON gap(start_ts);
 CREATE INDEX IF NOT EXISTS idx_gap_open ON gap(cause, start_ts) WHERE end_ts IS NULL;

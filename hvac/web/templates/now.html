@@ -28,6 +28,67 @@
   </div>
 </section>
 
+<section id="now-control" hidden>
+  <div class="ctrl-head">
+    <h2 class="ask">Thermostat control &amp; thermal autopilot</h2>
+    <div id="ctrl-ap-seg" class="seg" role="group" aria-label="Thermal Autopilot mode">
+      <button type="button" data-ap="off" aria-pressed="false">Off</button>
+      <button type="button" data-ap="dry_run" aria-pressed="true">Dry-Run</button>
+      <button type="button" data-ap="live" aria-pressed="false">Live</button>
+    </div>
+  </div>
+  <div class="ctrl-grid">
+    <div class="ctrl-box">
+      <span class="label">Manual control</span>
+      <div id="ctrl-modes" class="seg ctrl-modes" role="group" aria-label="Thermostat mode">
+        <button type="button" data-mode="heat" aria-pressed="false">Heat</button>
+        <button type="button" data-mode="cool" aria-pressed="false">Cool</button>
+        <button type="button" data-mode="auto" aria-pressed="false">Auto</button>
+        <button type="button" data-mode="off" aria-pressed="false">Off</button>
+      </div>
+      <div class="ctrl-steppers">
+        <div class="ctrl-step" id="ctrl-heat-wrap">
+          <span class="hint">Heat</span>
+          <div class="ctrl-step-row">
+            <button type="button" class="btn small" id="ctrl-heat-dn" aria-label="Lower heat setpoint">−</button>
+            <strong id="ctrl-heat-val" class="ctrl-temp">68°</strong>
+            <button type="button" class="btn small" id="ctrl-heat-up" aria-label="Raise heat setpoint">+</button>
+          </div>
+        </div>
+        <div class="ctrl-step" id="ctrl-cool-wrap">
+          <span class="hint">Cool</span>
+          <div class="ctrl-step-row">
+            <button type="button" class="btn small" id="ctrl-cool-dn" aria-label="Lower cool setpoint">−</button>
+            <strong id="ctrl-cool-val" class="ctrl-temp">73°</strong>
+            <button type="button" class="btn small" id="ctrl-cool-up" aria-label="Raise cool setpoint">+</button>
+          </div>
+        </div>
+      </div>
+      <div id="ctrl-presets" class="ctrl-presets"></div>
+      <p id="ctrl-msg" class="more" role="status"></p>
+    </div>
+    <div class="ctrl-box">
+      <div class="ctrl-ap-title">
+        <span class="label">Thermal autopilot</span>
+        <span id="ctrl-ap-badge" class="grade">Dry-Run</span>
+      </div>
+      <p id="ctrl-ap-headline" class="advisor-head"></p>
+      <div class="explain-pair">
+        <p id="ctrl-ap-plain" class="explain-plain more"></p>
+        <p id="ctrl-ap-tech" class="explain-tech explain-note"></p>
+      </div>
+      <div class="ctrl-ap-actions">
+        <button type="button" id="ctrl-ap-apply" class="btn small" hidden>Apply now</button>
+        <button type="button" id="ctrl-ap-resume" class="btn small" hidden>Resume autopilot</button>
+      </div>
+      <details class="ctrl-log-details">
+        <summary>Recent control &amp; autopilot log</summary>
+        <ul id="ctrl-log" class="details"></ul>
+      </details>
+    </div>
+  </div>
+</section>
+
 <section id="now-power" hidden>
   <h2 class="ask">How much electricity has it used today?</h2>
   <div class="answer"><p id="now-power-today"></p><p id="now-power-sub" class="more"></p></div>

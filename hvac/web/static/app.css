@@ -658,6 +658,29 @@ html[data-explain="tech"] .g-tech { display: inline; }
 .alert-hist-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
 .alert-hist-head h3 { margin: 0; }
 .alert-hist-head select { min-height: 32px; font-size: 13px; padding: 4px 8px; }
+
+/* ---- Thermostat control & Thermal Autopilot ----------------------------------------------- */
+.ctrl-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; margin-bottom: 12px; }
+.ctrl-head .ask { margin-bottom: 0; }
+.ctrl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.ctrl-box {
+  background: var(--tint); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0;
+}
+.ctrl-box .label { color: var(--ink-2); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; }
+.ctrl-modes { width: 100%; }
+.ctrl-modes button { flex: 1 1 0; justify-content: center; }
+.ctrl-steppers { display: flex; flex-wrap: wrap; gap: 12px 18px; align-items: center; }
+.ctrl-step { display: flex; flex-direction: column; gap: 4px; }
+.ctrl-step-row { display: inline-flex; align-items: center; gap: 10px; }
+.ctrl-temp { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; min-width: 44px; text-align: center; }
+.ctrl-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.ctrl-ap-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ctrl-ap-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ctrl-log-details { border-top: 1px solid var(--rule); padding-top: 8px; margin-top: 2px; }
+.ctrl-log-details summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--action); user-select: none; }
+.ctrl-log-details ul { margin: 8px 0 0; padding-left: 16px; font-size: 12px; }
+@media (max-width: 820px) { .ctrl-grid { grid-template-columns: 1fr; } }
 .score-tile {
   background: var(--tint); border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 14px 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
