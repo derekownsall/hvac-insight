@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from hvac import config, cost
+from hvac import collector, config, cost
 from hvac.analysis import coldlimit, engine, rc_model
 from hvac.analysis.direction import effective_mode_name
 from hvac.cloud import control
@@ -224,17 +224,34 @@ def decide(conn: sqlite3.Connection, now: datetime | None = None, *, persist: bo
     cur_cool = float(sample["cool_sp"] if sample["cool_sp"] is not None else 73.0)
     indoor_f = float(sample["indoor_temp"])
     indoor_rh = float(sample["indoor_rh"]) if sample["indoor_rh"] is not None else None
-    sample_age_s = now_s - int(sample["ts"])
 
-    # Freshness guard on thermostat telemetry
-    if sample_age_s > MAX_SAMPLE_AGE_S:
+    # Freshness guard on thermostat telemetry:
+    # `sample` only inserts on state change (deduplicated via same_state), while `raw_event` records every 5-min
+    # heartbeat/poll. Check both offline_since() and the newest live/record raw_event timestamp!
+    if collector.offline_since(conn) is not None:
+        return AutopilotDecision(
+            ts=now_s, autopilot_mode=ap_mode, action="no_data", strategy="stale_data",
+            target_mode=cur_mode, target_heat_sp=cur_heat, target_cool_sp=cur_cool,
+            current_mode=cur_mode, current_heat_sp=cur_heat, current_cool_sp=cur_cool,
+            headline="Thermostat is offline — holding hands-off",
+            plain="The thermostat is currently reported offline, so Autopilot is waiting for it to reconnect.",
+            tech="Telemetry freshness guard triggered: collector.offline_since() is open.",
+            changed=False,
+        )
+    last_raw = conn.execute(
+        "SELECT MAX(received_at) FROM raw_event WHERE source IN ('live', 'record') AND received_at <= ?",
+        (now_s + 300,),
+    ).fetchone()
+    last_heard_ts = max(int(sample["ts"]), int(last_raw[0]) if last_raw and last_raw[0] is not None else 0)
+    telemetry_age_s = now_s - last_heard_ts
+    if telemetry_age_s > MAX_SAMPLE_AGE_S:
         return AutopilotDecision(
             ts=now_s, autopilot_mode=ap_mode, action="no_data", strategy="stale_data",
             target_mode=cur_mode, target_heat_sp=cur_heat, target_cool_sp=cur_cool,
             current_mode=cur_mode, current_heat_sp=cur_heat, current_cool_sp=cur_cool,
             headline="Telemetry is stale — holding hands-off",
-            plain=f"The last thermostat reading is {sample_age_s // 60} min old, so Autopilot is waiting for fresh data.",
-            tech=f"Telemetry freshness guard triggered: sample age {sample_age_s}s > {MAX_SAMPLE_AGE_S}s.",
+            plain=f"The last message from the thermostat is {telemetry_age_s // 60} min old, so Autopilot is waiting for fresh data.",
+            tech=f"Telemetry freshness guard triggered: last_heard age {telemetry_age_s}s > {MAX_SAMPLE_AGE_S}s.",
             changed=False,
         )
 

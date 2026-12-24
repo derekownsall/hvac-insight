@@ -200,12 +200,19 @@ def test_autopilot_safety_guards_off_away_vacation_and_stale(tmp_path):
     assert d3.action == "hold" and d3.strategy == "away_hold"
     c3.close()
 
-    # 4. Stale telemetry (> 15 min)
+    # 4. Stale telemetry (> 15 min since last raw_event AND sample)
     c4 = db.connect(tmp_path / "stale_sample.sqlite3")
     _seed_device(c4, now_ts=now_ts, mode=1, sample_age_s=1200)
+    with c4:
+        c4.execute("UPDATE raw_event SET received_at = ?", (now_ts - 1200,))
     _seed_weather(c4, now_ts)
     d4 = autopilot.decide(c4, now_dt)
     assert d4.action == "no_data" and d4.strategy == "stale_data"
+    # Fresh heartbeat in raw_event keeps a steady (deduplicated) sample fresh!
+    with c4:
+        c4.execute("INSERT INTO raw_event(received_at, source, payload_json) VALUES (?,?,?)", (now_ts - 120, "record", json.dumps({"heartbeat": True})))
+    d4_fresh = autopilot.decide(c4, now_dt)
+    assert d4_fresh.strategy != "stale_data"
     c4.close()
 
     # 5. Stale weather (> 2 h)
