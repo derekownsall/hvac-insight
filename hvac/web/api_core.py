@@ -13,6 +13,7 @@ import math
 import re
 import sqlite3
 import threading
+import asyncio
 import time
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -582,7 +583,9 @@ def build_report(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
             "equipment": " · ".join(eq_parts) if eq_parts else None,
             "power_source": draw["source"] if draw else None,
             "price_source": price_info["source"] if price_info else None,
-            "tau_h": rc.values.get("tau_h") if (rc is not None and rc.ok) else None,
+            "tau_h": rc.values.get("tau_h") if (
+                rc is not None and rc.ok and rc.grade != "insufficient" and not (rc.details or {}).get("physics_warning")
+            ) else None,
             "data_span": data_span,
         },
     }
@@ -772,8 +775,27 @@ def _days(request: Request, conn: sqlite3.Connection, start, end, default_days: 
     rows = []
     for stamp, rec in df.iterrows():
         d = stamp.date().isoformat()
+        day_date = stamp.date()
         e = expected.get(d)
-        rows.append({"date": d} | {k: v for k, v in rec.items()} | {"tags": tags.get(d, []), "flags": _flags(e, d, drift), "expected": e})
+        hm = float(rec.get("runtime_heat_min") or 0.0) if rec.get("runtime_heat_min") is not None and pd.notna(rec.get("runtime_heat_min")) else 0.0
+        cm = float(rec.get("runtime_cool_min") or 0.0) if rec.get("runtime_cool_min") is not None and pd.notna(rec.get("runtime_cool_min")) else 0.0
+        est_cost = None
+        if hm > 0 or cm > 0:
+            total_c = 0.0
+            any_c = False
+            if hm > 0:
+                hr = cost.per_running_hour(conn, day_date)
+                if hr and hr.get("per_hour"):
+                    total_c += (hm / 60.0) * float(hr["per_hour"])
+                    any_c = True
+            if cm > 0:
+                cr = cost.per_cooling_hour(conn, day_date)
+                if cr and cr.get("per_hour"):
+                    total_c += (cm / 60.0) * float(cr["per_hour"])
+                    any_c = True
+            if any_c:
+                est_cost = round(total_c, 2)
+        rows.append({"date": d, "est_cost": est_cost} | {k: v for k, v in rec.items()} | {"tags": tags.get(d, []), "flags": _flags(e, d, drift), "expected": e})
     return rows, tz
 
 
@@ -815,6 +837,33 @@ def export_days(request: Request, start: str | None = None, end: str | None = No
     for r in rows:
         out.append([r["date"], *[r.get(c) for c in DAY_COLUMNS], ";".join(t["tag"] for t in r["tags"] if t["state"] == "accepted")])
     return _csv(out, ["date", *DAY_COLUMNS, "tags"], "hvac-days.csv")
+
+
+@router.get("/api/export/cycles.csv")
+def export_cycles(request: Request, start: str | None = None, end: str | None = None):
+    with db_session(request) as conn:
+        t0, t1 = time_range(request, conn, start, end, 20000, until_end_of_today=True)
+        tz = get_tz(conn)
+        s0, s1 = int(t0.timestamp()), int(t1.timestamp())
+        cur = conn.execute(
+            "SELECT start_ts, end_ts, mode, aux, indoor_start, indoor_end, out_temp, setpoint, complete, defrost_suspected "
+            "FROM cycle WHERE start_ts BETWEEN ? AND ? ORDER BY start_ts",
+            (s0, s1),
+        )
+        rows = []
+        for r in cur.fetchall():
+            st = datetime.fromtimestamp(int(r["start_ts"]), timezone.utc).astimezone(tz).isoformat()
+            et = datetime.fromtimestamp(int(r["end_ts"]), timezone.utc).astimezone(tz).isoformat() if r["end_ts"] else ""
+            dur = round((int(r["end_ts"]) - int(r["start_ts"])) / 60.0, 2) if (r["end_ts"] and r["end_ts"] > r["start_ts"]) else ""
+            rows.append([
+                st, et, dur, r["mode"], int(r["aux"] or 0), r["indoor_start"], r["indoor_end"],
+                r["out_temp"], r["setpoint"], int(r["complete"] or 0), int(r["defrost_suspected"] or 0),
+            ])
+    return _csv(
+        rows,
+        ["start_local", "end_local", "duration_min", "mode", "aux", "indoor_start_f", "indoor_end_f", "outdoor_f", "setpoint_f", "complete", "defrost_suspected"],
+        "hvac-cycles.csv",
+    )
 
 
 @router.get("/api/export/samples.csv")
@@ -970,7 +1019,7 @@ def api_health(request: Request):
 
 
 @router.post("/api/analysis/run")
-def api_analysis_run(request: Request):
+def api_analysis_run(request: Request, rebuild: bool = False):
     if getattr(request.app.state, "demo", False):
         return {"job": None, "status": "done", "ok": True, "fitted": 0, "total": 0, "demo": True}
     ctx = request.app.state.ctx
@@ -983,9 +1032,9 @@ def api_analysis_run(request: Request):
         run_now = now_fn()
         if hasattr(run_now, "to_pydatetime"):
             run_now = run_now.to_pydatetime()
-        results = engine.run_nightly(c, now=run_now, should_stop=should_stop)
+        results = engine.run_nightly(c, now=run_now, rebuild=rebuild, should_stop=should_stop)
         fitted = sum(1 for r in results.values() if r.ok)
-        return {"ok": True, "fitted": fitted, "total": len(results)}
+        return {"ok": True, "fitted": fitted, "total": len(results), "rebuild": rebuild}
 
     work = jobs.run_with_connection(jobs.conn_factory_of(request), _run)
     try:
@@ -993,6 +1042,36 @@ def api_analysis_run(request: Request):
     except jobs.QueueFullError as exc:
         raise HTTPException(429, str(exc)) from None
     return jobs.respond(job)
+
+
+@router.post("/api/weather/refresh")
+async def api_weather_refresh(request: Request):
+    """Trigger an immediate Open-Meteo + NWS station refresh (demo-safe, 60s cooldown)."""
+    from hvac.weather.fetcher import WeatherFetcher
+
+    if getattr(request.app.state, "demo", False):
+        return {"ok": False, "message": "Weather refresh is disabled in demo mode."}
+    ctx = request.app.state.ctx
+    if ctx is None or ctx.http is None:
+        return {"ok": False, "message": "Weather refresh requires the live background service."}
+    lock = getattr(request.app.state, "weather_refresh_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        request.app.state.weather_refresh_lock = lock
+    now_ts = time.time()
+    last_req = getattr(request.app.state, "weather_refresh_last_ts", 0.0)
+    if now_ts - last_req < 60.0:
+        wait_s = int(60.0 - (now_ts - last_req))
+        return {"ok": False, "message": f"Weather was just refreshed. Try again in {wait_s}s."}
+    async with lock:
+        request.app.state.weather_refresh_last_ts = time.time()
+        with main_session(request) as conn:
+            fetcher = WeatherFetcher(conn, ctx.http)
+            ok_om = await fetcher._guarded("recent", fetcher.refresh_recent)
+            ok_st = await fetcher._guarded_station(fetcher.refresh_station)
+    if ok_om or ok_st:
+        return {"ok": True, "message": "Weather refreshed." + ("" if ok_st else " (Station fetch skipped/failed; Open-Meteo updated.)")}
+    return {"ok": False, "message": "Weather refresh failed. Check your internet connection or the log."}
 
 
 @router.get("/api/analysis/jobs/{job_id}")
@@ -1008,6 +1087,9 @@ def api_analysis_job(request: Request, job_id: str):
 # ---- /api/settings ---------------------------------------------------------------------------------------------------
 _NUMBER_RANGES = {
     "lat": (-90.0, 90.0), "lon": (-180.0, 180.0), "elevation_m": (-100.0, 9000.0), "floor_area_sqft": (100.0, 20000.0), "house_front_bearing": (0.0, 360.0),
+    "duct_efficiency": (0.5, 1.0),
+    "indoor_freeze_f": (35.0, 65.0), "indoor_overheat_f": (75.0, 105.0),
+    "filter_interval_run_hours": (50.0, 2000.0), "filter_interval_days": (14.0, 730.0),
     "rated_btuh_47": (1.0, 1e6), "rated_btuh_17": (1.0, 1e6), "rated_btuh_5": (1.0, 1e6),
     "rated_cooling_btuh": (1.0, 1e6), "seer2": (1.0, 60.0), "eer2": (1.0, 60.0), "hspf2": (1.0, 30.0), "cop_5f": (0.5, 10.0),
     "electricity_price": (0.001, 5.0),
@@ -1218,6 +1300,68 @@ async def post_test_alert(request: Request):
     if sent:
         return {"sent": True, "message": "Test alert sent to your configured ntfy topic. Check your phone."}
     return {"sent": False, "message": f"The ntfy server {s['ntfy_server']} did not accept the alert. Check the server address and your internet connection."}
+
+
+@router.get("/api/alerts/rules")
+def get_alert_rules(request: Request):
+    """All registered alert rules with mute state, active episode flag, cooldown, and latest firing."""
+    with db_session(request) as conn:
+        rules = alerts.rules_summary(conn)
+        topic = bool(config.get_setting(conn, "ntfy_topic"))
+        last_error = config.get_setting(conn, "ntfy_last_error") or ""
+    return {"topic_set": topic, "ntfy_last_error": last_error, "rules": rules}
+
+
+@router.put("/api/alerts/rules/{kind}")
+def put_alert_rule(request: Request, kind: str, payload: dict = Body(...)):
+    """Toggle mute state or clear an active episode for one alert rule (backed by ``alerts_muted``)."""
+    valid_kinds = set(alerts.RULES.keys()) | {"daily_digest"}
+    if kind not in valid_kinds:
+        raise HTTPException(404, f"unknown alert rule: {kind}")
+    with db_session(request) as conn:
+        if "muted" in payload:
+            want_mute = bool(payload["muted"])
+            current = alerts.muted_kinds({"alerts_muted": config.get_setting(conn, "alerts_muted")})
+            if "all" in current and not want_mute:
+                current = (valid_kinds - {kind})
+            elif want_mute:
+                current.add(kind)
+            else:
+                current.discard(kind)
+            config.set_setting(conn, "alerts_muted", ",".join(sorted(current)))
+        if payload.get("clear_active") and kind in alerts.RULES:
+            alerts._set_active(conn, kind, False)
+            config.set_setting(conn, alerts._cleared_key(kind), "")
+        summary = [r for r in alerts.rules_summary(conn) if r["kind"] == kind]
+    return {"rule": summary[0] if summary else None}
+
+
+@router.post("/api/alerts/check")
+async def post_check_alerts(request: Request):
+    """Run all alert rules on demand in a worker thread (skipped in demo mode)."""
+    ctx = request.app.state.ctx
+    if getattr(request.app.state, "demo", False):
+        return {"ok": False, "announced": 0, "message": "Alert checks are disabled in demo mode."}
+    if ctx is None:
+        return {"ok": False, "announced": 0, "message": "Alert checks require the running collector context."}
+    now_dt = now_utc(request).to_pydatetime()
+    factory = jobs.conn_factory_of(request)
+    cstatus = ctx.collector.status() if getattr(ctx, "collector", None) is not None else {}
+
+    def _compute():
+        with factory() as wconn:
+            rctx = alerts.build_context(wconn, now_dt, cstatus)
+            return rctx.settings, alerts.compute_outcomes(wconn, rctx)
+
+    settings_snap, outcomes = await asyncio.to_thread(_compute)
+    with db_session(request) as conn:
+        rctx = alerts.RuleContext(conn=conn, now=now_dt, settings=settings_snap, collector_status=cstatus)
+        announced = await alerts.evaluate(conn, rctx, ctx.http, outcomes=outcomes, send_digest=False)
+    return {
+        "ok": True,
+        "announced": len(announced),
+        "message": f"Checked {len(outcomes)} rules: {len(announced)} alert(s) triggered." if announced else f"Checked {len(outcomes)} rules: all clear.",
+    }
 
 
 register_router(router)

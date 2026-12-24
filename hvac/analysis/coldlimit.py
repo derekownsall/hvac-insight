@@ -605,6 +605,11 @@ def build_forecast(conn, now, tz: str = DEFAULT_TZ, hours: pd.DataFrame | None =
 
     now = as_utc_ts(now)
     stored = engine.latest(conn, "rc_heat")
+    if stored is not None and stored.ok and (
+        stored.grade == "insufficient" or (stored.details or {}).get("physics_warning")
+    ):
+        why = (stored.details or {}).get("physics_warning") or "model confidence is still insufficient"
+        return None, f"the heating thermal model is not reliable enough yet ({why})"
     fit = rc_model.fit_from_result(stored)
     if fit is None:
         why = "it has not run yet" if stored is None else (stored.refusal or "its result is unusable")
@@ -629,7 +634,11 @@ def build_forecast(conn, now, tz: str = DEFAULT_TZ, hours: pd.DataFrame | None =
     schedule = setpoint_from_history(hours, fh.index, current=float(row["heat_sp"]))
     ti = float(row["indoor_temp"]) - fit.params["c_off"]
     x0 = _initial_rc_state(conn, fit, now, tz, "heat", ti)
-    return forecast(fit, model, fh, x0, schedule, start=now, tz=tz), None
+    frame = forecast(fit, model, fh, x0, schedule, start=now, tz=tz)
+    floor_t = min(ti, float(fh["temp"].min())) - 1.5
+    if (frame["sim_indoor_f"] < floor_t).any():
+        return None, "the heating thermal model forecast failed a physical sanity check"
+    return frame, None
 
 
 # ---------------------------------------------------------------------------------- the keep-up outlook (alert)
@@ -714,9 +723,11 @@ def run_physical(inp) -> AnalysisResult:
     from hvac.analysis import engine
 
     stored = engine.latest(inp.conn, "rc_heat")
-    fit = rc_model.fit_from_result(stored)
+    fit = rc_model.usable_fit(stored, "heat")
     if fit is None:
-        why = "it has not run yet" if stored is None else (stored.refusal or "its result is unusable")
+        why = "it has not run yet" if stored is None else (
+            (stored.details or {}).get("physics_warning") or stored.refusal or "model confidence is still insufficient"
+        )
         return AnalysisResult.refuse(PHYSICAL, f"the heating thermal model is not available yet ({why})")
     sp = comfort_setpoint(inp.hours)
     if sp is None:
@@ -767,7 +778,7 @@ def now_summary(conn, now, tz: str = DEFAULT_TZ) -> dict:
     """The line on the Now page: tonight's low, the cold limit (physical, else empirical) and the hold time."""
     from hvac.analysis import engine
 
-    fit = rc_model.fit_from_result(engine.latest(conn, "rc_heat"))
+    fit = rc_model.usable_fit(engine.latest(conn, "rc_heat"), "heat")
     night = tonight(conn, now, tz, fit)
     limit = None
     for kind in (PHYSICAL, EMPIRICAL):
@@ -818,7 +829,7 @@ def cold_page(inp) -> dict:
     bp = stored_balance_point(conn)
     recent = inp.hours[inp.hours.index >= now - pd.Timedelta(days=TRAIN_DAYS)]
     frame, why = build_forecast(conn, now, tz, hours=recent)
-    fit = rc_model.fit_from_result(engine.latest(conn, "rc_heat"))
+    fit = rc_model.usable_fit(engine.latest(conn, "rc_heat"), "heat")
     normals = None
     try:
         normals = json.loads(config.get_setting(conn, "normals_json") or "null")

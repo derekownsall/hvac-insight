@@ -188,6 +188,70 @@
       h('p', { class: 'details' }, d.note || 'Detected from a mid-run indoor dip and recovery while estimated outdoor coil temperature is below 32 °F and the dew point. Informational only, not a fault.'));
   }
 
+  function renderFilter(j) {
+    const box = document.getElementById('eq-filter'), f = j.filter_status;
+    if (!box || !f) return;
+    box.replaceChildren();
+    const btn = h('button', { type: 'button', class: 'btn small' }, 'Log filter change today');
+    const msg = h('span', { class: 'more', role: 'status' });
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      msg.textContent = 'Saving…';
+      try {
+        const d = new Date();
+        const today = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+        const res = await fetch('/api/log', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ date: today, category: 'filter_change', title: 'Air filter replaced', details: 'Logged from Equipment tracker.' }),
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        msg.textContent = 'Logged.';
+        await main();
+      } catch (err) {
+        msg.textContent = 'Could not save: ' + err.message;
+        btn.disabled = false;
+      }
+    });
+    if (!f.tracked) {
+      box.append(
+        h('p', { class: 'details' }, 'No filter change logged yet. Log your latest change to track runtime hours (reminder at ' + num(f.interval_hours, 0) + ' h or ' + num(f.interval_days, 0) + ' days).'),
+        h('p', { class: 'form-actions' }, btn, msg),
+      );
+      return;
+    }
+    const pct = Math.max(f.pct_hours || 0, f.pct_days || 0);
+    const cls = f.due ? 'status-problem' : pct >= 80 ? 'status-caution' : 'status-ok';
+    const verdict = f.due ? 'Filter change due.' : pct >= 80 ? 'Coming up soon.' : 'On track.';
+    box.append(
+      h('p', { class: 'answer' }, span(cls, verdict), ' ', span('num', num(f.run_hours, 0)), span('unit', 'h'),
+        ' run over ' + num(f.days, 0) + ' days since last change (target ' + num(f.interval_hours, 0) + ' h / ' + num(f.interval_days, 0) + ' d).'),
+      h('div', { class: 'meter' }, h('div', { class: 'meter-bar' }, h('i', { style: 'width:' + Math.min(100, pct) + '%' }))),
+      h('p', { class: 'form-actions' }, btn, msg),
+    );
+  }
+
+  function renderThermostat(j) {
+    const sec = document.getElementById('eq-thermo-sec'), box = document.getElementById('eq-thermo');
+    const tc = j.thermostat_config;
+    if (!sec || !box) return;
+    if (!tc) { sec.hidden = true; return; }
+    sec.hidden = false;
+    box.replaceChildren();
+    for (const tip of (tc.tips || [])) {
+      box.append(h('div', { class: 'advisor advisor-caution' }, h('p', { class: 'advisor-head' }, 'Tuning tip'), h('p', { class: 'more' }, tip)));
+    }
+    if ((tc.items || []).length) {
+      box.append(h('div', { class: 'pairs' }, tc.items.map(it => h('div', {},
+        h('span', { class: 'label' }, it.label),
+        h('span', { class: 'value' }, it.value)))));
+    }
+    if ((tc.presets || []).length) {
+      const txt = tc.presets.map(p => p.name + ' (heat ' + (p.heat_sp || '–') + '° / cool ' + (p.cool_sp || '–') + '°)').join(' · ');
+      box.append(h('p', { class: 'details' }, 'Thermostat presets: ' + txt + '.'));
+    }
+  }
+
   async function main() {
     const r = await fetch('/api/equipment');
     if (r.status === 401) { location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search)); return; }
@@ -195,6 +259,8 @@
     const j = await r.json();
     document.getElementById('eq-status').replaceChildren(...status(j));
     alarms(j);
+    renderFilter(j);
+    renderThermostat(j);
     const { heat, cool } = seasons(j);
     const cooling = hasData(cool.data), heating = hasData(j) || !cooling;
     // sections are un-hidden before drawing: a chart needs a visible box to take its size from

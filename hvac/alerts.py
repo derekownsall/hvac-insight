@@ -125,8 +125,14 @@ async def send_ntfy(http, server: str, topic: str, alert: Alert, dashboard_url: 
                 return True
             log.warning("ntfy answered %s for alert %r", resp.status, alert.kind)
     except (aiohttp.ClientError, TimeoutError, OSError, UnicodeError) as exc:
-        log.warning("could not send alert %r to ntfy: %s", alert.kind, exc)
+        log.warning("could not send alert %r to ntfy: %s", alert.kind, fmt_exc(exc))
     return False
+
+
+def fmt_exc(exc: BaseException) -> str:
+    """Format an exception cleanly even when ``str(exc)`` is empty (e.g. ``TimeoutError()``)."""
+    msg = str(exc).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
 
 
 # ---- bookkeeping in the database ---------------------------------------------------------------------
@@ -150,11 +156,17 @@ def _record(conn: sqlite3.Connection, alert: Alert, ts: int, sent: bool, muted: 
         )
 
 
-def _in_cooldown(conn: sqlite3.Connection, kind: str, now_s: int, cooldown_s: int) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM alert WHERE kind = ? AND ts > ? AND ts <= ? AND (sent = 1 OR muted = 1) LIMIT 1",
-        (kind, now_s - cooldown_s, now_s),
-    ).fetchone()
+def _in_cooldown(conn: sqlite3.Connection, kind: str, now_s: int, cooldown_s: int, *, has_topic: bool = True) -> bool:
+    if has_topic:
+        row = conn.execute(
+            "SELECT 1 FROM alert WHERE kind = ? AND ts > ? AND ts <= ? AND (sent = 1 OR muted = 1) LIMIT 1",
+            (kind, now_s - cooldown_s, now_s),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT 1 FROM alert WHERE kind = ? AND ts > ? AND ts <= ? LIMIT 1",
+            (kind, now_s - cooldown_s, now_s),
+        ).fetchone()
     return row is not None
 
 
@@ -192,14 +204,15 @@ async def _send_late(conn: sqlite3.Connection, ctx: RuleContext, http, rule_kind
 
 
 def muted_kinds(settings: dict) -> set[str]:
-    return {k.strip() for k in str(settings.get("alerts_muted") or "").split(",") if k.strip()}
+    return {k.strip().lower() for k in str(settings.get("alerts_muted") or "").split(",") if k.strip()}
 
 
 async def _deliver(conn: sqlite3.Connection, ctx: RuleContext, http, alert: Alert, rule_kind: str) -> bool:
     """Send (or mute) one alert and write its row. True if the episode counts as announced."""
     now_s = int(ctx.now.timestamp())
     s = ctx.settings
-    if rule_kind in muted_kinds(s) or alert.kind in muted_kinds(s):
+    muted = muted_kinds(s)
+    if "all" in muted or rule_kind.lower() in muted or alert.kind.lower() in muted:
         _record(conn, alert, now_s, sent=False, muted=True)
         return True
     sent = await send_ntfy(http, s.get("ntfy_server", ""), s.get("ntfy_topic", ""), alert, s.get("dashboard_url", ""))
@@ -297,7 +310,7 @@ async def evaluate(
                 if late is not None:
                     announced.append(late)
             continue
-        cooling_down = _in_cooldown(conn, rule.kind, now_s, rule.cooldown_s)
+        cooling_down = _in_cooldown(conn, rule.kind, now_s, rule.cooldown_s, has_topic=bool(ctx.settings.get("ntfy_topic")))
         if active and config.get_setting(conn, _cleared_key(rule.kind)) and not cooling_down:
             _set_active(conn, rule.kind, False)   # it had cleared and is back: a new episode
             config.set_setting(conn, _cleared_key(rule.kind), "")
@@ -328,7 +341,8 @@ def morning_digest(conn: sqlite3.Connection, now: datetime) -> Alert | None:
 
     tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
     local_now = now.astimezone(tz)
-    yday = (local_now.date() - timedelta(days=1)).isoformat()
+    yday_date = local_now.date() - timedelta(days=1)
+    yday = yday_date.isoformat()
     row = conn.execute("SELECT data_json, coverage_pct FROM day WHERE date = ?", (yday,)).fetchone()
     if row is None or not row[0]:
         return None
@@ -336,24 +350,44 @@ def morning_digest(conn: sqlite3.Connection, now: datetime) -> Alert | None:
         d = json.loads(row[0])
     except ValueError:
         return None
+    cov_pct = float(row[1]) if row[1] is not None else 100.0
     heat_m = float(d.get("runtime_heat_min") or 0.0)
     cool_m = float(d.get("runtime_cool_min") or 0.0)
-    use_cool = cool_m > heat_m
-    mins = cool_m if use_cool else heat_m
-    if mins <= 0 and (row[1] or 0) < 50:
+    aux_m = float(d.get("runtime_aux_min") or 0.0)
+    if (heat_m + cool_m) <= 0 and cov_pct < 50:
         return None
-    mode_word = "cooling" if use_cool else "heating"
-    hrs, rem = divmod(int(round(mins)), 60)
-    parts = [f"Yesterday ({yday}): {hrs}h {rem:02d}m {mode_word}"]
-    rate = cost.per_cooling_hour(conn, local_now.date()) if use_cool else cost.per_running_hour(conn, local_now.date())
-    if rate and rate.get("per_hour"):
-        est_cost = (mins / 60.0) * float(rate["per_hour"])
-        parts[0] += f" (~${est_cost:.2f})"
+
+    def _fmt_hm(m: float) -> str:
+        hrs, rem = divmod(int(round(m)), 60)
+        return f"{hrs}h {rem:02d}m"
+
+    mode_bits: list[str] = []
+    est_cost = 0.0
+    has_cost = False
+    if heat_m >= 1.0 or (cool_m < 1.0):
+        mode_bits.append(f"{_fmt_hm(heat_m)} heating")
+        hr = cost.per_running_hour(conn, yday_date)
+        if hr and hr.get("per_hour"):
+            est_cost += (heat_m / 60.0) * float(hr["per_hour"])
+            has_cost = True
+    if cool_m >= 1.0:
+        mode_bits.append(f"{_fmt_hm(cool_m)} cooling")
+        cr = cost.per_cooling_hour(conn, yday_date)
+        if cr and cr.get("per_hour"):
+            est_cost += (cool_m / 60.0) * float(cr["per_hour"])
+            has_cost = True
+    if aux_m >= 1.0:
+        mode_bits.append(f"{_fmt_hm(aux_m)} backup heat")
+
+    summary = f"Yesterday ({yday}): {' + '.join(mode_bits)}"
+    if has_cost:
+        summary += f" (~${est_cost:.2f})"
     out_mean = d.get("out_mean")
     if isinstance(out_mean, (int, float)) and math.isfinite(out_mean):
-        parts[0] += f", avg {out_mean:.0f} °F out."
-    else:
-        parts[0] += "."
+        summary += f", avg {out_mean:.0f} °F out"
+    if cov_pct < 95.0:
+        summary += f" ({cov_pct:.0f}% data coverage)"
+    parts = [summary + "."]
 
     try:
         cold = coldlimit.now_summary(conn, pd.Timestamp(now), tz.key)
@@ -404,13 +438,12 @@ async def maybe_send_digest(conn: sqlite3.Connection, http, now: datetime) -> bo
     alert = morning_digest(conn, now)
     if alert is None:
         return False
-    server = config.get_setting(conn, "ntfy_server") or "https://ntfy.sh"
-    dashboard = config.get_setting(conn, "dashboard_url") or "http://localhost:8765"
-    sent = await send_ntfy(http, server, topic, alert, dashboard)
-    if sent:
+    s = {k: config.get_setting(conn, k) for k in ("ntfy_server", "ntfy_topic", "dashboard_url", "alerts_muted", "tz")}
+    ctx = RuleContext(conn=conn, now=now, settings=s, collector_status={}, samples_24h=None)
+    delivered = await _deliver(conn, ctx, http, alert, "daily_digest")
+    if delivered:
         config.set_setting(conn, "digest_last_date", today_iso)
-        _record(conn, alert, int(now.timestamp()), sent=True, muted=False)
-    return sent
+    return delivered
 
 
 # ---- building the context ----------------------------------------------------------------------------
@@ -680,13 +713,61 @@ def connection_restored(ctx: RuleContext) -> Alert | None:
                  priority=3, click_path="/health")
 
 
+def _window_with_coverage(
+    ctx: RuleContext, frame: pd.DataFrame | None, minutes: float, min_coverage: float = 0.85
+) -> pd.DataFrame | None:
+    """Like ``_window``, but tolerates brief cloud gaps as long as recorded coverage is >= ``min_coverage``."""
+    if frame is None or len(frame) == 0:
+        return None
+    end = pd.Timestamp(ctx.now)
+    start = end - pd.Timedelta(minutes=minutes)
+    prior = frame[frame.index <= start]
+    if len(prior) == 0:
+        return None
+    heard = heard_ts(ctx)
+    if heard is None or heard < end.timestamp() - FRESH_S:
+        return None
+    start_s, end_s = int(start.timestamp()), int(end.timestamp())
+    gap_rows = ctx.conn.execute(
+        "SELECT start_ts, end_ts FROM gap WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ?)",
+        (end_s, start_s),
+    ).fetchall()
+    gap_s = 0.0
+    for g in gap_rows:
+        gs = max(start_s, int(g["start_ts"]))
+        ge = end_s if g["end_ts"] is None else min(end_s, int(g["end_ts"]))
+        if ge > gs:
+            gap_s += ge - gs
+    win_s = max(1.0, float(end_s - start_s))
+    if (win_s - gap_s) / win_s < min_coverage:
+        return None
+    first = prior.iloc[[-1]].copy()
+    first.index = pd.DatetimeIndex([start], name=frame.index.name)
+    return pd.concat([first, frame[(frame.index > start) & (frame.index <= end)]])
+
+
+def _setpoint_dropped_recently(ctx: RuleContext, end: pd.Timestamp) -> bool:
+    """True when ``cool_sp`` stepped down within the last ``RECOVERY_SUPPRESS_MIN`` minutes."""
+    frame = ctx.samples_24h
+    if frame is None or len(frame) == 0 or "cool_sp" not in frame.columns:
+        return False
+    lookback = end - pd.Timedelta(minutes=RECOVERY_SUPPRESS_MIN)
+    prior = frame[frame.index <= lookback]
+    recent = frame[(frame.index > lookback) & (frame.index <= end)]
+    combined = pd.concat([prior.iloc[[-1]], recent]) if len(prior) else recent
+    sp = combined["cool_sp"].dropna()
+    if len(sp) < 2:
+        return False
+    return bool((sp.diff() < -1e-6).any())
+
+
 # ---- rule: humidity ----------------------------------------------------------------------------------
 def humidity(ctx: RuleContext) -> list[Alert]:
     for hours, test, text in (
         (HUMID_HIGH_H, lambda rh: rh > HUMID_HIGH, f"above {HUMID_HIGH:.0f}%"),
         (HUMID_LOW_H, lambda rh: rh < HUMID_LOW, f"below {HUMID_LOW:.0f}%"),
     ):
-        win = _window(ctx, _frame(ctx, hours), hours * 60)
+        win = _window_with_coverage(ctx, _frame(ctx, hours), hours * 60, min_coverage=0.85)
         if win is None:
             continue
         rh = win["indoor_rh"]
@@ -695,7 +776,7 @@ def humidity(ctx: RuleContext) -> list[Alert]:
             word = "humid" if "above" in text else "dry"
             return [Alert("humidity", f"Indoor air is too {word}",
                           f"Indoor humidity has stayed {text} for {hours} hours (now {now_rh:.0f}%).",
-                          priority=3, click_path="/")]
+                          priority=3, click_path="/humidity")]
     return []
 
 
@@ -837,12 +918,19 @@ def wont_keep_up(ctx: RuleContext) -> list[Alert]:
     while; a forecast without a shortfall ends the episode."""
     from zoneinfo import ZoneInfo
 
-    from hvac.analysis import coldlimit
+    from hvac.analysis import coldlimit, engine
+    from hvac.analysis.direction import effective_mode_name
 
     tz = ctx.settings.get("tz") or "America/New_York"
     heard = heard_ts(ctx)
     outlook = None
     if heard is not None and heard >= int(ctx.now.timestamp()) - FRESH_S:
+        row = ctx.conn.execute(
+            "SELECT mode, action_source FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1",
+            (int(ctx.now.timestamp()),),
+        ).fetchone()
+        if row is not None and effective_mode_name(row["mode"], row["action_source"]) in ("cool", "off", "auto"):
+            return []
         outlook = coldlimit.outlook_cached(ctx.conn, ctx.now, tz)
     if outlook is None:
         if _is_active(ctx.conn, "wont_keep_up"):
@@ -851,6 +939,11 @@ def wont_keep_up(ctx: RuleContext) -> list[Alert]:
     deficit = float(outlook.get("max_deficit_f") or 0.0)
     if deficit <= coldlimit.DEFICIT_ALERT_F:
         return []
+    # Cross-check against empirical cold limit when available: do not panic if forecast is >10 F warmer than empirical limit
+    emp = engine.latest(ctx.conn, coldlimit.EMPIRICAL)
+    if emp is not None and emp.ok and emp.values.get("limit_f") is not None:
+        if float(outlook.get("to_f", -999.0)) > float(emp.values["limit_f"]) + 10.0:
+            return []
     when = pd.Timestamp(outlook["when"]).tz_convert(_zone(ctx))
     return [Alert(
         "wont_keep_up", "Heat may not keep up",
@@ -879,6 +972,8 @@ def falling_behind_cool(ctx: RuleContext) -> list[Alert]:
     if not bool((cooling & over).all()):
         return []
     end = pd.Timestamp(ctx.now)
+    if _setpoint_dropped_recently(ctx, end):
+        return []
     t = np.append((win.index - win.index[0]).total_seconds().to_numpy() / 3600.0, (end - win.index[0]).total_seconds() / 3600.0)
     y = np.append(win["indoor_temp"].to_numpy(dtype="float64"), win["indoor_temp"].iloc[-1])
     slope = float(np.polyfit(t, y, 1)[0])  # degF per hour over the window
@@ -1223,16 +1318,26 @@ def analysis_stale(ctx: RuleContext) -> list[Alert]:
 
     raw_last = str(config.get_setting(ctx.conn, "last_analysis_run") or "").strip()
     last_at: int | None = None
+    last_err: str | None = None
     if raw_last:
         if raw_last.isdigit():
             last_at = int(raw_last)
         else:
             try:
                 parsed = json.loads(raw_last)
-                if isinstance(parsed, dict) and parsed.get("at") is not None:
-                    last_at = int(parsed["at"])
+                if isinstance(parsed, dict):
+                    if parsed.get("at") is not None:
+                        last_at = int(parsed["at"])
+                    if parsed.get("error"):
+                        last_err = str(parsed["error"]).strip()
             except (ValueError, TypeError):
                 pass
+    if last_err:
+        return [Alert(
+            "analysis_stale", "Nightly analysis failed",
+            f"The latest nightly analysis reported an error: {last_err[:180]}. Check the Health page.",
+            priority=3, click_path="/health",
+        )]
     if last_at is None:
         mf = ctx.conn.execute("SELECT MAX(created_at) FROM model_fit WHERE created_at <= ?", (limit,)).fetchone()
         if mf is not None and mf[0] is not None:
@@ -1250,3 +1355,164 @@ def analysis_stale(ctx: RuleContext) -> list[Alert]:
 
 register_rule("weather_stale", weather_stale, cooldown_s=6 * 3600)
 register_rule("analysis_stale", analysis_stale, cooldown_s=24 * 3600)
+
+
+# ---- rule: indoor freeze / overheat safety guardrail -------------------------------------------------
+_TAGS["indoor_extreme"] = "rotating_light,thermometer"
+_TAGS["filter_due"] = "wrench"
+
+
+def _setting_float(settings: dict, key: str, default: float) -> float:
+    try:
+        v = float(settings.get(key) or "")
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def indoor_extreme(ctx: RuleContext) -> list[Alert]:
+    """Safety guardrail regardless of thermostat mode: indoor temp stays <= indoor_freeze_f or >= indoor_overheat_f
+    across at least 2 consecutive recent readings (or >= 10 min) so a single sensor glitch cannot trigger it."""
+    heard = heard_ts(ctx)
+    now_s = int(ctx.now.timestamp())
+    if heard is None or heard < now_s - FRESH_S:
+        return []
+    frame = ctx.samples_24h
+    if frame is None or len(frame) == 0 or "indoor_temp" not in frame.columns:
+        return []
+    end = pd.Timestamp(ctx.now)
+    recent = frame[(frame.index >= end - pd.Timedelta(minutes=30)) & (frame.index <= end)]["indoor_temp"].dropna()
+    if len(recent) < 2:
+        return []
+    tail = recent.iloc[-2:]
+    freeze_f = _setting_float(ctx.settings, "indoor_freeze_f", 52.0)
+    overheat_f = _setting_float(ctx.settings, "indoor_overheat_f", 88.0)
+    if bool((tail <= freeze_f).all()):
+        cur = float(tail.iloc[-1])
+        return [Alert(
+            "indoor_extreme", "Indoor temperature dangerously low",
+            f"Indoor temperature has stayed at or below {freeze_f:.0f} °F (now {cur:.1f} °F). Check heat, power, and pipes.",
+            priority=5, click_path="/",
+        )]
+    if bool((tail >= overheat_f).all()):
+        cur = float(tail.iloc[-1])
+        return [Alert(
+            "indoor_extreme", "Indoor temperature dangerously high",
+            f"Indoor temperature has stayed at or above {overheat_f:.0f} °F (now {cur:.1f} °F). Check cooling and ventilation.",
+            priority=5, click_path="/",
+        )]
+    return []
+
+
+def filter_status(conn: sqlite3.Connection, now: datetime) -> dict:
+    """Cumulative heating + cooling runtime hours and days since the most recent ``filter_change`` log entry."""
+    interval_h = config.get_float(conn, "filter_interval_run_hours") or 350.0
+    interval_d = config.get_float(conn, "filter_interval_days") or 90.0
+    row = conn.execute(
+        "SELECT id, date, title FROM log_entry WHERE category = 'filter_change' ORDER BY date DESC, id DESC LIMIT 1"
+    ).fetchone()
+    if row is None or not row["date"]:
+        return {
+            "tracked": False, "last_date": None, "last_title": None,
+            "run_hours": 0.0, "days": 0.0,
+            "interval_hours": interval_h, "interval_days": interval_d,
+            "pct_hours": 0.0, "pct_days": 0.0, "due": False,
+        }
+    tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
+    try:
+        last_dt = datetime.fromisoformat(str(row["date"])[:10]).replace(tzinfo=tz)
+        last_ts = int(last_dt.timestamp())
+    except ValueError:
+        return {
+            "tracked": False, "last_date": None, "last_title": None,
+            "run_hours": 0.0, "days": 0.0,
+            "interval_hours": interval_h, "interval_days": interval_d,
+            "pct_hours": 0.0, "pct_days": 0.0, "due": False,
+        }
+    now_s = int(now.timestamp())
+    days = max(0.0, (now_s - last_ts) / 86400.0)
+    cyc = conn.execute(
+        "SELECT COALESCE(SUM(CASE WHEN end_ts IS NOT NULL AND end_ts > start_ts THEN end_ts - start_ts ELSE 0 END), 0) "
+        "FROM cycle WHERE start_ts >= ? AND start_ts <= ?",
+        (last_ts, now_s),
+    ).fetchone()
+    run_h = float(cyc[0] or 0.0) / 3600.0
+    pct_h = min(100.0, round(100.0 * run_h / max(1.0, interval_h), 1))
+    pct_d = min(100.0, round(100.0 * days / max(1.0, interval_d), 1))
+    due = (run_h >= interval_h) or (days >= interval_d)
+    return {
+        "tracked": True, "last_date": str(row["date"])[:10], "last_title": row["title"] or "Filter change",
+        "run_hours": round(run_h, 1), "days": round(days, 1),
+        "interval_hours": interval_h, "interval_days": interval_d,
+        "pct_hours": pct_h, "pct_days": pct_d, "due": due,
+    }
+
+
+def filter_due(ctx: RuleContext) -> list[Alert]:
+    """Daytime reminder when runtime hours or days since the last logged filter change exceed the configured interval."""
+    local_now = ctx.now.astimezone(_zone(ctx))
+    if not (9 <= local_now.hour < 20):
+        return []
+    st = filter_status(ctx.conn, ctx.now)
+    if not st["tracked"] or not st["due"]:
+        return []
+    return [Alert(
+        "filter_due", "Air filter change due",
+        f"The system has run {st['run_hours']:.0f} h over {st['days']:.0f} days since the last logged filter change "
+        f"(interval: {st['interval_hours']:.0f} h or {st['interval_days']:.0f} days). Log the change on Equipment when done.",
+        priority=2, click_path="/equipment",
+    )]
+
+
+register_rule("indoor_extreme", indoor_extreme, cooldown_s=3 * 3600)
+register_rule("filter_due", filter_due, cooldown_s=7 * 86400)
+
+
+RULE_META: dict[str, tuple[str, str]] = {
+    "falling_behind": ("Heating falling behind", "Heat ran 45+ min straight while indoor temp stayed >=2 °F below setpoint and not rising."),
+    "falling_behind_cool": ("Cooling falling behind", "Cooling ran 45+ min straight while indoor temp stayed >=2 °F above setpoint and not dropping."),
+    "wont_keep_up": ("Cold-weather forecast shortfall", "24 h thermal forecast predicts indoor temp dropping >2 °F below heating setpoint."),
+    "wont_keep_up_cool": ("Hot-weather forecast shortfall", "24 h thermal forecast predicts indoor temp rising >2 °F above cooling setpoint."),
+    "indoor_extreme": ("Freeze / overheat safety", "Indoor temperature reaches dangerous freeze or overheat thresholds regardless of mode."),
+    "connection_down": ("Thermostat connection down", "No thermostat readings for 30+ min (or cloud sign-in rejected), with all-clear when restored."),
+    "humidity": ("Indoor humidity extremes", "Indoor humidity stays above 60% for 24 h or below 25% for 48 h."),
+    "unusual_day": ("Unusually high daily runtime", "Yesterday's runtime exceeded the expected weather-normalized range."),
+    "equipment_trend": ("Equipment performance drop", "Weekly check for sustained drops in delivered capacity or setback recovery speed."),
+    "backup_heat_mild": ("Backup heat in mild weather", "Auxiliary/strip heat ran >=30 min/day at >=40 °F outside on 3+ days in a week."),
+    "short_cycling": ("Frequent short cycles", "High share of brief compressor cycles across multiple days."),
+    "standby_rise": ("Standby power rise", "Idle electrical draw rose noticeably above its baseline (requires power monitor)."),
+    "filter_due": ("Air filter change due", "Runtime hours or days since your last logged filter change reached the reminder interval."),
+    "weather_stale": ("Weather feed stale", "No new weather observations stored for 6+ hours."),
+    "analysis_stale": ("Nightly analysis stale / failed", "Nightly analysis has not run for 36+ hours or reported an error."),
+    "daily_digest": ("Morning summary digest", "Daily morning summary of yesterday's runtime, estimated cost, and tonight's low."),
+}
+
+
+def rules_summary(conn: sqlite3.Connection) -> list[dict]:
+    """Metadata, mute state, active episode flag, and latest firing for every alert rule (including daily_digest)."""
+    muted = muted_kinds({"alerts_muted": config.get_setting(conn, "alerts_muted")})
+    all_muted = "all" in muted
+    kinds = list(RULES.keys()) + ["daily_digest"]
+    last_rows = {
+        r["kind"]: {"ts": int(r["ts"]) * 1000, "state": "muted" if r["muted"] else "sent" if r["sent"] else "not_sent"}
+        for r in conn.execute(
+            "SELECT a.kind, a.ts, a.sent, a.muted FROM alert a "
+            "INNER JOIN (SELECT kind, MAX(id) AS max_id FROM alert GROUP BY kind) m ON a.id = m.max_id"
+        ).fetchall()
+    }
+    out: list[dict] = []
+    for k in kinds:
+        label, desc = RULE_META.get(k, (k.replace("_", " ").title(), ""))
+        cd = RULES[k].cooldown_s if k in RULES else 86400
+        last = last_rows.get(k)
+        out.append({
+            "kind": k,
+            "label": label,
+            "description": desc,
+            "cooldown_h": round(cd / 3600.0, 1),
+            "muted": all_muted or (k in muted),
+            "active": _is_active(conn, k) if k in RULES else False,
+            "last_ts": last["ts"] if last else None,
+            "last_state": last["state"] if last else None,
+        })
+    return out

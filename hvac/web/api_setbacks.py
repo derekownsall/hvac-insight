@@ -90,11 +90,28 @@ def _mode_block(conn: sqlite3.Connection, mode: str) -> dict:
 
 
 def _preset_names(conn: sqlite3.Connection) -> dict[str, str]:
-    """{preset number: name} for connections that have names (Home Assistant); others stay numbers."""
+    """{preset number: name} from Home Assistant ``ha_preset_names`` or SmartHVAC ``last_config_json.presets``."""
+    out: dict[str, str] = {}
     try:
-        return dict(json.loads(config.get_setting(conn, PRESET_NAMES_KEY) or "{}"))
+        raw_cfg = config.get_setting(conn, "last_config_json")
+        if raw_cfg:
+            top = json.loads(raw_cfg)
+            pr = top.get("presets") if isinstance(top, dict) else None
+            if isinstance(pr, str):
+                pr = json.loads(pr)
+            if isinstance(pr, list):
+                for p in pr:
+                    if isinstance(p, dict) and p.get("id") is not None and p.get("title"):
+                        out[str(p["id"])] = str(p["title"])
     except (ValueError, TypeError):
-        return {}
+        pass
+    try:
+        ha = json.loads(config.get_setting(conn, PRESET_NAMES_KEY) or "{}")
+        if isinstance(ha, dict):
+            out.update({str(k): str(v) for k, v in ha.items()})
+    except (ValueError, TypeError):
+        pass
+    return out
 
 
 def build_setbacks(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:

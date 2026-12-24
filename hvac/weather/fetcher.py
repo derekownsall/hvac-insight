@@ -189,10 +189,13 @@ class WeatherJobs:
             return None
         if raw:
             return station.clean_station(raw)
+        if self.now_fn() < getattr(self, "_station_discover_retry_at", 0.0):
+            return None
         lat, lon = await self._location()
         found = await station.discover_station(self.http, *weather_point(lat, lon))
         if found is None:
-            config.set_setting(self.conn, "nws_station", "off")
+            # Never auto-persist "off" on transient discovery failure; back off in memory for 6 hours
+            self._station_discover_retry_at = self.now_fn() + 6 * 3600
             return None
         sid, name = found
         config.set_setting(self.conn, "nws_station", sid)
@@ -242,7 +245,8 @@ class WeatherJobs:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.warning("weather station fetch failed: %s", scrub_location_text(exc))
+            msg = scrub_location_text(exc).strip()
+            log.warning("weather station fetch failed: %s", f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__)
             try:
                 config.set_setting(self.conn, STATION_ERROR_KEY, f"{type(exc).__name__}")
             except Exception:
@@ -275,7 +279,8 @@ class WeatherJobs:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # network and parse problems must not stop the loop
-            log.warning("weather job %s failed: %s", name, scrub_location_text(exc))
+            msg = scrub_location_text(exc).strip()
+            log.warning("weather job %s failed: %s", name, f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__)
             wait = _retry_after(exc, self.now_fn())
             if wait is not None:
                 self._hold[service] = self.now_fn() + wait
@@ -318,11 +323,9 @@ class WeatherJobs:
                     backfilled = self._backfill_range() is None
             await self._guarded("recent", self.refresh_recent)
             if config.get_setting(self.conn, "nws_station").lower() != "off":
+                last_st = self.conn.execute("SELECT MAX(ts) FROM weather WHERE source = 'station'").fetchone()[0]
                 if not station_backfilled:
-                    has_station = self.conn.execute("SELECT 1 FROM weather WHERE source = 'station' LIMIT 1").fetchone()
-                    if has_station is not None:
-                        station_backfilled = True
-                    else:
+                    if last_st is None:
                         first = self.conn.execute("SELECT MIN(ts) FROM sample").fetchone()[0]
                         if first is not None:
                             s_start = datetime.fromtimestamp(first, self._tz()).date()
@@ -331,6 +334,15 @@ class WeatherJobs:
                             )
                         else:
                             station_backfilled = True
+                    else:
+                        station_backfilled = True
+                elif last_st is not None and (self.now_fn() - int(last_st)) > 36 * 3600:
+                    # Catch up missed NWS station days after a multi-day outage (bounded to last 30 days)
+                    gap_start = max(
+                        datetime.fromtimestamp(int(last_st), self._tz()).date(),
+                        self._today() - timedelta(days=30),
+                    )
+                    await self._guarded_station(lambda: self.backfill_station(gap_start, self._today()))
                 await self._guarded_station(self.refresh_station)
             if self.now_fn() >= next_archive and not self._held("archive"):
                 window = self._archive_window()

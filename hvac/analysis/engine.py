@@ -542,6 +542,8 @@ def _run_nightly_locked(
                 conn.execute("DELETE FROM setting WHERE key = ?", (STALE_KINDS_KEY,))
     info["input_errors"] = sorted(set(info["input_errors"]))
     _record_run(conn, info)
+    with conn:
+        conn.execute("DELETE FROM setting WHERE key IN ('cold_outlook', 'hot_outlook')")
     if not stopping():
         _set_flag(conn, UNFINISHED_KEY, False)
         if rebuild_pending and info["error"] is None:

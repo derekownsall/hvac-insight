@@ -455,7 +455,25 @@ async def run_all(with_web: bool = True, install_signals: bool = True) -> int:
         return 1
     (folder / STOP_FILE).unlink(missing_ok=True)
     stop = asyncio.Event()
-    previous = _install_signal_handlers(asyncio.get_running_loop(), stop) if install_signals else []
+    loop = asyncio.get_running_loop()
+    _orig_exc_handler = loop.get_exception_handler()
+
+    def _loop_exc_handler(lp, context):
+        exc = context.get("exception")
+        if (
+            isinstance(exc, ConnectionResetError)
+            and getattr(exc, "winerror", None) == 10054
+            and "_ProactorBasePipeTransport" in str(context.get("handle") or context.get("message") or "")
+        ):
+            log.debug("suppressed benign Windows Proactor socket reset (WinError 10054)")
+            return
+        if _orig_exc_handler is not None:
+            _orig_exc_handler(lp, context)
+        else:
+            lp.default_exception_handler(context)
+
+    loop.set_exception_handler(_loop_exc_handler)
+    previous = _install_signal_handlers(loop, stop) if install_signals else []
     collector_conn = db.connect()
     try:
         _upgrade_stored_figures(collector_conn)

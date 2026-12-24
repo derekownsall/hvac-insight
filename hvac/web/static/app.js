@@ -688,8 +688,16 @@
         ],
       }, true);
       const cols = [
-        ['Date', d => d.date + ' ' + new Date(d.date + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' })],
+        ['Date', d => h('a', { href: '/timeline?date=' + encodeURIComponent(d.date) }, d.date + ' ' + new Date(d.date + 'T12:00:00Z').toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' }))],
         ['Heat run', d => duration(d.runtime_heat_min)], ['Cool run', d => duration(d.runtime_cool_min)],
+        ['Est. cost', d => d.est_cost == null ? '–' : '$' + d.est_cost.toFixed(2)],
+        ['vs Expected', d => {
+          if (!d.expected || d.expected.expected == null) return '–';
+          const act = d.expected.mode === 'cool' ? d.runtime_cool_min : d.runtime_heat_min;
+          if (act == null) return '–';
+          const diff = Math.round(act - d.expected.expected);
+          return (diff >= 0 ? '+' : '') + diff + ' min';
+        }],
         ['Duty', d => d.duty_heat == null ? '–' : num(d.duty_heat * 100, 0) + '%'],
         ['Cycles', d => d.cycles == null ? '–' : d.cycles], ['Indoor °F', d => num(d.indoor_mean)], ['Outside °F', d => num(d.out_mean)],
         ['ΔT °F', d => num(d.dT)], ['Sun kWh/m²', d => num(d.sun_kwh, 2)], ['Coverage', d => d.coverage_pct == null ? '–' : num(d.coverage_pct, 0) + '%'],
@@ -867,30 +875,56 @@
       text('h-weather', wn.join(' '));
     }
 
+    const wxBtn = document.getElementById('h-refresh-weather');
+    const wxStatus = document.getElementById('h-weather-status');
+    if (wxBtn && !wxBtn.dataset.wired) {
+      wxBtn.dataset.wired = '1';
+      wxBtn.addEventListener('click', async () => {
+        wxBtn.disabled = true;
+        if (wxStatus) wxStatus.textContent = 'Refreshing weather…';
+        try {
+          const res = await sendJson('POST', '/api/weather/refresh', {});
+          if (wxStatus) wxStatus.textContent = res.message || 'Done.';
+          if (res.ok) await pageHealth();
+        } catch (err) {
+          if (wxStatus) wxStatus.textContent = 'Could not refresh: ' + err.message;
+        }
+        wxBtn.disabled = false;
+      });
+    }
+
     const runBtn = document.getElementById('h-run-analysis');
+    const rebBtn = document.getElementById('h-rebuild-analysis');
     const runStatus = document.getElementById('h-run-status');
+    async function triggerRun(rebuild) {
+      if (runBtn) runBtn.disabled = true;
+      if (rebBtn) rebBtn.disabled = true;
+      if (runStatus) runStatus.textContent = rebuild ? 'Rebuilding derived tables & running analyses…' : 'Running analyses…';
+      try {
+        let res = await api('/api/analysis/run' + (rebuild ? '?rebuild=true' : ''), { method: 'POST' });
+        while (res.status === 'running' && res.job) {
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          res = await api('/api/analysis/jobs/' + encodeURIComponent(res.job));
+        }
+        if (res.status === 'failed' || res.failed) {
+          if (runStatus) runStatus.textContent = 'Failed: ' + (res.message || 'see the log') + '.';
+        } else {
+          if (runStatus) runStatus.textContent = res.demo ? 'Skipped on example data.' : 'Done (' + (res.fitted || 0) + ' of ' + (res.total || 0) + ' fitted).';
+          if (!res.demo) await pageHealth();
+        }
+      } catch (err) {
+        if (runStatus) runStatus.textContent = 'Could not run analyses: ' + err.message + '.';
+      }
+      if (runBtn) runBtn.disabled = false;
+      if (rebBtn) rebBtn.disabled = false;
+    }
     if (runBtn && !runBtn.dataset.wired) {
       runBtn.dataset.wired = '1';
-      runBtn.addEventListener('click', async () => {
-        runBtn.disabled = true;
-        if (runStatus) runStatus.textContent = 'Running analyses…';
-        try {
-          let res = await api('/api/analysis/run', { method: 'POST' });
-          while (res.status === 'running' && res.job) {
-            await new Promise(resolve => setTimeout(resolve, 1500));
-            res = await api('/api/analysis/jobs/' + encodeURIComponent(res.job));
-          }
-          if (res.status === 'failed' || res.failed) {
-            if (runStatus) runStatus.textContent = 'Failed: ' + (res.message || 'see the log') + '.';
-          } else {
-            if (runStatus) runStatus.textContent = res.demo ? 'Skipped on example data.' : 'Done (' + (res.fitted || 0) + ' of ' + (res.total || 0) + ' fitted).';
-            if (!res.demo) await pageHealth();
-          }
-        } catch (err) {
-          if (runStatus) runStatus.textContent = 'Could not run analyses: ' + err.message + '.';
-        }
-        runBtn.disabled = false;
-      });
+      runBtn.addEventListener('click', () => triggerRun(false));
+    }
+    if (rebBtn && !rebBtn.dataset.wired) {
+      rebBtn.dataset.wired = '1';
+      rebBtn.addEventListener('click', () => triggerRun(true));
     }
   }
 
@@ -916,13 +950,18 @@
       ['rated_btuh_47', 'Rated heat output at 47 °F (BTU/h)', { decimal: true }, 'From the heat pump data sheet (or look up on Your heat pump).'],
       ['rated_btuh_17', 'Rated heat output at 17 °F (BTU/h)', { decimal: true }, ''],
       ['rated_btuh_5', 'Rated heat output at 5 °F (BTU/h)', { decimal: true }, ''],
+      ['duct_efficiency', 'Duct delivery efficiency (0.50–1.00)', { decimal: true }, 'Share of rated heat-pump output reaching living spaces (default 0.85; lower for unconditioned crawlspace/underbelly ducts).'],
     ]],
     ['Phone Alerts & Monitoring', [
       ['ntfy_server', 'ntfy server', { text: true }, 'Where phone alerts are sent.'],
       ['ntfy_topic', 'ntfy topic', { secret: 'ntfy_topic_set', clearKey: 'clear_ntfy_topic' }, 'Letters, digits, - and _. Anyone who knows the topic can read the alerts.'],
       ['digest_hour', 'Daily summary hour (0-23 or off)', { text: true }, 'Local hour for the daily morning ntfy summary (default 7 = 7 AM; "off" disables it).'],
       ['dashboard_url', 'Dashboard address in alerts', { text: true }, 'The link a phone alert opens.'],
-      ['alerts_muted', 'Muted alerts', { text: true }, 'Comma-separated alert names.'],
+      ['indoor_freeze_f', 'Freeze safety alert (°F)', { decimal: true }, 'High-priority alert if indoor temp stays at or below this temperature (default 52 °F).'],
+      ['indoor_overheat_f', 'Overheat safety alert (°F)', { decimal: true }, 'High-priority alert if indoor temp stays at or above this temperature (default 88 °F).'],
+      ['filter_interval_run_hours', 'Filter reminder (run hours)', { decimal: true }, 'Remind to change air filter after this many heating + cooling hours (default 350 h).'],
+      ['filter_interval_days', 'Filter reminder (max days)', { decimal: true }, 'Maximum calendar days between filter reminders (default 90 d).'],
+      ['alerts_muted', 'Muted alerts', { text: true }, 'Managed automatically by the Alert Center toggles below (or enter comma-separated names).'],
       ['heartbeat_url', 'Heartbeat / dead-man URL', { text: true }, 'Optional healthcheck webhook URL pinged periodically while the collector is healthy.'],
     ]],
     ['Network & Advanced', [
@@ -996,6 +1035,7 @@
       } catch (err) { text('settings-msg', 'Not saved: ' + err.message); }
     });
     await showAlerts();
+    await showAlertRules();
     document.getElementById('alert-test').addEventListener('click', async () => {
       text('alert-msg', 'Sending...');
       try {
@@ -1004,15 +1044,83 @@
       } catch (err) { text('alert-msg', 'Could not send: ' + err.message); }
       await showAlerts();
     });
+    const chkBtn = document.getElementById('alert-check');
+    if (chkBtn) chkBtn.addEventListener('click', async () => {
+      text('alert-msg', 'Checking alert rules...');
+      try {
+        const r = await sendJson('POST', '/api/alerts/check', {});
+        text('alert-msg', r.message);
+      } catch (err) { text('alert-msg', 'Check failed: ' + err.message); }
+      await Promise.all([showAlerts(), showAlertRules()]);
+    });
+    const flt = document.getElementById('alert-filter');
+    if (flt) flt.addEventListener('change', () => renderAlertHistory());
   }
 
+  let _cachedAlerts = [];
   async function showAlerts() {
     const j = await api('/api/alerts');
+    _cachedAlerts = j.alerts || [];
+    const flt = document.getElementById('alert-filter');
+    if (flt) {
+      const prev = flt.value;
+      const kinds = Array.from(new Set(_cachedAlerts.map(a => a.kind))).sort();
+      flt.replaceChildren(h('option', { value: '' }, 'All alerts (' + _cachedAlerts.length + ')'),
+        ...kinds.map(k => h('option', { value: k }, k)));
+      if (kinds.includes(prev)) flt.value = prev;
+    }
+    renderAlertHistory();
+  }
+
+  function renderAlertHistory() {
     const list = document.getElementById('alert-list');
+    const flt = document.getElementById('alert-filter');
+    const want = flt ? flt.value : '';
+    const rows = want ? _cachedAlerts.filter(a => a.kind === want) : _cachedAlerts;
     const labels = { sent: 'sent', muted: 'muted, not sent', not_sent: 'not sent' };
-    list.replaceChildren(...(j.alerts.length
-      ? j.alerts.map(a => h('li', {}, stamp(a.ts) + ': ' + a.message + ' (' + labels[a.state] + ')'))
+    list.replaceChildren(...(rows.length
+      ? rows.map(a => h('li', {}, stamp(a.ts) + ': ' + a.message + ' (' + labels[a.state] + ')'))
       : [h('li', {}, 'No alerts yet.')]));
+  }
+
+  async function showAlertRules() {
+    const box = document.getElementById('alert-rules');
+    if (!box) return;
+    const j = await api('/api/alerts/rules');
+    const cards = (j.rules || []).map(r => {
+      const badge = r.muted
+        ? h('span', { class: 'grade' }, 'Muted')
+        : r.active
+          ? h('span', { class: 'grade grade-D' }, 'Active')
+          : h('span', { class: 'grade grade-A' }, 'OK');
+      const toggle = h('button', { type: 'button', class: 'btn small' }, r.muted ? 'Unmute' : 'Mute');
+      toggle.addEventListener('click', async () => {
+        toggle.disabled = true;
+        try {
+          await sendJson('PUT', '/api/alerts/rules/' + encodeURIComponent(r.kind), { muted: !r.muted });
+          await showAlertRules();
+        } catch (err) { text('alert-msg', 'Could not update rule: ' + err.message); toggle.disabled = false; }
+      });
+      const actions = [toggle];
+      if (r.active) {
+        const clr = h('button', { type: 'button', class: 'btn small' }, 'Clear');
+        clr.addEventListener('click', async () => {
+          clr.disabled = true;
+          try {
+            await sendJson('PUT', '/api/alerts/rules/' + encodeURIComponent(r.kind), { clear_active: true });
+            await showAlertRules();
+          } catch (err) { text('alert-msg', 'Could not clear episode: ' + err.message); clr.disabled = false; }
+        });
+        actions.push(clr);
+      }
+      const meta = 'Cooldown ' + (r.cooldown_h >= 24 ? Math.round(r.cooldown_h / 24) + 'd' : r.cooldown_h + 'h')
+        + (r.last_ts ? ' · Last: ' + stamp(r.last_ts) : ' · Never triggered');
+      return h('div', { class: 'rule-card' },
+        h('div', { class: 'rule-head' }, h('strong', {}, r.label), badge),
+        h('p', { class: 'more' }, r.description),
+        h('div', { class: 'rule-foot' }, h('span', { class: 'hint' }, meta), h('div', { class: 'rule-acts' }, ...actions)));
+    });
+    box.replaceChildren(...cards);
   }
 
   // ---- House performance ---------------------------------------------------------------------------

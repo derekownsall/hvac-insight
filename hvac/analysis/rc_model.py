@@ -657,6 +657,7 @@ class RCFit:
     model_form: str = "none"        # term added to the statistical covariance: "quantisation" | "fallback" | "none"
     quant_shift: np.ndarray | None = None  # the quantisation-sensitivity refit minus this fit (PARAM_NAMES order)
     w_ref: float | None = None      # outdoor moisture (g/kg) q_w is measured from; None: no moisture term
+    run_lag: int = 0                # heat-delivery / sensor lag in 5-min steps (0 or 1), applied before segmentation
 
     def theta(self) -> np.ndarray:
         return np.array([self.params[n] for n in PARAM_NAMES])
@@ -983,9 +984,33 @@ def _concat_blocks(x: RCInputs, blocks: list[tuple[int, int]]) -> RCInputs:
                     steps, x.mode, joined["setpoint"], out_w=joined.get("out_w"), delta_t=x.delta_t)
 
 
+def _shift_run(x: RCInputs, lag: int) -> RCInputs:
+    """Shift ``x.run`` forward by ``lag`` 5-min steps on the full grid *before* segmentation so gaps remain NaN
+    and no runtime ever leaks across a segment boundary."""
+    if lag <= 0:
+        return x
+    run = np.full_like(x.run, np.nan, dtype="float64")
+    if len(x.run) > lag:
+        run[lag:] = x.run[:-lag]
+    return RCInputs(
+        x.index, x.to, x.wind, x.sun, run, x.period, x.y,
+        x.steps, x.mode, x.setpoint, out_w=x.out_w, delta_t=x.delta_t,
+    )
+
+
+def _obs_split(x: RCInputs, frac: float = 1.0 - HOLDOUT_FRACTION) -> int:
+    """Grid index that puts ``frac`` of valid indoor observations in train and the rest in hold-out,
+    avoiding empty train splits when early days have no indoor temperature readings."""
+    prep = _prepare(x)
+    obs = prep.gidx[np.isfinite(prep.y)]
+    if len(obs) >= 20:
+        return int(obs[int(len(obs) * frac)])
+    return int(len(x) * frac)
+
+
 # ---------------------------------------------------------------------------------- filtering outputs
 def _filtered(fitres: RCFit, x: RCInputs):
-    prep = _prepare(x)
+    prep = _prepare(_shift_run(x, fitres.run_lag))
     prep.w_ref = fitres.w_ref
     return prep, _filter_run(fitres.theta(), fitres.structure, prep)
 
@@ -1050,7 +1075,17 @@ def fit_from_result(result: AnalysisResult | None, mode: str = "heat") -> RCFit 
         structure=result.details["structure"], params=params, cov=cov, loglik=nan, bic=nan, n_obs=int(result.n),
         holdout_rmse_1step=nan, holdout_rmse_24h=nan, tau_h=float(tau) if tau is not None else nan, converged=True, mode=mode,
         w_ref=result.details.get("w_ref_gkg"),
+        run_lag=int(result.details.get("run_lag") or 0),
     )
+
+
+def usable_fit(result: AnalysisResult | None, mode: str = "heat") -> RCFit | None:
+    """Like ``fit_from_result``, but rejects ``insufficient`` fits or fits flagged with a physics warning."""
+    if result is None or not result.ok or result.grade == "insufficient":
+        return None
+    if (result.details or {}).get("physics_warning"):
+        return None
+    return fit_from_result(result, mode)
 
 
 def _stored_cov(raw) -> np.ndarray | None:
@@ -1257,15 +1292,61 @@ def _runtime_metrics(fit_: RCFit, x: RCInputs, prep: _Prep, filt: np.ndarray, bl
 DEFAULT_DEADBAND = 0.5
 
 
+def _delivery_valid(f: RCFit, x: RCInputs) -> bool:
+    """True when fitted heat/cool delivery stays the right physical sign across observed running temperatures."""
+    run_mask = np.isfinite(x.to) & np.isfinite(x.run) & (x.run > 0.05)
+    if not run_mask.any():
+        return True
+    to_obs = x.to[run_mask]
+    q_lo = f.params["q0"] + f.params["q1"] * (float(np.min(to_obs)) - 32.0)
+    q_hi = f.params["q0"] + f.params["q1"] * (float(np.max(to_obs)) - 32.0)
+    if f.mode == "heat":
+        return min(q_lo, q_hi) > 0.2
+    return max(q_lo, q_hi) < -0.2
+
+
+def _select_lag(x: RCInputs, probe_structure: str, n_starts: int, seed: int) -> int:
+    """Screen heat-delivery/sensor lag in {0, 1} (5-min steps) using mean log-likelihood per observation on the
+    observed-data train split. Always prefers a physically valid delivery sign over an inverted one; when both
+    are valid, lag 1 is chosen only when it beats lag 0 by a clear margin (dBIC > 10) without degrading 24 h RMSE."""
+    starts = min(2, max(1, n_starts))
+    split0 = _obs_split(x)
+    x0_tr = slice_inputs(x, 0, split0)
+    f0 = fit(x0_tr, probe_structure, n_starts=starts, seed=seed, compute_cov=False)
+    x1 = _shift_run(x, 1)
+    split1 = _obs_split(x1)
+    x1_tr = slice_inputs(x1, 0, split1)
+    f1 = fit(x1_tr, probe_structure, n_starts=starts, seed=seed, compute_cov=False)
+    if not f1.converged or f1.n_obs < MIN_OBS:
+        return 0
+    if not f0.converged or f0.n_obs < MIN_OBS:
+        return 1
+    ok0, ok1 = _delivery_valid(f0, x0_tr), _delivery_valid(f1, x1_tr)
+    if ok1 and not ok0:
+        return 1
+    if ok0 and not ok1:
+        return 0
+    ll_gain = (f1.loglik / f1.n_obs - f0.loglik / f0.n_obs) * min(f0.n_obs, f1.n_obs)
+    if ll_gain <= 5.0:
+        return 0
+    _, r24_0, _ = holdout_metrics(f0, x, split0)
+    _, r24_1, _ = holdout_metrics(f1, x1, split1)
+    if np.isfinite(r24_0) and np.isfinite(r24_1) and r24_1 > 1.05 * r24_0:
+        return 0
+    return 1
+
+
 # ---------------------------------------------------------------------------------- structure selection
 def select_structure(x: RCInputs, n_starts: int = 8, seed: int = 0, structures: tuple[str, ...] | None = None) -> RCFit:
-    """Fit every structure on the first 80% of the window, choose by BIC and 24 h hold-out RMSE on the last 20%
-    (lowest BIC, unless a simpler structure's hold-out RMSE is within 5% of it), then refit the chosen one on
-    100% of the window. The returned fit carries the hold-out metrics of the 80% fit and the comparison table."""
+    """Fit every structure on the first 80% of valid observations, choose by BIC and 24 h hold-out RMSE on the
+    last 20% (lowest BIC, unless a simpler structure's hold-out RMSE is within 5% of it), then refit the chosen one
+    on 100% of the window. The returned fit carries the hold-out metrics of the 80% fit and the comparison table."""
     names = [s for s in _SIMPLICITY if structures is None or s in structures]
-    n = len(x)
-    split = int(n * (1 - HOLDOUT_FRACTION))
-    x_train = slice_inputs(x, 0, split)
+    probe = "2R2C" if "2R2C" in names else names[-1]
+    chosen_lag = _select_lag(x, probe, n_starts, seed)
+    xl = _shift_run(x, chosen_lag)
+    split = _obs_split(xl)
+    x_train = slice_inputs(xl, 0, split)
     fits: dict[str, RCFit] = {}
     prev: np.ndarray | None = None
     for name in names:
@@ -1276,7 +1357,7 @@ def select_structure(x: RCInputs, n_starts: int = 8, seed: int = 0, structures: 
     table: dict[str, dict] = {}
     for name, f in fits.items():
         if f.converged:
-            r1, r24, rt = holdout_metrics(f, x, split)
+            r1, r24, rt = holdout_metrics(f, xl, split)
             f.holdout_rmse_1step, f.holdout_rmse_24h, f.holdout_runtime = r1, r24, rt
         table[name] = {"bic": f.bic, "loglik": f.loglik, "holdout_rmse_1step": f.holdout_rmse_1step,
                        "holdout_rmse_24h": f.holdout_rmse_24h, "converged": f.converged}
@@ -1294,13 +1375,14 @@ def select_structure(x: RCInputs, n_starts: int = 8, seed: int = 0, structures: 
             if np.isfinite(r) and r <= 1.05 * ref:
                 chosen = nm
                 break
-    final = fit(x, chosen, n_starts=1, start=fits[chosen].theta(), compute_cov=True)
+    final = fit(xl, chosen, n_starts=1, start=fits[chosen].theta(), compute_cov=True)
     if not final.converged:
-        final = fit(x, chosen, n_starts=max(3, n_starts // 2), seed=seed, start=fits[chosen].theta(), compute_cov=True)
+        final = fit(xl, chosen, n_starts=max(3, n_starts // 2), seed=seed, start=fits[chosen].theta(), compute_cov=True)
+    final.run_lag = chosen_lag
     final.holdout_rmse_1step = fits[chosen].holdout_rmse_1step
     final.holdout_rmse_24h = fits[chosen].holdout_rmse_24h
     final.holdout_runtime = fits[chosen].holdout_runtime
-    final.selection = {"chosen": chosen, "bic_best": best, "candidates": table}
+    final.selection = {"chosen": chosen, "bic_best": best, "run_lag": chosen_lag, "candidates": table}
     return final
 
 
@@ -1484,17 +1566,27 @@ def rc_analysis(inp: EngineInput, mode: str = "heat") -> AnalysisResult:
     x = build_inputs(inp.samples, wx, start, end, tz, mode, gaps=gaps, known_until=inp.samples.attrs.get("known_until"))
     if len(x.index):
         has_y = np.isfinite(x.y) & np.isfinite(x.run)
-        n_indoor = int(len(set(x.index[has_y].tz_convert(tz_obj).date))) if has_y.any() else 0
+        if has_y.any():
+            dates_y = pd.Series(x.index[has_y].tz_convert(tz_obj).date)
+            per_day = dates_y.value_counts()
+            n_indoor_cal = int(len(per_day))
+            n_indoor_full = int((per_day >= 18 * 12).sum())
+            total_indoor_h = float(has_y.sum()) * DT_H
+            n_indoor = n_indoor_full if n_indoor_full >= MIN_DAYS else (
+                n_indoor_cal if (n_indoor_cal >= MIN_DAYS and total_indoor_h >= MIN_DAYS * 18.0) else n_indoor_full
+            )
+        else:
+            n_indoor = 0
     else:
         n_indoor = 0
     if n_indoor < MIN_DAYS:
         return AnalysisResult.refuse(
             kind,
-            f"waiting for more indoor temperature history: only {n_indoor} day(s) have indoor temperature readings "
+            f"waiting for more indoor temperature history: only {n_indoor} full day(s) have indoor temperature readings "
             f"so far ({n_days} usable {season} day(s) in total); at least {MIN_DAYS} are needed",
             n=n_indoor,
         )
-    return _analyse(kind, x, inp.settings, n_days)
+    return _analyse(kind, x, inp.settings, n_indoor)
 
 
 def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_starts: int = 8) -> AnalysisResult:
@@ -1556,6 +1648,7 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
     absolute, why = anchor(f, x, rated, duct_efficiency=duct_eff)
     details: dict = {
         "structure": f.structure, "selection": f.selection, "cov_method": f.cov_method, "at_bounds": list(f.at_bounds),
+        "run_lag": int(f.run_lag),
         "segments": int(prep.first.sum()), "idle_stretches": idle, "holdout_runtime": f.holdout_runtime,
         "gain_periods": list(PERIOD_LABELS), "log_qproc": th["log_qproc"],  # the overlay on the timeline rebuilds the fit from these
         "param_cov": _cov_for_storage(f.cov), "param_names": list(PARAM_NAMES), "model_form": f.model_form,
@@ -1591,12 +1684,29 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
         details["absolute"] = why
     rt = f.holdout_runtime
     cv, bias = (rt.get("cv_rmse", float("nan")), rt.get("nmbe", float("nan"))) if rt else (float("nan"), float("nan"))
+    fit_grade = grade(cv, bias, "hourly")
+    # Physical delivery-sign check across observed running temperatures (heating must stay > 0.2 F/h, cooling < -0.2 F/h)
+    run_mask = np.isfinite(x.to) & np.isfinite(x.run) & (x.run > 0.05)
+    if run_mask.any():
+        to_obs = x.to[run_mask]
+        q_lo = th["q0"] + th["q1"] * (float(np.min(to_obs)) - 32.0)
+        q_hi = th["q0"] + th["q1"] * (float(np.max(to_obs)) - 32.0)
+        if f.mode == "heat" and min(q_lo, q_hi) <= 0.2:
+            details["physics_warning"] = (
+                f"fitted heating delivery turns non-positive ({min(q_lo, q_hi):.2f} °F/h) inside observed weather"
+            )
+            fit_grade = "insufficient"
+        elif f.mode != "heat" and max(q_lo, q_hi) >= -0.2:
+            details["physics_warning"] = (
+                f"fitted cooling delivery turns non-negative ({max(q_lo, q_hi):.2f} °F/h) inside observed weather"
+            )
+            fit_grade = "insufficient"
     metrics = {
         "bic": f.bic, "holdout_rmse_1step": f.holdout_rmse_1step, "holdout_rmse_24h": f.holdout_rmse_24h,
         "structure": float(_SIMPLICITY.index(f.structure)), "runtime_cv_rmse": cv, "runtime_nmbe": bias,
     }
     return AnalysisResult(
-        kind=kind, ok=True, n=n_days, grade=grade(cv, bias, "hourly"), values=values, intervals=intervals,
+        kind=kind, ok=True, n=n_days, grade=fit_grade, values=values, intervals=intervals,
         metrics=metrics, details=details,
     )
 

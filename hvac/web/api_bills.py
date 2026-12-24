@@ -156,7 +156,14 @@ def add_bill(request: Request, payload: dict = Body(...)):
     if all(v is None for v in numbers.values()):
         raise HTTPException(422, "enter at least one number from the bill")
     if numbers["price_per_kwh"] is None and numbers["kwh"] and numbers["energy_charges"]:
-        price = round(numbers["energy_charges"] / numbers["kwh"], 5)   # the page says so beside the box
+        # Match bills.marginal_price(): prorate taxes/fees onto energy_charges when total & fixed_charges are supplied
+        energy = float(numbers["energy_charges"])
+        fixed = float(numbers.get("fixed_charges") or 0.0)
+        total = numbers.get("total")
+        tax = max(0.0, float(total) - energy - fixed) if total is not None else 0.0
+        if tax > 0 and (energy + fixed) > 0:
+            energy += tax * (energy / (energy + fixed))
+        price = round(energy / float(numbers["kwh"]), 5)
         if _NUMBERS["price_per_kwh"][0] <= price <= _NUMBERS["price_per_kwh"][1]:
             numbers["price_per_kwh"] = price
     with db_session(request) as conn:
@@ -168,6 +175,41 @@ def add_bill(request: Request, payload: dict = Body(...)):
     new = cur.lastrowid
     return {"bill": next(b for b in rows if b["id"] == new),
             "overlaps": [a if b == new else b for a, b in overlaps(rows) if new in (a, b)]}
+
+
+@router.put("/api/bills/{bill_id}")
+def update_bill(bill_id: int, request: Request, payload: dict = Body(...)):
+    unknown = sorted(set(payload) - {"start_date", "end_date", *_NUMBERS})
+    if unknown:
+        raise HTTPException(422, f"unknown field: {', '.join(unknown)}")
+    start, end = valid_date(payload.get("start_date")), valid_date(payload.get("end_date"))
+    if not 0 < (date.fromisoformat(end) - date.fromisoformat(start)).days <= bills.MAX_PERIOD_DAYS:
+        raise HTTPException(422, f"the end date must be after the start date, at most {bills.MAX_PERIOD_DAYS} days later")
+    numbers = {k: _number(payload, k) for k in _NUMBERS}
+    if all(v is None for v in numbers.values()):
+        raise HTTPException(422, "enter at least one number from the bill")
+    if numbers["price_per_kwh"] is None and numbers["kwh"] and numbers["energy_charges"]:
+        energy = float(numbers["energy_charges"])
+        fixed = float(numbers.get("fixed_charges") or 0.0)
+        total = numbers.get("total")
+        tax = max(0.0, float(total) - energy - fixed) if total is not None else 0.0
+        if tax > 0 and (energy + fixed) > 0:
+            energy += tax * (energy / (energy + fixed))
+        price = round(energy / float(numbers["kwh"]), 5)
+        if _NUMBERS["price_per_kwh"][0] <= price <= _NUMBERS["price_per_kwh"][1]:
+            numbers["price_per_kwh"] = price
+    set_cols = ", ".join(f"{k} = ?" for k in _NUMBERS)
+    with db_session(request) as conn:
+        with conn:
+            cur = conn.execute(
+                f"UPDATE bill SET start_date = ?, end_date = ?, {set_cols}, confirmed = 1 WHERE id = ?",
+                (start, end, *numbers.values(), bill_id),
+            )
+            if cur.rowcount == 0:
+                raise HTTPException(404, "no such bill")
+        rows = list_bills(conn)
+    return {"bill": next(b for b in rows if b["id"] == bill_id),
+            "overlaps": [a if b == bill_id else b for a, b in overlaps(rows) if bill_id in (a, b)]}
 
 
 @router.delete("/api/bills/{bill_id}")

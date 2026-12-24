@@ -120,7 +120,7 @@
         ' to run the heat pump for heating in a typical weather year' + (c.interval ? ' (range ' + money(c.interval[0], 0) + ' to ' + money(c.interval[1], 0) + ')' : '') +
         (c.rough ? '. This is a rough estimate.' : '.')),
         h('p', { class: 'more' }, num(c.hours, 0) + ' heating hours × ' + num(j.power.kw, 2) + ' kW = ' + num(c.kwh, 0) +
-          ' kWh, at ' + money(j.price.price, 3) + ' each. Backup heat strips are not included.' + (c.interval ? ' The range covers only the uncertainty in the hours.' : '')));
+          ' kWh, at ' + money(j.price.price, 3) + ' each. Backup heat strips are not included.' + (c.interval ? ' The range reflects uncertainty in typical-year hours and estimated power.' : '')));
     }
     const cool = j.cooling_cost;
     box.append(cool.ok

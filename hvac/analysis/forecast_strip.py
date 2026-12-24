@@ -214,7 +214,7 @@ def preheat_advisor(
         )
     rc = engine.latest(conn, "rc_heat")
     tau_h: float | None = None
-    if rc is not None and rc.ok:
+    if rc is not None and rc.ok and rc.grade != "insufficient" and not (rc.details or {}).get("physics_warning"):
         tv = rc.values.get("tau_h")
         if tv is not None and math.isfinite(tv) and tv > 0:
             tau_h = round(float(tv), 1)

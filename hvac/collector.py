@@ -490,14 +490,24 @@ class Collector:
         self.handle("record", mine)
 
     async def _poll_loop(self, stop: asyncio.Event) -> None:
+        fail_streak = 0
         while not stop.is_set():
             try:
                 await self.poll_once()
+                fail_streak = 0
             except Exception as exc:
                 self._note_error(exc)
+                if isinstance(exc, AuthError):
+                    fail_streak = 0  # do not hammer auth endpoint on expired credentials
+                else:
+                    fail_streak += 1
             if stop.is_set():
                 return
-            await self._wait(stop, self.record_every_s)
+            if fail_streak > 0:
+                delay = min(self.record_every_s, 15.0 * (2 ** (fail_streak - 1)), 60.0)
+            else:
+                delay = self.record_every_s
+            await self._wait(stop, delay)
 
     async def run_polling(self, stop: asyncio.Event) -> None:
         """For a further heat pump: read its record now and then, with no second websocket on the account."""

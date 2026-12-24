@@ -274,7 +274,7 @@ def _envelope_rating(conn: sqlite3.Connection, design_f: float | None, cp_heat) 
     zone_short, _ = _climate_zone_labels(normals, housing_type)
     rc = engine.latest(conn, "rc_heat")
     ua = None
-    if rc is not None and rc.ok:
+    if rc is not None and rc.ok and rc.grade != "insufficient" and not (rc.details or {}).get("physics_warning"):
         cand = (rc.values or {}).get("ua_btuh_per_f")
         if _fin(cand) and cand > 0:
             ua = float(cand)

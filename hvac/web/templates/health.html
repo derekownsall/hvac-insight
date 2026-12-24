@@ -12,6 +12,10 @@
 <section>
   <h2 class="ask">Is the weather coming in?</h2>
   <p id="h-weather" class="details"></p>
+  <div class="controls">
+    <button type="button" id="h-refresh-weather" class="btn">Refresh weather now</button>
+    <span id="h-weather-status" class="more" role="status"></span>
+  </div>
 </section>
 <section>
   <h2 class="ask">Are the days complete enough to analyse?</h2>
@@ -28,6 +32,7 @@
   <div id="h-models-answer" class="answer"></div>
   <div class="controls">
     <button type="button" id="h-run-analysis" class="btn">Run analyses now</button>
+    <button type="button" id="h-rebuild-analysis" class="btn">Rebuild all &amp; re-run</button>
     <span id="h-run-status" class="more" role="status"></span>
   </div>
   <div class="scroll"><table id="h-models" class="table"></table></div>

@@ -548,8 +548,8 @@ def simulated(fit: RCFit, inputs: RCInputs, events: pd.DataFrame, *, tz: str = D
             sim_grade = "B"
         else:
             sim_grade = "C"
-        if rc_grade in ("A", "B", "C"):
-            order = {"A": 0, "B": 1, "C": 2}
+        if rc_grade in ("A", "B", "C", "insufficient"):
+            order = {"A": 0, "B": 1, "C": 2, "insufficient": 3}
             sim_grade = max(sim_grade, rc_grade, key=order.get)
     return AnalysisResult(kind=kind, ok=bool(values), refusal=None if values else "no usable setback events", n=len(wins),
                           grade=sim_grade, values=values, intervals=intervals, details=details)

@@ -42,6 +42,9 @@ PRESETS: dict[str, dict[str, float]] = {
     "window_film_south": {"a_s": -0.30},
     "new_windows": {"k_ua": -0.08, "k_inf": -0.10, "a_n": -0.3, "a_e": -0.3, "a_s": -0.3, "a_w": -0.3},
     "heat_pump_capacity_plus_10": {"q0": 0.10, "q1": 0.10},
+    "underbelly_insulation": {"k_ua": -0.12, "k_inf": -0.15},
+    "duct_sealing": {"q0": 0.12, "q1": 0.12},
+    "skirting_air_seal": {"k_inf": -0.30, "k_ua": -0.05},
 }
 CHANGEABLE = ("k_ua", "k_inf", "a_n", "a_e", "a_s", "a_w", "a_roof", "q0", "q1")
 SLIDER_RANGE = (-0.5, 0.5)

@@ -423,10 +423,12 @@ def _stored_fit(conn) -> tuple[rc_model.RCFit | None, str | None]:
     from hvac.analysis import engine
 
     stored = engine.latest(conn, "rc_cool")
-    fit = rc_model.fit_from_result(stored, "cool")
+    fit = rc_model.usable_fit(stored, "cool")
     if fit is not None:
         return fit, None
-    why = "it has not run yet" if stored is None else (stored.refusal or "its result is unusable")
+    why = "it has not run yet" if stored is None else (
+        (stored.details or {}).get("physics_warning") or stored.refusal or "model confidence is still insufficient"
+    )
     return None, f"the cooling thermal model is not available yet ({why})"
 
 
@@ -453,7 +455,11 @@ def build_forecast(conn, now, tz: str = DEFAULT_TZ, hours: pd.DataFrame | None =
     schedule = setpoint_from_history(hours, fh.index, current=float(row["cool_sp"]))
     ti = float(row["indoor_temp"]) - fit.params["c_off"]
     x0 = coldlimit._initial_rc_state(conn, fit, now, tz, "cool", ti)
-    return forecast(fit, model, fh, x0, schedule, start=now, tz=tz), None
+    frame = forecast(fit, model, fh, x0, schedule, start=now, tz=tz)
+    ceil_t = max(ti, float(fh["temp"].max())) + 1.5
+    if (frame["sim_indoor_f"] > ceil_t).any():
+        return None, "the cooling thermal model forecast failed a physical sanity check"
+    return frame, None
 
 
 # ---------------------------------------------------------------------------------- the keep-up outlook (alert)

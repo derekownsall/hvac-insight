@@ -29,8 +29,8 @@ SP_RANGE = (40.0, 90.0)
 
 
 def _fits(conn: sqlite3.Connection) -> tuple[rc_model.RCFit | None, rc_model.RCFit | None]:
-    return (rc_model.fit_from_result(engine.latest(conn, "rc_heat"), "heat"),
-            rc_model.fit_from_result(engine.latest(conn, "rc_cool"), "cool"))
+    return (rc_model.usable_fit(engine.latest(conn, "rc_heat"), "heat"),
+            rc_model.usable_fit(engine.latest(conn, "rc_cool"), "cool"))
 
 
 def _default_setpoints(conn: sqlite3.Connection) -> dict[str, float]:

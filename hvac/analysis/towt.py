@@ -210,13 +210,24 @@ def _features_ok(hours: pd.DataFrame) -> np.ndarray:
 
 
 def _valid_mask(hours: pd.DataFrame, mode: str) -> np.ndarray:
-    """Hours the model may learn from or be judged on: in this mode, runtime known, weather complete."""
+    """Hours the model may learn from or be judged on: in this mode, runtime known, weather complete.
+    Idle hours (run_frac == 0) with ``auto`` / ``unknown`` mode are accepted on days that have no opposite-season
+    running hours (never ``off``, which would bias heating/cooling demand downward)."""
     ok = _features_ok(hours)
     if "run_frac" not in hours.columns:
         return np.zeros(len(hours), dtype=bool)
-    ok &= hours["run_frac"].notna().to_numpy()
+    rf = hours["run_frac"].to_numpy(dtype="float64")
+    ok &= np.isfinite(rf)
     if "mode_name" in hours.columns:
-        ok &= (hours["mode_name"] == mode).to_numpy()
+        mn = hours["mode_name"].to_numpy()
+        same = mn == mode
+        idle_ambig = (rf == 0.0) & np.isin(mn, ("auto", "unknown"))
+        if idle_ambig.any():
+            opp = "cool" if mode == "heat" else "heat"
+            has_opp = pd.Series((mn == opp) & np.isfinite(rf) & (rf > 0.0), index=hours.index)
+            opp_by_day = has_opp.groupby(hours.index.date).transform("any").to_numpy()
+            idle_ambig &= ~opp_by_day
+        ok &= (same | idle_ambig)
     return ok
 
 

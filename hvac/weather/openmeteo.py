@@ -74,24 +74,29 @@ RETRY_BACKOFF_S = 1.0
 
 async def _get_json(http, url: str, params: dict) -> dict:
     for attempt in range(3):
-        async with http.get(url, params=params) as resp:
-            status = getattr(resp, "status", 200)
-            if status in _RETRY_STATUSES and attempt < 2:
-                delay = RETRY_BACKOFF_S * (2 ** attempt)
-                headers = getattr(resp, "headers", None) or {}
-                ra = headers.get("Retry-After") if hasattr(headers, "get") else None
-                if ra is not None:
-                    try:
-                        ra_val = float(ra)
-                        if ra_val > 30.0:
-                            resp.raise_for_status()
-                        delay = max(delay, min(ra_val, 30.0))
-                    except (TypeError, ValueError):
-                        pass
-                await asyncio.sleep(delay)
-                continue
-            resp.raise_for_status()
-            return await resp.json()
+        try:
+            async with http.get(url, params=params) as resp:
+                status = getattr(resp, "status", 200)
+                if status in _RETRY_STATUSES and attempt < 2:
+                    delay = RETRY_BACKOFF_S * (2 ** attempt)
+                    headers = getattr(resp, "headers", None) or {}
+                    ra = headers.get("Retry-After") if hasattr(headers, "get") else None
+                    if ra is not None:
+                        try:
+                            ra_val = float(ra)
+                            if ra_val > 30.0:
+                                resp.raise_for_status()
+                            delay = max(delay, min(ra_val, 30.0))
+                        except (TypeError, ValueError):
+                            pass
+                    await asyncio.sleep(delay)
+                    continue
+                resp.raise_for_status()
+                return await resp.json()
+        except (aiohttp.ClientError, TimeoutError, OSError):
+            if attempt >= 2:
+                raise
+            await asyncio.sleep(RETRY_BACKOFF_S * (2 ** attempt))
     raise RuntimeError("unreachable")
 
 

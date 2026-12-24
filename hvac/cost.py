@@ -139,22 +139,31 @@ def _utility_estimated(conn: sqlite3.Connection) -> dict | None:
     if kw is None or not (0.3 <= kw <= 15.0):
         return None
     meta_raw = config.get_setting(conn, "utility_hp_kw_meta")
-    n_days, r2, kw_se = None, None, None
+    n_days, n_hours, r2, kw_se = None, None, None, None
     if meta_raw:
         try:
             meta = json.loads(meta_raw)
             n_days = meta.get("n_days")
+            n_hours = meta.get("n_hours")
             r2 = meta.get("r2")
             se_val = meta.get("hp_kw_se")
             if isinstance(se_val, (int, float)) and math.isfinite(se_val) and se_val > 0:
                 kw_se = float(se_val)
         except ValueError:
             pass
-    detail = f"over {n_days} days (R² = {r2:.2f})" if n_days and r2 is not None else "from utility daily kWh"
+    if n_hours and r2 is not None:
+        detail = f"over {n_hours} hours (R² = {r2:.2f})"
+        basis = "whole-home utility hourly kWh"
+    elif n_days and r2 is not None:
+        detail = f"over {n_days} days (R² = {r2:.2f})"
+        basis = "whole-home utility daily kWh"
+    else:
+        detail = "from utility kWh"
+        basis = "whole-home utility kWh"
     out = {
         "kw": kw,
         "rough": True,
-        "source": f"estimated from whole-home utility daily kWh vs. heating runtime {detail}",
+        "source": f"estimated from {basis} vs. heating runtime {detail}",
     }
     if kw_se is not None:
         out["kw_se"] = kw_se

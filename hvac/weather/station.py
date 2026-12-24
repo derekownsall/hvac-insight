@@ -381,7 +381,8 @@ async def fetch_recent(http, station_id: str, limit: int = 120, hours: int = 48)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        log.warning("AWC METAR fetch failed for %s (%s); falling back to NWS", sid, exc)
+        msg = str(exc).strip()
+        log.warning("AWC METAR fetch failed for %s (%s); falling back to NWS", sid, f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__)
     url = NWS_OBS_URL.format(station=sid)
     async with http.get(url, params={"limit": str(limit)}, headers=NWS_HEADERS) as resp:
         resp.raise_for_status()
@@ -410,9 +411,17 @@ async def fetch_history(http, station_id: str, start: date, end: date) -> tuple[
             ("tz", "Etc/UTC"), ("format", "onlycomma"),
             ("latlon", "no"), ("elev", "no"), ("missing", "M"), ("trace", "T"),
         ]
-        async with http.get(IEM_ASOS_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=timeout) as resp:
-            resp.raise_for_status()
-            text = await resp.text()
+        text = ""
+        for attempt in range(2):
+            try:
+                async with http.get(IEM_ASOS_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=timeout) as resp:
+                    resp.raise_for_status()
+                    text = await resp.text()
+                break
+            except (aiohttp.ClientError, TimeoutError, OSError):
+                if attempt >= 1:
+                    raise
+                await asyncio.sleep(2.0)
         parsed = parse_iem_csv(text)
         if not parsed.empty:
             raw_chunks.append(parsed)

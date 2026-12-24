@@ -646,6 +646,18 @@ html[data-explain="tech"] .g-tech { display: inline; }
   display: flex; align-items: center; gap: 8px;
 }
 .settings-details[open] > summary { margin-bottom: 12px; }
+.rules-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 10px; margin: 10px 0 18px; }
+.rule-card {
+  background: var(--tint); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; min-width: 0;
+}
+.rule-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.rule-head strong { font-size: var(--s1); color: var(--ink); }
+.rule-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: auto; padding-top: 4px; }
+.rule-acts { display: flex; gap: 6px; }
+.alert-hist-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.alert-hist-head h3 { margin: 0; }
+.alert-hist-head select { min-height: 32px; font-size: 13px; padding: 4px 8px; }
 .score-tile {
   background: var(--tint); border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 14px 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px;

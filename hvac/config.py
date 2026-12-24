@@ -42,6 +42,7 @@ DEFAULTS: dict[str, str] = {
     "elevation_m": "",
     "floor_area_sqft": "",
     "housing_type": "site_built",       # site_built | manufactured_hud
+    "duct_efficiency": "0.85",          # assumed duct delivery efficiency for RC BTU/h anchoring (0.50-1.00)
     "location_name": "",
     "nws_station": "",
     "nws_station_name": "",
@@ -70,6 +71,10 @@ DEFAULTS: dict[str, str] = {
     "web_port": "8765",
     "web_allowed_hosts": "",            # further host names the dashboard answers to (comma separated)
     "alerts_muted": "",
+    "indoor_freeze_f": "52",            # safety alert if indoor temp stays at or below this (°F)
+    "indoor_overheat_f": "88",          # safety alert if indoor temp stays at or above this (°F)
+    "filter_interval_run_hours": "350", # runtime hours between filter-change reminders
+    "filter_interval_days": "90",       # max calendar days between filter-change reminders
     "heartbeat_url": "",                # optional dead-man's switch URL pinged when healthy
     "sensor_token": "",                 # optional bearer token for stateless /api/sensors/reading pushes
     "device_mac": "",

@@ -281,7 +281,13 @@ def _stored_rc(inp: EngineInput, mode: str) -> AnalysisResult | None:
     from hvac.analysis import engine  # local: engine imports this module's registration lazily
 
     for _start, end, result in reversed(engine.history(inp.conn, f"rc_{mode}")):
-        if not pd.isna(end) and end <= pd.Timestamp(inp.end).tz_convert("UTC") and result.ok:
+        if (
+            not pd.isna(end)
+            and end <= pd.Timestamp(inp.end).tz_convert("UTC")
+            and result.ok
+            and result.grade != "insufficient"
+            and not (result.details or {}).get("physics_warning")
+        ):
             return result
     return None
 
