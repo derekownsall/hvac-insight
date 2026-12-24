@@ -37,7 +37,10 @@ hvac = ["web/templates/*.html", "web/static/*"]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not live'"
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    "ignore:Using `httpx` with `starlette\\.testclient` is deprecated:",
+]
 markers = [
     "live: needs the real cloud; skipped by default",
     "slow: runs the whole pipeline; included by default (deselect with -m 'not slow')",
