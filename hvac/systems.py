@@ -202,7 +202,7 @@ def _home_sync_signature(main: sqlite3.Connection, system: dict, sys_path: Path)
     )
     try:
         st = sys_path.stat()
-        sys_file_sig = (st.st_dev, st.st_ino, st.st_ctime_ns)
+        sys_file_sig = (st.st_dev, st.st_ino)
     except OSError:
         sys_file_sig = ()
     return (

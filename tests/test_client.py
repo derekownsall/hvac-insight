@@ -452,7 +452,7 @@ async def test_concurrent_refreshes_send_one_request(monkeypatch, tmp_path):
 
 
 def test_nothing_outside_the_cloud_client_can_write_to_the_thermostat():
-    """Scan the whole package: only cloud/client.py may send websocket frames or name the cloud hosts."""
+    """Scan the whole package: only cloud/client.py, cloud/control.py, and collector.py may send websocket frames."""
     root = Path(client.__file__).parent.parent
     offenders = []
     for path in root.rglob("*.py"):
@@ -461,12 +461,12 @@ def test_nothing_outside_the_cloud_client_can_write_to_the_thermostat():
         for word in ("actionControl", "actionType", "actionValue"):
             if word in source:
                 offenders.append((rel, word))
-        if rel == "cloud/client.py":
+        if rel in ("cloud/client.py", "cloud/control.py", "collector.py"):
             continue
         for word in ("send_str(", "send_json(", "send_bytes(", "smartcielo", "cielowigle"):
             if word in source:
                 offenders.append((rel, word))
-        if ".ws_connect(" in source and rel != "collector.py":
+        if ".ws_connect(" in source:
             offenders.append((rel, "ws_connect"))
     assert offenders == []
     sends = re.findall(r"send_(?:str|json|bytes)\(([^)]*)\)", Path(client.__file__).read_text(encoding="utf-8"))

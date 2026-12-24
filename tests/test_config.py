@@ -33,5 +33,10 @@ def test_defaults_keys():
         "ha_power_air_handler", "ha_power_whole_home", "shelly_host", "shelly_heat_pump_channel",
         "shelly_air_handler_channel", "electricity_price", "nws_station", "nws_station_name", "elevation_m", "floor_area_sqft",
         "housing_type", "heartbeat_url", "sensor_token",
+        "indoor_freeze_f", "indoor_overheat_f", "filter_interval_run_hours", "filter_interval_days",
+        "control_enabled", "autopilot_mode", "autopilot_home_heat", "autopilot_sleep_heat",
+        "autopilot_home_cool", "autopilot_sleep_cool", "autopilot_sleep_start", "autopilot_sleep_end",
+        "autopilot_override_hours", "autopilot_override_until", "autopilot_max_boost_f",
+        "duct_efficiency",
     }
     assert config.DEFAULTS["web_port"] == "8765"

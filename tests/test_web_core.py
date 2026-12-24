@@ -555,12 +555,14 @@ async def test_oversize_upload_is_cut_off_on_a_real_server(data_dir):
 
 
 def test_the_web_package_never_talks_to_the_cloud():
-    """Read-only toward the thermostat: nothing under hvac/web imports the cloud client (only the pure parse helper) or an HTTP client."""
+    """Only api_control.py may invoke hvac.cloud.control; all other web modules remain strictly read-only."""
     import re
     from pathlib import Path
 
     root = Path(webapp.__file__).parent
     for path in root.glob("*.py"):
+        if path.name == "api_control.py":
+            continue
         source = path.read_text(encoding="utf-8")
         assert not re.search(r"hvac\.cloud(?!\.parse\b)|^\s*(import|from)\s+(aiohttp|requests|httpx|websockets?)\b|send_str|\.collector\.client", source, re.M), path.name
     for path in (root / "static").glob("app.js"):
