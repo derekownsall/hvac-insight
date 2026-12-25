@@ -34,7 +34,10 @@
   <div class="details">
     <p id="hot-scatter-note"></p>
     <div id="hot-cards"></div>
-    <p>Both limits are conservative: the cooling the pump delivers is learned from its normal cycling, so its true full-speed limit may be hotter.</p>
+    <div class="explain-pair">
+      <p class="explain-plain">Shows how hot it can get outside before your heat pump runs nonstop and indoor temperatures start creeping above your setpoint. Both limits are conservative: a variable-speed unit may hold even hotter afternoons at full speed.</p>
+      <p class="explain-tech explain-note"><code>continuous_run_f</code> is the 90th-percentile quantile regression of hourly cooling duty reaching 1.0; <code>cannot_hold_f</code> is the 50% logistic crossing for run_frac ≥ 0.98 and T<sub>in</sub> ≥ T<sub>sp</sub> + 1&nbsp;°F. Delivered cooling learned from cycling hours excludes latent dehumidification, keeping the physical limit conservative in humid weather.</p>
+    </div>
   </div>
 </section>
 <section>
@@ -46,6 +49,10 @@
   <div id="hot-forecast-answer" class="answer"></div>
   <div id="hot-forecast" class="figure" role="img" aria-label="Seven-day simulated indoor temperature, setpoint, and expected cooling runtime"></div>
   <p id="hot-forecast-note" class="details"></p>
+  <div class="explain-pair">
+    <p class="explain-plain">Simulates your house hour by hour against the 7-day summer forecast to flag afternoons where outdoor heat and sun could push indoor temperatures above your cooling setpoint.</p>
+    <p class="explain-tech explain-note">Forward 2R2C thermal simulation driven by hourly forecast T<sub>out</sub> and solar irradiance, checking peak simulated T<sub>in</sub> against the active cooling setpoint and continuous-run threshold.</p>
+  </div>
   <div id="hot-days" class="scroll details"></div>
 </section>
 </div>

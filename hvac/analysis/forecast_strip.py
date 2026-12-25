@@ -5,6 +5,7 @@ and cost-per-running-hour. Makes no network calls and writes nothing to the data
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import sqlite3
@@ -17,11 +18,62 @@ import pandas as pd
 from hvac import cost
 from hvac.analysis import changepoint, coldlimit, engine, expected
 from hvac.analysis.frames import as_utc_ts, local_day_bounds
+from hvac.sources.base import CIRCUITS
 from hvac.weather.store import load_weather
 
 log = logging.getLogger(__name__)
 
 DEFAULT_TZ = "America/New_York"
+
+
+def _measured_mean_heat_temp(conn: sqlite3.Connection) -> float:
+    """Mean outdoor temperature (degF) during measured non-aux heating runs, defaulting to 40.0 F."""
+    newest = [conn.execute("SELECT MAX(ts) FROM power WHERE circuit = ?", (c,)).fetchone()[0] for c in CIRCUITS]
+    newest = max((t for t in newest if t is not None), default=None)
+    if newest is None:
+        return 40.0
+    since = int(newest) - cost.LOOK_BACK_S
+    row = conn.execute(
+        "SELECT AVG(out_temp) FROM cycle "
+        "WHERE mode = 'heat' AND COALESCE(aux, 0) = 0 AND end_ts IS NOT NULL AND end_ts > ? AND out_temp IS NOT NULL",
+        (since,),
+    ).fetchone()
+    if row and row[0] is not None and math.isfinite(float(row[0])):
+        return float(row[0])
+    running = [r for r in cost._running(conn, "heat") if r[1] > since]
+    if running:
+        w_row = conn.execute(
+            "WITH run(a, b) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)) "
+            "SELECT AVG(w.temp) FROM run "
+            "JOIN weather AS w ON w.resolution = '1h' AND w.ts >= MAX(run.a, ?) - 3600 AND w.ts <= run.b + 3600 "
+            "WHERE w.temp IS NOT NULL",
+            (json.dumps(running), since),
+        ).fetchone()
+        if w_row and w_row[0] is not None and math.isfinite(float(w_row[0])):
+            return float(w_row[0])
+    return 40.0
+
+
+def _heating_days_mean_temp(conn: sqlite3.Connection) -> float:
+    """Runtime-weighted mean outdoor temp across recent heating days (fallback 40.0 F)."""
+    rows = conn.execute(
+        "SELECT data_json FROM day WHERE excluded_reason IS NULL ORDER BY date DESC LIMIT 120"
+    ).fetchall()
+    w_sum, wt_sum = 0.0, 0.0
+    for r in rows:
+        try:
+            d = json.loads(r[0] or "{}")
+        except ValueError:
+            continue
+        mins = d.get("runtime_heat_min")
+        out_m = d.get("out_mean")
+        if (
+            isinstance(mins, (int, float)) and isinstance(out_m, (int, float))
+            and math.isfinite(mins) and math.isfinite(out_m) and mins > 30.0
+        ):
+            w_sum += float(mins)
+            wt_sum += float(mins) * float(out_m)
+    return (wt_sum / w_sum) if w_sum > 0 else 40.0
 
 
 def _day_label(day, today) -> str:
@@ -81,6 +133,7 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
                 "cold_limit_f": None, "cold_limit_kind": None}
 
     cp_heat = engine.latest(conn, "cp_heat")
+    tb = float(cp_heat.values.get("balance_point") or 58.0) if (cp_heat is not None and cp_heat.ok) else 58.0
     est_mins: list[float | None] = [None] * len(rows)
     if cp_heat is not None and cp_heat.ok:
         df = pd.DataFrame(rows)
@@ -92,7 +145,6 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
         sun_col = d_meta.get("sun_col") or "sun_kwh"
         if sun_col in df.columns and df[sun_col].isna().any():
             df[sun_col] = df[sun_col].fillna(float(d_meta.get("sun_ref") or 0.0))
-        tb = float(cp_heat.values.get("balance_point") or 60.0)
         try:
             preds = changepoint.predict(cp_heat, df)
             for i, val in enumerate(preds.tolist()):
@@ -103,17 +155,33 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
         except Exception:
             log.debug("forecast_7d changepoint prediction failed", exc_info=True)
 
-    rate = cost.per_running_hour(conn, today)
-    rated_shape = expected._ratings(conn) if rate is not None else None
-    ref_shape_w = 0.0
-    if rated_shape is not None and rated_shape.get("kind") == "variable":
-        at40 = expected.at(rated_shape["points"], 40.0)
-        ref_shape_w = 0.5 * (at40[0] + at40[1])
-
     cold_info = coldlimit.now_summary(conn, now_ts, tz.key)
     lim = cold_info.get("limit") if isinstance(cold_info, dict) else None
     limit_f = float(lim["limit_f"]) if lim and lim.get("limit_f") is not None else None
     limit_kind = lim.get("limit_kind") if lim else None
+    eff_limit_f = min(tb - 10.0, limit_f) if limit_f is not None else min(tb - 10.0, 25.0)
+
+    rate = cost.per_running_hour(conn, today)
+    draw_info = cost.power_draw(conn) if rate is not None else None
+    rated_shape = expected._ratings(conn) if rate is not None else None
+    ref_shape_w = 0.0
+    if rated_shape is not None and draw_info is not None:
+        shape_kind = rated_shape.get("kind") or "variable"
+        src_txt = (draw_info.get("source") or "").lower()
+        if "certified rating" in src_txt:
+            # cost._rated() evaluates the curve at 32 F as 0.5 * (low + full) for variable-speed, full otherwise.
+            at32 = expected.at(rated_shape["points"], 32.0)
+            ref_shape_w = 0.5 * (at32[0] + at32[1]) if shape_kind == "variable" else at32[1]
+        elif "measured" in src_txt:
+            ref_temp_f = _measured_mean_heat_temp(conn)
+            ref_shape_w = expected.weighted_draw_w(
+                rated_shape["points"], ref_temp_f, kind=shape_kind, tb=tb, cold_limit_f=eff_limit_f
+            )
+        else:
+            ref_temp_f = _heating_days_mean_temp(conn)
+            ref_shape_w = expected.weighted_draw_w(
+                rated_shape["points"], ref_temp_f, kind=shape_kind, tb=tb, cold_limit_f=eff_limit_f
+            )
 
     days_out: list[dict] = []
     total_min = 0.0
@@ -126,8 +194,13 @@ def forecast_7d(conn: sqlite3.Connection, now, tz_name: str = DEFAULT_TZ) -> dic
         if mins is not None and rate is not None:
             per_hr = rate["per_hour"]
             if ref_shape_w > 0 and rated_shape is not None:
-                at_t = expected.at(rated_shape["points"], float(r["out_mean"]))
-                w_t = 0.5 * (at_t[0] + at_t[1])
+                w_t = expected.weighted_draw_w(
+                    rated_shape["points"],
+                    float(r["out_mean"]),
+                    kind=rated_shape.get("kind") or "variable",
+                    tb=tb,
+                    cold_limit_f=eff_limit_f,
+                )
                 per_hr = rate["kw"] * (w_t / ref_shape_w) * rate["price"]
             day_cost = round((mins / 60.0) * per_hr, 2)
         if mins is not None:

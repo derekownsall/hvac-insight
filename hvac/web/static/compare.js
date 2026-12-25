@@ -1,13 +1,18 @@
-/* Before/after page. Self-contained (the shared app.js is not touched); text goes in with textContent only. */
+/* Before/after page. Text goes in with textContent only. */
 'use strict';
 (function () {
+  const Core = window.HVACCore || {};
+  const JOB_KEY = 'hvac_compare_job';
+  const JOB_MAX_AGE_MS = 30 * 60 * 1000;
+  const EST_SECONDS = 180;
   const h = (tag, attrs, ...kids) => {
     const e = document.createElement(tag);
-    for (const [k, v] of Object.entries(attrs || {})) if (v != null && v !== false) e.setAttribute(k, v);
+    for (const [k, v] of Object.entries(attrs || {})) if (v != null && v !== false) e.setAttribute(k, v === true ? '' : v);
     for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid.nodeType ? kid : String(kid));
     return e;
   };
   const $ = id => document.getElementById(id);
+  const toast = (msg, kind) => { if (Core.toast) Core.toast(msg, kind); };
   const ok = v => typeof v === 'number' && isFinite(v);
   const MINUS = '−';
   const num = (v, d) => ok(v) ? v.toFixed(d).replace('-', MINUS) : '–';
@@ -25,31 +30,77 @@
     title: 'How reliable this estimate is — not a grade of your house or heat pump (n = ' + r.n + ').',
   }, h('span', { class: 'g-plain' }, CONF_LABEL[r.grade] || 'rough estimate'), h('span', { class: 'g-tech' }, r.grade === 'insufficient' ? 'fit: insufficient' : 'fit grade ' + r.grade));
   const redirectLogin = () => { location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search)); return new Promise(() => {}); };
-  const LABEL = {
-    k_ua: 'Heat loss through walls and roof (k_ua)', k_inf: 'Air leakage per mph of wind (k_inf)', tau_h: 'Time constant, hours (tau_h)',
-    q0: 'Heat-pump output (q0)', a_n: 'Sun through the north side (a_n)', a_e: 'Sun through the east side (a_e)',
-    a_s: 'Sun through the south side (a_s)', a_w: 'Sun through the west side (a_w)', a_roof: 'Sun on the roof (a_roof)',
+
+  const PLAIN_LABEL = {
+    k_ua: 'Heat loss through walls and roof',
+    k_inf: 'Air leakage per mph of wind',
+    tau_h: 'Thermal mass (hours to drift)',
+    q0: 'Heat-pump output',
+    a_n: 'Sun through north windows',
+    a_e: 'Sun through east windows',
+    a_s: 'Sun through south windows',
+    a_w: 'Sun through west windows',
+    a_roof: 'Sun on the roof',
   };
 
-  // colours from the page's tokens when part A's stylesheet defines them; the brief's values otherwise
+  function paramCells(p, season) {
+    const plain = (p === 'q0' && season === 'cooling') ? 'Heat the heat pump removes' : (PLAIN_LABEL[p] || p.replace(/_/g, ' '));
+    return [
+      h('span', { class: 'g-plain' }, plain),
+      h('span', { class: 'g-tech' }, plain + ' (' + p + ')'),
+    ];
+  }
+
+  function isDark() {
+    const t = document.documentElement.dataset.theme;
+    if (t === 'dark') return true;
+    if (t === 'light') return false;
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+
+  // colors from the page's tokens when the stylesheet defines them; clean defaults otherwise
   function palette() {
-    const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const dark = isDark();
     const root = getComputedStyle(document.documentElement);
     const pick = (name, light, darkv) => root.getPropertyValue(name).trim() || (dark ? darkv : light);
     return {
-      ink: pick('--ink', '#1E2A36', '#E3E8EE'), ink2: pick('--ink-2', '#5B6878', '#98A4B3'),
-      rule: pick('--rule', '#CBD3DC', '#2C3642'), action: pick('--action', '#2F6FA6', '#7DB2E3'),
+      ink: pick('--ink', '#1E2A36', '#E3E8EE'),
+      ink2: pick('--ink-2', '#5B6878', '#98A4B3'),
+      rule: pick('--rule', '#CBD3DC', '#2C3642'),
+      action: pick('--action', '#2F6FA6', '#7DB2E3'),
     };
   }
 
   let chart = null;
   let resizeHooked = false;
   let entries = [];
+  let lastChartRows = null;
+  let lastChartSeason = 'heating';
+
+  function saveJob(jobId, started) {
+    try { sessionStorage.setItem(JOB_KEY, JSON.stringify({ job: jobId, started })); } catch (e) { /* storage disabled */ }
+  }
+  function loadJob() {
+    try {
+      const raw = sessionStorage.getItem(JOB_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.job || (Date.now() - (parsed.started || 0)) > JOB_MAX_AGE_MS) {
+        sessionStorage.removeItem(JOB_KEY);
+        return null;
+      }
+      return parsed;
+    } catch (e) { return null; }
+  }
+  function clearJob() {
+    try { sessionStorage.removeItem(JOB_KEY); } catch (e) { /* ignore */ }
+  }
 
   function clear() {
     for (const id of ['cmp-answer', 'cmp-status', 'cmp-headline', 'cmp-notes', 'cmp-params', 'cmp-caveats']) $(id).replaceChildren();
     $('cmp-caveats').hidden = true;
-    if (chart) chart.clear();
+    lastChartRows = null;
+    if (chart && !(chart.isDisposed && chart.isDisposed())) chart.clear();
     $('cmp-chart').hidden = true;
     $('cmp-chart-empty').hidden = false;
   }
@@ -127,7 +178,7 @@
       out.push(h('p', { class: 'waiting' }, 'Thermostat configuration changes inside the periods: ' + d.config_changes.map(c => day(c.date) + ' (' + c.field + ')').join(', ') + '. Pick periods that do not include them.'));
     }
     if (d.before_range_f) {
-      out.push(h('p', { class: 'waiting' }, 'The before period ran from ' + num(d.before_range_f[0], 0) + ' to ' + num(d.before_range_f[1], 0) + ' °F outdoors'
+      out.push(h('p', { class: 'waiting' }, 'The before period ran from ' + num(d.before_range_f[0], 0) + ' to ' + num(d.before_range_f[1], 0) + '\u00A0°F outdoors'
         + (d.days_outside != null ? '; ' + d.days_outside + ' after day(s) fall outside that' : '') + '. Pick a before period with colder or milder days to match.'));
     }
     return out;
@@ -141,10 +192,10 @@
     if (d.method === 'thermal model') rows.push(row('Thermal model (the headline)', j.values.savings_pct_model, j.intervals.savings_pct_model));
     rows.push(row('Statistical baseline (runtime against outdoor temperature, wind and sun)', j.values.savings_pct_statistical, j.intervals.savings_pct_statistical));
     const per = d.method === 'thermal model'
-      ? ['Per day: ' + num(j.values.model_actual_min_per_day, 0) + ' min of ' + season + ' against ' + num(j.values.model_expected_min_per_day, 0)
-        + ' min the old house would have needed, over ' + (d.model ? d.model.days : '–') + ' days.']
-      : ['Per day: ' + num(j.values.actual_min_per_day, 0) + ' min of ' + season + ' against ' + num(j.values.predicted_min_per_day, 0)
-        + ' min expected with the old house. Baseline ', gradeOf(j), ', ' + j.n + ' days before, ' + (d.usable_days ? d.usable_days.after_with_weather : '–') + ' after.'];
+      ? ['Per day: ' + num(j.values.model_actual_min_per_day, 0) + '\u00A0min of ' + season + ' against ' + num(j.values.model_expected_min_per_day, 0)
+        + '\u00A0min the old house would have needed, over ' + (d.model ? d.model.days : '–') + ' days.']
+      : ['Per day: ' + num(j.values.actual_min_per_day, 0) + '\u00A0min of ' + season + ' against ' + num(j.values.predicted_min_per_day, 0)
+        + '\u00A0min expected with the old house. Baseline ', gradeOf(j), ', ' + j.n + ' days before, ' + (d.usable_days ? d.usable_days.after_with_weather : '–') + ' after.'];
     const ny = d.normal_year || {};
     return [
       h('table', { class: 'table' }, h('caption', {}, 'Both estimates of the saving (positive is less ' + season + '; ranges are 90% intervals)'),
@@ -158,7 +209,7 @@
 
   function weatherLine(w) {
     if (!w || !w.out_mean) return null;
-    const f = (k, dg, u) => w[k] ? num(w[k].before, dg) + ' ' + u + ' before and ' + num(w[k].after, dg) + ' ' + u + ' after' : '–';
+    const f = (k, dg, u) => w[k] ? num(w[k].before, dg) + '\u00A0' + u + ' before and ' + num(w[k].after, dg) + '\u00A0' + u + ' after' : '–';
     return h('p', {}, 'Mean weather: outdoors ' + f('out_mean', 1, '°F') + '; sun ' + f('sun_kwh', 1, 'kWh/m² a day') + '; wind ' + f('wind_mean', 1, 'mph')
       + (w.dew_point && ok(w.dew_point.before) && ok(w.dew_point.after) ? '; dew point (how muggy) ' + f('dew_point', 0, '°F') : '') + '.');
   }
@@ -203,7 +254,7 @@
     if (names.length) {
       params.append(h('table', { class: 'table' }, h('caption', {}, 'Thermal-model parameters before and after'),
         h('thead', {}, h('tr', {}, ['Parameter', 'Before', 'After', 'Change', 'Range'].map(x => h('th', { scope: 'col' }, x)))),
-        h('tbody', {}, names.map(p => h('tr', {}, h('th', { scope: 'row' }, (p === 'q0' && season === 'cooling' ? 'Heat the heat pump removes (q0)' : LABEL[p]) || p), h('td', {}, sig(pc[p].before)), h('td', {}, sig(pc[p].after)),
+        h('tbody', {}, names.map(p => h('tr', {}, h('th', { scope: 'row' }, ...paramCells(p, season)), h('td', {}, sig(pc[p].before)), h('td', {}, sig(pc[p].after)),
           h('td', {}, signed(pc[p].change_pct, 0) + '%'), h('td', {}, pc[p].interval ? signed(pc[p].interval[0], 0) + ' to ' + signed(pc[p].interval[1], 0) + '%' : '–'))))));
       const w = d.physical_windows;
       if (w) params.append(h('p', {}, 'Fitted on ' + span2(w.before) + ' and ' + span2(w.after) + '.'));
@@ -217,10 +268,12 @@
   function drawChart(rows, season) {
     const el = $('cmp-chart');
     if (!window.echarts || !rows.length) return;
+    lastChartRows = rows;
+    lastChartSeason = season;
     el.hidden = false;
     $('cmp-chart-empty').hidden = true;
     const c = palette();
-    chart = chart || echarts.init(el);
+    if (!chart || (chart.isDisposed && chart.isDisposed())) chart = echarts.init(el);
     const pick = (period, key) => rows.filter(r => r.period === period).map(r => [r.date, r[key]]);
     const series = [
       { name: 'Before: what happened', type: 'scatter', symbolSize: 6, color: c.ink2, data: pick('before', 'actual') },
@@ -233,25 +286,136 @@
     }
     chart.setOption({
       animation: false,
-      tooltip: { trigger: 'axis' },
-      legend: { bottom: 0, type: 'plain', itemGap: 10, textStyle: { color: c.ink2 } },
+      tooltip: { trigger: 'axis', confine: true },
+      legend: { bottom: 0, type: 'plain', itemGap: 10, textStyle: { color: c.ink } },
       grid: { left: 48, right: 16, top: 32, bottom: 72 },
-      xAxis: { type: 'time', axisLine: { lineStyle: { color: c.ink } }, axisLabel: { color: c.ink2 }, splitLine: { show: false } },
+      xAxis: { type: 'time', axisLine: { lineStyle: { color: c.rule } }, axisLabel: { color: c.ink2 }, splitLine: { show: false } },
       yAxis: { type: 'value', name: season + ' min a day', nameTextStyle: { color: c.ink2, align: 'left' }, axisLabel: { color: c.ink2 }, splitLine: { lineStyle: { color: c.rule } } },
       series,
     }, true);
     chart.resize();
-    if (!resizeHooked) { window.addEventListener('resize', () => chart && chart.resize()); resizeHooked = true; }
+    if (!resizeHooked) {
+      let rt = null;
+      window.addEventListener('resize', () => {
+        clearTimeout(rt);
+        rt = setTimeout(() => { if (chart && !(chart.isDisposed && chart.isDisposed())) chart.resize(); }, 100);
+      });
+      resizeHooked = true;
+    }
   }
 
-  // ---- background job: POST, then poll until done; the buttons stay disabled meanwhile, and an older run's answer is ignored
+  window.addEventListener('hvac:themechange', () => {
+    if (lastChartRows && lastChartRows.length) drawChart(lastChartRows, lastChartSeason);
+  });
+
+  // ---- background job: POST, then poll until done; persists job ID in sessionStorage with cancel & progress
   let seq = 0;
+  let activeTick = null;
+  let isRunning = false;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  function ensureBusyControls() {
+    const busy = $('cmp-busy');
+    if (!busy) return {};
+    let bar = $('cmp-busy-bar');
+    let fill = $('cmp-busy-fill');
+    let cancelBtn = $('cmp-busy-cancel');
+    if (!cancelBtn) {
+      cancelBtn = h('button', { type: 'button', id: 'cmp-busy-cancel', class: 'btn small' }, 'Cancel');
+      cancelBtn.style.marginLeft = '10px';
+      cancelBtn.addEventListener('click', () => {
+        seq += 1;
+        clearInterval(activeTick);
+        activeTick = null;
+        clearJob();
+        setRunning(false);
+        toast('Comparison cancelled.', 'info');
+      });
+      busy.append(' ', cancelBtn);
+    }
+    if (!bar) {
+      fill = h('i', { id: 'cmp-busy-fill' });
+      bar = h('div', { id: 'cmp-busy-bar', class: 'meter-bar', role: 'progressbar', 'aria-label': 'Comparison progress', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '4' }, fill);
+      bar.style.marginTop = '8px';
+      busy.append(bar);
+    }
+    return { bar, fill, cancelBtn };
+  }
+
+  function updateProgress(started) {
+    const s = Math.max(0, Math.round((Date.now() - started) / 1000));
+    const busyElapsed = $('cmp-busy-elapsed');
+    if (busyElapsed) {
+      busyElapsed.textContent = s >= 2 ? ' (' + (s < 60 ? s + '\u00A0s' : Math.floor(s / 60) + '\u00A0min ' + (s % 60) + '\u00A0s') + ' so far)' : '';
+    }
+    const pct = Math.min(94, Math.max(4, Math.round((1 - Math.exp(-s / EST_SECONDS)) * 96)));
+    const bar = $('cmp-busy-bar');
+    const fill = $('cmp-busy-fill');
+    if (bar) bar.setAttribute('aria-valuenow', String(pct));
+    if (fill) fill.style.width = pct + '%';
+  }
+
   function setRunning(on) {
+    isRunning = on;
     for (const b of document.querySelectorAll('#cmp-log button, #cmp-dates button')) b.disabled = on;
     if (!on && !entries.length) $('cmp-log').querySelector('button').disabled = true;
+    const { bar, cancelBtn } = ensureBusyControls();
+    if (bar) bar.hidden = !on;
+    if (cancelBtn) cancelBtn.hidden = !on;
     $('cmp-busy').hidden = !on;
-    document.querySelector('.tools').setAttribute('aria-busy', on ? 'true' : 'false');
+    if (!on && $('cmp-busy-elapsed')) $('cmp-busy-elapsed').textContent = '';
+    const tools = document.querySelector('.tools');
+    if (tools) tools.setAttribute('aria-busy', on ? 'true' : 'false');
+  }
+
+  async function pollJob(jobId, mine) {
+    let r = { status: 202 };
+    let j = { job: jobId };
+    while (r.status === 202) {
+      await sleep(3000);
+      if (mine !== seq) return null;
+      r = await fetch('/api/compare/jobs/' + encodeURIComponent(j.job));
+      if (r.status === 401) return redirectLogin();
+      j = await r.json().catch(() => ({}));
+      if (r.status === 404) {
+        clearJob();
+        throw new Error(typeof j.detail === 'string' ? j.detail : 'this comparison is no longer available; run it again');
+      }
+      if (r.status !== 200 && r.status !== 202) {
+        clearJob();
+        throw new Error(typeof j.detail === 'string' ? j.detail : 'the server answered HTTP ' + r.status);
+      }
+    }
+    clearJob();
+    return j;
+  }
+
+  async function resumeSavedJob(saved) {
+    if (isRunning) return;
+    const mine = ++seq;
+    const started = saved.started || Date.now();
+    setRunning(true);
+    const busySay = $('cmp-busy-say') || $('cmp-busy');
+    busySay.textContent = 'Resuming comparison… this takes about 3 minutes for each season.';
+    updateProgress(started);
+    clearInterval(activeTick);
+    activeTick = setInterval(() => updateProgress(started), 1000);
+    try {
+      const j = await pollJob(saved.job, mine);
+      if (!j || mine !== seq) return;
+      render(j);
+      toast('Comparison finished.', 'ok');
+    } catch (err) {
+      if (mine !== seq) return;
+      clear();
+      $('cmp-answer').append(h('p', { class: 'status-problem' }, 'The previous comparison could not be resumed: ' + err.message + '.'));
+    } finally {
+      if (mine === seq) {
+        clearInterval(activeTick);
+        activeTick = null;
+        setRunning(false);
+      }
+    }
   }
 
   async function run(body) {
@@ -259,40 +423,34 @@
     setRunning(true);
     const started = Date.now();
     const busySay = $('cmp-busy-say') || $('cmp-busy');
-    const busyElapsed = $('cmp-busy-elapsed');
-    busySay.textContent = 'Comparing… this takes about 3 minutes for each season. You can leave this page open.';
-    if (busyElapsed) busyElapsed.textContent = '';
-    const say = () => {
-      const s = Math.round((Date.now() - started) / 1000);
-      if (busyElapsed) {
-        busyElapsed.textContent = s >= 5 ? ' (' + (s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s') + ' so far)' : '';
-      }
-    };
-    const tick = setInterval(say, 1000);
+    busySay.textContent = 'Comparing… this takes about 3 minutes for each season. You can switch tabs and return.';
+    updateProgress(started);
+    clearInterval(activeTick);
+    activeTick = setInterval(() => updateProgress(started), 1000);
     try {
       let r = await fetch('/api/compare', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (r.status === 401) return redirectLogin();
       let j = await r.json();
       if (r.status !== 200 && r.status !== 202) throw new Error(typeof j.detail === 'string' ? j.detail : 'the server answered HTTP ' + r.status);
-      while (r.status === 202) {
-        await sleep(3000);
-        if (mine !== seq) return;
-        r = await fetch('/api/compare/jobs/' + encodeURIComponent(j.job));
-        if (r.status === 401) return redirectLogin();
-        j = await r.json();
-        if (r.status === 404) throw new Error(typeof j.detail === 'string' ? j.detail : 'this comparison is no longer available; run it again');
-        if (r.status !== 200 && r.status !== 202) throw new Error(typeof j.detail === 'string' ? j.detail : 'the server answered HTTP ' + r.status);
+      if (r.status === 202 && j.job) {
+        saveJob(j.job, started);
+        j = await pollJob(j.job, mine);
+        if (!j) return;
       }
       if (mine !== seq) return;
       render(j);
+      toast('Comparison finished.', 'ok');
     } catch (err) {
+      clearJob();
       if (mine !== seq) return;
       clear();
       $('cmp-answer').append(h('p', { class: 'status-problem' }, 'The comparison could not run: ' + err.message + '. Check the dates and try again.'));
     } finally {
-      clearInterval(tick);
-      if (busyElapsed) busyElapsed.textContent = '';
-      if (mine === seq) setRunning(false);
+      if (mine === seq) {
+        clearInterval(activeTick);
+        activeTick = null;
+        setRunning(false);
+      }
     }
   }
 
@@ -311,14 +469,16 @@
     for (const e of entries) sel.append(h('option', { value: e.id }, day(e.date) + ': ' + e.title + (e.category ? ' (' + e.category.replace(/_/g, ' ') + ')' : '')));
     $('cmp-log').addEventListener('submit', ev => {
       ev.preventDefault();
-      if ($('cmp-busy').hidden === false) return;
+      if (isRunning) return;
       if (sel.value) run({ log_id: Number(sel.value), days_each_side: Number($('cmp-each').value) || 60, season: $('cmp-season').value });
     });
     $('cmp-dates').addEventListener('submit', ev => {
       ev.preventDefault();
-      if ($('cmp-busy').hidden === false) return;
+      if (isRunning) return;
       run({ before_start: $('cmp-b0').value, before_end: $('cmp-b1').value, after_start: $('cmp-a0').value, after_end: $('cmp-a1').value, season: $('cmp-season').value });
     });
+    const saved = loadJob();
+    if (saved) resumeSavedJob(saved);
   }
   main().catch(err => {
     $('cmp-answer').replaceChildren(h('p', { class: 'status-problem' }, 'This page could not load: ' + err.message + '. Reload the page to try again.'));

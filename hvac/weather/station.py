@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import inspect
 import io
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from datetime import date, timedelta
 
 import aiohttp
@@ -34,6 +36,7 @@ NWS_HEADERS = {"User-Agent": USER_AGENT, "Accept": "application/geo+json"}
 
 STATION_RE = re.compile(r"^[A-Z0-9]{3,5}$")
 ICAO_K_RE = re.compile(r"^K[A-Z0-9]{3}$")
+ICAO_US_RE = re.compile(r"^(?:K[A-Z0-9]{3}|(?:PA|PH|TJ)[A-Z0-9]{2})$")
 ICAO_4_RE = re.compile(r"^[A-Z][A-Z0-9]{3}$")
 HISTORY_CHUNK_DAYS = 90
 HISTORY_TIMEOUT_S = 90
@@ -63,10 +66,18 @@ def clean_station(code: str) -> str:
 
 
 def iem_station_code(station: str) -> str:
-    """Convert a 4-letter US ICAO code (``KORD``) to the 3-letter IEM ASOS code (``ORD``)."""
+    """Convert a 4-letter US ICAO code to the identifier used by IEM's ASOS archive.
+
+    CONUS ``K...`` stations are stored in IEM under their 3-letter FAA LID (``KORD`` -> ``ORD``),
+    whereas Alaska (``PA..``), Hawaii (``PH..``), and Puerto Rico (``TJ..``) stations are stored in
+    IEM under their full 4-letter ICAO code (``PANC``, ``PHNL``, ``TJSJ``).
+    """
     code = clean_station(station)
-    if len(code) == 4 and code.startswith("K"):
-        return code[1:]
+    if len(code) == 4:
+        if code.startswith(("PA", "PH", "TJ")):
+            return code
+        if code.startswith("K"):
+            return code[1:]
     return code
 
 
@@ -85,9 +96,15 @@ def _temp_f(obj: dict | None) -> float:
     if not isinstance(obj, dict) or obj.get("value") is None:
         return float("nan")
     try:
-        return float(obj["value"]) * 9.0 / 5.0 + 32.0
+        val = float(obj["value"])
     except (TypeError, ValueError):
         return float("nan")
+    unit = str(obj.get("unitCode") or "").strip().lower()
+    if unit.endswith("degf") or unit in ("f", "°f"):
+        return val
+    if unit.endswith(":k") or unit == "k":
+        return (val - 273.15) * 9.0 / 5.0 + 32.0
+    return val * 9.0 / 5.0 + 32.0
 
 
 def _num(obj: dict | None) -> float:
@@ -355,7 +372,7 @@ async def discover_station(http, lat: float, lon: float) -> tuple[str, str] | No
     if not candidates:
         return None
     nearby = candidates[:10]
-    for pattern in (ICAO_K_RE, ICAO_4_RE):
+    for pattern in (ICAO_US_RE, ICAO_4_RE):
         hit = next((c for c in nearby if pattern.fullmatch(c[0])), None)
         if hit is not None:
             return hit
@@ -384,20 +401,47 @@ async def fetch_recent(http, station_id: str, limit: int = 120, hours: int = 48)
         msg = str(exc).strip()
         log.warning("AWC METAR fetch failed for %s (%s); falling back to NWS", sid, f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__)
     url = NWS_OBS_URL.format(station=sid)
-    async with http.get(url, params={"limit": str(limit)}, headers=NWS_HEADERS) as resp:
-        resp.raise_for_status()
-        payload = await resp.json(content_type=None)
-    return to_weather_frames(parse_nws_observations(payload))
+    payload = None
+    for attempt in range(2):
+        try:
+            async with http.get(url, params={"limit": str(limit)}, headers=NWS_HEADERS) as resp:
+                if getattr(resp, "status", 200) in (429, 500, 502, 503, 504) and attempt < 1:
+                    await asyncio.sleep(1.5)
+                    continue
+                resp.raise_for_status()
+                payload = await resp.json(content_type=None)
+                break
+        except aiohttp.ClientResponseError as exc:
+            if (exc.status < 500 and exc.status != 429) or attempt >= 1:
+                raise
+            await asyncio.sleep(1.5)
+        except (aiohttp.ClientError, TimeoutError, OSError):
+            if attempt >= 1:
+                raise
+            await asyncio.sleep(1.5)
+    return to_weather_frames(parse_nws_observations(payload or {}))
 
 
-async def fetch_history(http, station_id: str, start: date, end: date) -> tuple[pd.DataFrame, pd.DataFrame]:
+async def fetch_history(
+    http,
+    station_id: str,
+    start: date,
+    end: date,
+    *,
+    on_chunk: Callable[[pd.DataFrame, pd.DataFrame], Awaitable[None] | None] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Fetch historical ASOS/AWOS METAR observations from Iowa Environmental Mesonet for ``[start, end]`` (inclusive),
-    chunked into 90-day windows with a 90-second per-request timeout."""
+    chunked into 90-day windows with a 90-second per-request timeout.
+
+    When ``on_chunk`` is provided, each 90-day chunk is aligned and flushed incrementally via ``on_chunk(df_15m, df_1h)``
+    (preserving boundary continuity with the preceding chunk's final observation) so partial progress survives errors.
+    """
     if start > end:
         return to_weather_frames(parse_iem_csv(""))
     iem_code = iem_station_code(station_id)
     timeout = aiohttp.ClientTimeout(total=HISTORY_TIMEOUT_S)
     raw_chunks: list[pd.DataFrame] = []
+    prev_tail: pd.DataFrame | None = None
     chunk_start = start
     while chunk_start <= end:
         chunk_end = min(chunk_start + timedelta(days=HISTORY_CHUNK_DAYS - 1), end)
@@ -415,18 +459,35 @@ async def fetch_history(http, station_id: str, start: date, end: date) -> tuple[
         for attempt in range(2):
             try:
                 async with http.get(IEM_ASOS_URL, params=params, headers={"User-Agent": USER_AGENT}, timeout=timeout) as resp:
+                    if getattr(resp, "status", 200) in (429, 500, 502, 503, 504) and attempt < 1:
+                        await asyncio.sleep(2.0)
+                        continue
                     resp.raise_for_status()
                     text = await resp.text()
                 break
+            except aiohttp.ClientResponseError as exc:
+                if (exc.status < 500 and exc.status != 429) or attempt >= 1:
+                    raise
+                await asyncio.sleep(2.0)
             except (aiohttp.ClientError, TimeoutError, OSError):
                 if attempt >= 1:
                     raise
                 await asyncio.sleep(2.0)
         parsed = parse_iem_csv(text)
         if not parsed.empty:
-            raw_chunks.append(parsed)
+            if on_chunk is not None:
+                chunk_raw = pd.concat([prev_tail, parsed]) if prev_tail is not None else parsed
+                chunk_raw = chunk_raw.sort_index()
+                chunk_raw = chunk_raw[~chunk_raw.index.duplicated(keep="last")]
+                df_15m, df_1h = to_weather_frames(chunk_raw)
+                res = on_chunk(df_15m, df_1h)
+                if inspect.isawaitable(res):
+                    await res
+                prev_tail = parsed.iloc[[-1]]
+            else:
+                raw_chunks.append(parsed)
         chunk_start = chunk_end + timedelta(days=1)
-    if not raw_chunks:
+    if on_chunk is not None or not raw_chunks:
         return to_weather_frames(parse_iem_csv(""))
     combined = pd.concat(raw_chunks).sort_index()
     combined = combined[~combined.index.duplicated(keep="last")]

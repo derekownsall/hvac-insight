@@ -1,6 +1,7 @@
-/* "Your heat pump" page. Self-contained (the shared app.js is not touched); text goes in with textContent only. */
+/* "Your heat pump" page. Text goes in with textContent only. */
 'use strict';
 (function () {
+  const Core = window.HVACCore || {};
   const $ = id => document.getElementById(id);
   const h = (tag, attrs, ...kids) => {
     const e = document.createElement(tag);
@@ -8,6 +9,7 @@
     for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid.nodeType ? kid : String(kid));
     return e;
   };
+  const toast = (msg, kind) => { if (Core.toast) Core.toast(msg, kind); };
   const isNum = v => typeof v === 'number' && isFinite(v);
   const thousands = v => isNum(v) ? Math.round(v).toLocaleString('en-US') : '–';
   const plain = v => isNum(v) ? String(+v.toFixed(2)) : '–';
@@ -33,7 +35,7 @@
     if (row.value == null) return '–';
     if (!isNum(row.value)) return String(row.value);
     const big = row.unit === 'BTU/h';
-    return (big ? thousands(row.value) : plain(row.value)) + (row.unit ? ' ' + row.unit : '');
+    return (big ? thousands(row.value) : plain(row.value)) + (row.unit ? '\u00A0' + row.unit : '');
   }
 
   function showCurrent(j) {
@@ -57,7 +59,7 @@
     }
     const body = $('hp-table').tBodies[0];
     body.replaceChildren(...j.table.filter(r => r.value != null || cur.source !== 'none').map(r =>
-      h('tr', {}, h('th', { scope: 'row' }, r.label), h('td', { class: 'num' }, valueText(r)), h('td', { class: 'hp-meaning' }, r.meaning))));
+      h('tr', {}, h('th', { scope: 'row' }, r.label), h('td', { class: 'tnum' }, valueText(r)), h('td', { class: 'hp-meaning' }, r.meaning))));
     $('hp-table').hidden = !body.rows.length;
     $('hp-hint').textContent = j.hints.note + (cur.outdoor_model ? '' : ' So the model number has to come from the label on the outdoor unit.');
     const input = $('hp-model');
@@ -86,11 +88,11 @@
         h('td', {}, radio),
         h('td', { class: 'hp-left' }, h('label', { for: id }, r.indoor_model || '(none)'), notes),
         h('td', { class: 'hp-left' }, r.ahri_refs.join(', ')),
-        h('td', { class: 'num' }, [r.btuh_47, r.btuh_17, r.btuh_5].map(thousands).join(' / ')),
-        h('td', { class: 'num' }, thousands(r.cooling_btuh)),
-        h('td', { class: 'num' }, plain(r.seer2)),
-        h('td', { class: 'num' }, plain(r.hspf2)),
-        h('td', { class: 'num' }, plain(r.cop_5f)));
+        h('td', { class: 'tnum' }, [r.btuh_47, r.btuh_17, r.btuh_5].map(thousands).join(' / ')),
+        h('td', { class: 'tnum' }, thousands(r.cooling_btuh)),
+        h('td', { class: 'tnum' }, plain(r.seer2)),
+        h('td', { class: 'tnum' }, plain(r.hspf2)),
+        h('td', { class: 'tnum' }, plain(r.cop_5f)));
       if (stored(r)) { radio.checked = true; chosen = r; $('hp-apply').disabled = false; }
       return tr;
     }));
@@ -131,9 +133,11 @@
       msg.textContent = 'Stored the ratings of AHRI ' + res.current.ahri_ref + '.' +
         (res.recompute ? ' The rated capacities changed, so the thermal model\'s past windows are recomputed tonight.' : ' The heat capacities were already the same, so no analysis needs recomputing.') +
         (res.kept.length ? ' The record has no value for ' + res.kept.join(', ') + '; those were left as they were.' : '');
+      toast('Stored AHRI ' + res.current.ahri_ref + ' ratings.', 'ok');
     } catch (err) {
       msg.className = 'status-problem';
       msg.textContent = 'Not stored: ' + err.message + '.';
+      toast('Could not store ratings: ' + err.message, 'error');
       $('hp-apply').disabled = false;
     }
   }

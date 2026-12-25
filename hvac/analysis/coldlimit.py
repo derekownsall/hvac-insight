@@ -33,13 +33,13 @@ from datetime import datetime
 
 import numpy as np
 import pandas as pd
-from scipy import optimize
+from scipy import optimize, special
 from statsmodels.regression.quantile_regression import QuantReg
 
 from hvac import config
 from hvac.analysis import rc_model, towt
 from hvac.analysis.frames import as_utc_ts, hourly_frame, load_gaps, load_samples
-from hvac.analysis.stats import AnalysisResult
+from hvac.analysis.stats import AnalysisResult, bootstrap_interval
 from hvac.analysis.direction import effective_mode_name
 from hvac.weather.store import LINEAR_COLUMNS, load_weather
 
@@ -56,8 +56,9 @@ MIN_CANNOT_HOLD_HOURS = 5       # flagged & unflagged hours needed for logistic 
 CANNOT_HOLD_RUN_FRAC = 0.98
 CANNOT_HOLD_DEFICIT_F = 1.0
 CANNOT_HOLD_STABLE_H = 3
-QUANTILE_MIN_DUTY = 0.3         # fit q90 only on hours with duty > 0.3 or To < BP - 15 F
-QUANTILE_COLD_OFFSET_F = 15.0
+QUANTILE_MIN_DUTY = 0.3         # legacy constant retained for callers
+QUANTILE_COLD_OFFSET_F = 15.0   # legacy constant retained for callers
+QUANTILE_TEMP_MARGIN_F = 3.0    # predictor-only margin past balance point (avoids outcome-truncation bias)
 QUANTILE = 0.9
 N_BOOT = 200
 N_DRAWS = 500
@@ -248,12 +249,21 @@ def _logistic_limit(temp: np.ndarray, flagged: np.ndarray, direction: str = "col
         return None, "outdoor temperature has no spread across the hours"
     tc = (t - mu) / scale
 
-    def nll(params: np.ndarray) -> float:
-        z = np.clip(params[0] + params[1] * tc, -30.0, 30.0)
-        return float(np.sum(np.logaddexp(0.0, z) - y * z) + 1e-3 * params[1] ** 2)
+    def nll_and_grad(params: np.ndarray) -> tuple[float, np.ndarray]:
+        z = params[0] + params[1] * tc
+        p = special.expit(z)
+        nll = float(
+            np.sum(np.maximum(z, 0.0) - y * z + np.log1p(np.exp(-np.abs(z))))
+            + 0.01 * (params[0] ** 2 + params[1] ** 2)
+        )
+        diff = p - y
+        grad = np.array([float(np.sum(diff) + 0.02 * params[0]), float(np.sum(diff * tc) + 0.02 * params[1])], dtype="float64")
+        return nll, grad
 
     init_b = -1.0 if direction == "cold" else 1.0
-    res = optimize.minimize(nll, np.array([0.0, init_b]), method="BFGS")
+    res = optimize.minimize(nll_and_grad, np.array([0.0, init_b]), jac=True, method="BFGS")
+    if not res.success:
+        return None, "logistic fit did not converge"
     a_c, b_c = float(res.x[0]), float(res.x[1])
     b = b_c / scale
     a = a_c - b * mu
@@ -287,8 +297,8 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
         return AnalysisResult.refuse(
             EMPIRICAL, f"{n} sun-free heating hours below {bp:.0f} °F at the usual setpoint so far (setback and recovery hours do not count), "
                        f"{cold} of them below {COLD_F:.0f} °F; need " + " and ".join(needs), n=n)
-    # Fit q90 only on hours with duty > 0.3 or To < BP - 15 F (fall back if too few remain)
-    q_fit = q[(q["run_frac"] > QUANTILE_MIN_DUTY) | (q["temp"] < bp - QUANTILE_COLD_OFFSET_F)]
+    # Filter strictly on predictor temperature below balance point (no dependent-variable run_frac truncation bias)
+    q_fit = q[q["temp"] < bp - QUANTILE_TEMP_MARGIN_F]
     if len(q_fit) < 20:
         q_fit = q
     temp, run = q_fit["temp"].to_numpy(), q_fit["run_frac"].to_numpy()
@@ -311,7 +321,10 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
             draws.append(got[0])
     intervals: dict[str, tuple[float, float]] = {}
     if len(draws) >= 0.8 * n_boot:
-        lo, hi = np.percentile(draws, INTERVAL)
+        if len(rows_by_day) >= 2:
+            lo, hi = bootstrap_interval(draws, cont_limit, len(rows_by_day), level=0.95, robust=True)
+        else:
+            lo, hi = np.percentile(draws, INTERVAL)
         intervals["continuous_run_f"] = (float(lo), float(hi))
 
     # Cannot-hold logistic limit on qualifying heating hours with finite indoor/setpoint flags
@@ -340,7 +353,10 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
             if got[0] is not None:
                 ch_draws.append(got[0])
         if len(ch_draws) >= 0.5 * n_boot:
-            lo, hi = np.percentile(ch_draws, INTERVAL)
+            if len(ch_rows) >= 2:
+                lo, hi = bootstrap_interval(ch_draws, ch_limit, len(ch_rows), level=0.95, robust=True)
+            else:
+                lo, hi = np.percentile(ch_draws, INTERVAL)
             intervals["cannot_hold_f"] = (float(lo), float(hi))
             intervals["limit_f"] = (float(lo), float(hi))
     else:
@@ -405,15 +421,20 @@ def _limit_from(theta: np.ndarray, setpoint: float, wind: float) -> np.ndarray:
 
 
 def _sample_theta(fit: rc_model.RCFit, n: int, seed: int) -> np.ndarray:
-    """``n`` parameter vectors from N(theta, cov). Rows of unknown variance are held fixed; a covariance that
-    is not positive semi-definite is repaired by clipping its negative eigenvalues."""
+    """``n`` parameter vectors from N(theta, cov), clipped to physical parameter bounds. Rows of unknown variance
+    are held fixed; a covariance that is not positive semi-definite is repaired by clipping negative eigenvalues."""
     theta = fit.theta()
     cov = np.nan_to_num(np.asarray(fit.cov, dtype="float64"))
     cov = (cov + cov.T) / 2
     w, v = np.linalg.eigh(cov)
     root = v * np.sqrt(np.clip(w, 0.0, None))
     z = np.random.default_rng(seed).standard_normal((n, len(theta)))
-    return theta + z @ root.T
+    sample = theta + z @ root.T
+    sp = rc_model._space(fit.mode)
+    fixed = np.diag(cov) <= 0.0
+    sample = np.clip(sample, sp.lo[None, :], sp.hi[None, :])
+    sample[:, fixed] = theta[fixed]
+    return sample
 
 
 def physical(fit: rc_model.RCFit, setpoint: float, n_draws: int = N_DRAWS, seed: int = 0) -> AnalysisResult:
@@ -441,14 +462,14 @@ def physical(fit: rc_model.RCFit, setpoint: float, n_draws: int = N_DRAWS, seed:
 
 
 # ---------------------------------------------------------------------------------- hold time
-def hold_time(fit: rc_model.RCFit, ti0: float, to: float, drop_f: float = HOLD_DROP_F) -> float | None:
+def hold_time(fit: rc_model.RCFit, ti0: float, to: float, drop_f: float = HOLD_DROP_F, wind: float = 0.0) -> float | None:
     """Hours for the house to fall ``drop_f`` degrees from a reading of ``ti0`` with the equipment off, at a
-    constant outdoor temperature ``to``, no sun and night-time internal gains; None if it never does in 72 h."""
+    constant outdoor temperature ``to``, wind ``wind`` mph, no sun and night-time internal gains; None if it never does in 72 h."""
     n = int(HOLD_MAX_H * 12)
     c_off = fit.params["c_off"]
     start = float(ti0) - c_off  # the model's air temperature behind that reading
     sim = rc_model.simulate(
-        fit, np.full(n, float(to)), np.zeros(n), np.zeros((n, 5)), np.zeros(n, dtype=int), np.full(n, float(ti0)),
+        fit, np.full(n, float(to)), np.full(n, float(wind)), np.zeros((n, 5)), np.zeros(n, dtype=int), np.full(n, float(ti0)),
         (start, start), "heat", heat_on=False, substeps=1,
     )
     below = np.nonzero(sim.ti <= start - drop_f)[0]
@@ -635,8 +656,9 @@ def build_forecast(conn, now, tz: str = DEFAULT_TZ, hours: pd.DataFrame | None =
     ti = float(row["indoor_temp"]) - fit.params["c_off"]
     x0 = _initial_rc_state(conn, fit, now, tz, "heat", ti)
     frame = forecast(fit, model, fh, x0, schedule, start=now, tz=tz)
+    sim_ti = frame["sim_indoor_f"] - fit.params["c_off"]
     floor_t = min(ti, float(fh["temp"].min())) - 1.5
-    if (frame["sim_indoor_f"] < floor_t).any():
+    if not np.isfinite(sim_ti).all() or (sim_ti < floor_t).any():
         return None, "the heating thermal model forecast failed a physical sanity check"
     return frame, None
 
@@ -663,18 +685,37 @@ def keep_up_outlook(conn, now, tz: str = DEFAULT_TZ) -> dict | None:
     }
 
 
+def _outlook_signature(conn, now: pd.Timestamp, sp_col: str) -> list:
+    """Invalidate outlook cache when clock hour, current thermostat setpoint/mode, or 24h forecast changes."""
+    now_s = int(now.timestamp())
+    hour = now_s // 3600
+    row = conn.execute(
+        f"SELECT mode, action_source, {sp_col} FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1",
+        (now_s,),
+    ).fetchone()
+    state = [row[0], row[1], row[2]] if row is not None else None
+    w = conn.execute(
+        "SELECT COUNT(*), MAX(fetched_at), ROUND(SUM(COALESCE(temp, 0)), 2) "
+        "FROM weather WHERE resolution = '1h' AND ts BETWEEN ? AND ?",
+        (hour * 3600, (hour + 25) * 3600),
+    ).fetchone()
+    wx_sig = [w[0], w[1], w[2]] if w is not None else None
+    return [hour, state, wx_sig]
+
+
 def outlook_cached(conn, now, tz: str = DEFAULT_TZ) -> dict | None:
-    """``keep_up_outlook``, computed at most once per clock hour (the alert rules run every 5 minutes)."""
+    """``keep_up_outlook``, cached per clock hour and invalidated immediately if setpoint/mode or forecast changes."""
     now = as_utc_ts(now)
     key, hour = "cold_outlook", int(now.timestamp()) // 3600
+    sig = _outlook_signature(conn, now, "heat_sp")
     try:
         cached = json.loads(config.get_setting(conn, key) or "null")
     except ValueError:
         cached = None
-    if isinstance(cached, dict) and cached.get("hour") == hour:
+    if isinstance(cached, dict) and cached.get("hour") == hour and cached.get("sig") == sig:
         return cached.get("outlook")
     outlook = keep_up_outlook(conn, now, tz)
-    config.set_setting(conn, key, json.dumps({"hour": hour, "outlook": outlook}))
+    config.set_setting(conn, key, json.dumps({"hour": hour, "sig": sig, "outlook": outlook}))
     return outlook
 
 

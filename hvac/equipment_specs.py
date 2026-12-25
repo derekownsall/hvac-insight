@@ -157,10 +157,24 @@ def find_row(rows: list[dict], indoor: str | None, ahri: str | None = None) -> d
     return hits[0] if len(hits) == 1 else None
 
 
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
+
 # ---- the lookup ---------------------------------------------------------------------------------------------------------
 async def _get_json(http, params: dict):
-    async with http.get(API_URL, params=params) as resp:
+    async with http.get(API_URL, params=params, allow_redirects=False) as resp:
+        status = getattr(resp, "status", 200)
+        if status in (301, 302, 303, 307, 308):
+            raise SpecsError(f"ENERGY STAR answered with an unexpected redirect (HTTP {status}); try again later")
         resp.raise_for_status()
+        content = getattr(resp, "content", None)
+        if content is not None and hasattr(content, "iter_chunked"):
+            buf = bytearray()
+            async for chunk in content.iter_chunked(65536):
+                buf.extend(chunk)
+                if len(buf) > MAX_RESPONSE_BYTES:
+                    raise SpecsError("ENERGY STAR response was unexpectedly large; try again later")
+            return json.loads(buf.decode("utf-8"))
         return await resp.json(content_type=None)
 
 

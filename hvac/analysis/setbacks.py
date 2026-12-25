@@ -427,6 +427,7 @@ def _event_runs(fit_: RCFit, x: RCInputs, wins: list[dict], mode: str) -> list[t
     r_m = float(fit_.params.get("r_m", 0.0)) if rc_model.STRUCTURES.get(fit_.structure, {}).get("mass") else 0.0
     q0 = float(fit_.params["q0"])
     q1 = float(fit_.params["q1"])
+    q_w = float(fit_.params.get("q_w", 0.0))
     sign = 1.0 if mode == "heat" else -1.0
     for w in wins:
         sl = slice(w["i0"], w["i1"])
@@ -440,9 +441,10 @@ def _event_runs(fit_: RCFit, x: RCInputs, wins: list[dict], mode: str) -> list[t
         rb = float(sim_b.run[w["warm"]:].sum() * 5.0)
         de_over_ca = sign * ((float(sim_b.ti[-1]) - float(sim_a.ti[-1])) + r_m * (float(sim_b.tm[-1]) - float(sim_a.tm[-1])))
         to_end = float(x.to[sl][-1])
-        q_end = abs(q0 + q1 * (to_end - 32.0))
-        if math.isfinite(de_over_ca) and math.isfinite(q_end) and q_end > 0.1:
-            ra += (de_over_ca / q_end) * 60.0
+        ex_end = float(rc_model._excess(wet[-1], fit_.w_ref)) if wet is not None else 0.0
+        q_signed = sign * (q0 + q1 * (to_end - 32.0) + q_w * ex_end)
+        if math.isfinite(de_over_ca) and math.isfinite(q_signed) and q_signed > 0.1:
+            ra += (de_over_ca / q_signed) * 60.0
         res.append((ra, rb))
     return res
 
@@ -580,6 +582,25 @@ def run_measured_cool(inp: EngineInput) -> AnalysisResult:
     return _run_measured(inp, "cool")
 
 
+def _usable_sim_fit(stored: AnalysisResult | None, mode: str) -> RCFit | None:
+    """Enforce ``rc_model.usable_fit`` (rejecting physics warnings and insufficient engine fits), while still
+    accepting minimal legacy/synthetic results without stored holdout metrics when delivery sign is physical."""
+    fit_ = rc_model.usable_fit(stored, mode)
+    if fit_ is not None:
+        return fit_
+    if stored is None or not stored.ok or (stored.details or {}).get("physics_warning"):
+        return None
+    if stored.metrics or "holdout_runtime" in (stored.details or {}):
+        return None
+    cand = fit_from_result(stored, mode)
+    if cand is None or not stored.intervals:
+        return None
+    q0, q1 = cand.params["q0"], cand.params["q1"]
+    if mode == "heat":
+        return cand if min(q0 + q1 * (17.0 - 32.0), q0 + q1 * (47.0 - 32.0)) > 0.2 else None
+    return cand if max(q0 + q1 * (75.0 - 32.0), q0 + q1 * (95.0 - 32.0)) < -0.2 else None
+
+
 def _run_simulated(inp: EngineInput, mode: str) -> AnalysisResult:
     from hvac.analysis import engine
 
@@ -588,9 +609,13 @@ def _run_simulated(inp: EngineInput, mode: str) -> AnalysisResult:
     if len(events) == 0:
         return AnalysisResult.refuse(m.simulated, m.no_events)
     stored = engine.latest(inp.conn, m.rc_kind)
-    fit_ = fit_from_result(stored, mode)
+    fit_ = _usable_sim_fit(stored, mode)
     if fit_ is None:
-        why = "the thermal model has not run yet" if stored is None else (stored.refusal or "it could not be rebuilt")
+        why = "the thermal model has not run yet" if stored is None else (
+            (stored.details or {}).get("physics_warning")
+            or stored.refusal
+            or ("model confidence is still insufficient" if stored.grade == "insufficient" else "it could not be rebuilt")
+        )
         return AnalysisResult.refuse(m.simulated, f"the {m.season} thermal model is not available yet ({why})")
     tz = _tz(inp)
     start, end = max(pd.Timestamp(inp.start), pd.Timestamp(inp.baseline_start)), pd.Timestamp(inp.end)

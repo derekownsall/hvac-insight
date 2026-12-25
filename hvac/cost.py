@@ -20,6 +20,7 @@ FULL_CONFIDENCE_MINUTES = 180      # >= 3 running hours + >= 10 F outdoor temper
 MIN_RUNNING_TEMP_SPAN_F = 10.0
 LOOK_BACK_S = 400 * 86400
 BTUH_PER_WATT = 3.412142
+RUNNING_MIN_W = 150.0              # below this the compressor is idle/standby (consistent with expected.py)
 
 
 # one row per minute and circuit while running, then the two averages: all in the database, not reading by reading
@@ -32,7 +33,7 @@ per(circuit, minute, watts) AS MATERIALIZED (
     WHERE p.watts IS NOT NULL AND p.watts >= 0 GROUP BY 1, 2)
 SELECT COUNT(*), AVG(o.watts), AVG(i.watts) FROM per AS o
 LEFT JOIN per AS i ON i.circuit = 'air_handler' AND i.minute = o.minute
-WHERE o.circuit = 'heat_pump'
+WHERE o.circuit = 'heat_pump' AND o.watts >= ?
 """
 
 
@@ -82,7 +83,7 @@ def _measured(conn: sqlite3.Connection, mode: str = "heat") -> dict | None:
         return None
     since = newest - LOOK_BACK_S
     running = [r for r in running if r[1] > since]
-    count, outdoor, indoor = conn.execute(_MEASURED, (json.dumps(running), since)).fetchone()
+    count, outdoor, indoor = conn.execute(_MEASURED, (json.dumps(running), since, RUNNING_MIN_W)).fetchone()
     if count < MIN_RUNNING_MINUTES:
         return None
     watts = outdoor + (indoor or 0.0)
@@ -91,12 +92,13 @@ def _measured(conn: sqlite3.Connection, mode: str = "heat") -> dict | None:
     what = "outdoor unit and air handler" if indoor is not None else "heat pump circuit only"
     t_span = _running_temp_span(conn, mode, running, since)
     narrow = t_span is not None and t_span < MIN_RUNNING_TEMP_SPAN_F
-    short_with_wx = t_span is not None and count < FULL_CONFIDENCE_MINUTES
-    rough = bool(narrow or short_with_wx)
+    rough = bool(t_span is None or t_span < MIN_RUNNING_TEMP_SPAN_F or count < FULL_CONFIDENCE_MINUTES)
     caveat = ""
-    if narrow:
+    if t_span is None:
+        caveat = "; outdoor temperature range unknown"
+    elif narrow:
         caveat = f"; narrow {t_span:.0f} °F outdoor temperature range so far"
-    elif short_with_wx:
+    elif count < FULL_CONFIDENCE_MINUTES:
         caveat = "; under 3 running hours so far"
     return {"kw": watts / 1000, "rough": rough,
             "source": f"measured by the power monitor over {count / 60:.0f} hours of "
@@ -109,6 +111,7 @@ def _rated(conn: sqlite3.Connection) -> dict | None:
     b5 = config.get_float(conn, "rated_btuh_5")
     hspf2, cop5 = config.get_float(conn, "hspf2"), config.get_float(conn, "cop_5f")
     units = max(1.0, config.get_float(conn, "units") or 1.0)   # outdoor units that switch on together
+    blended_var = False
     if b47 and b17 and hspf2 and b47 > 0 and b17 > 0 and hspf2 > 0:
         from hvac.analysis import expected
 
@@ -117,7 +120,8 @@ def _rated(conn: sqlite3.Connection) -> dict | None:
             b47, b17, b5 if b5 and b5 > 0 else None, hspf2, cop5 if cop5 and cop5 > 0 else None, kind
         )
         low_w, full_w, _ = expected.at(pts, 32.0)
-        typical_w = (0.5 * (low_w + full_w) if kind == "variable" else full_w) * units
+        blended_var = (kind == "variable")
+        typical_w = (0.5 * (low_w + full_w) if blended_var else full_w) * units
         kw = typical_w / 1000.0
         how = f"RESNET/AHRI performance curve ({b47 * units:,.0f} / {b17 * units:,.0f} BTU/h at 47/17 °F, HSPF2 {hspf2:g}) at 32 °F"
     elif b47 and hspf2 and hspf2 > 0:
@@ -128,9 +132,12 @@ def _rated(conn: sqlite3.Connection) -> dict | None:
         kw, how = b5_u / (cop5 * BTUH_PER_WATT) / 1000, f"{b5_u:,.0f} BTU/h at 5 °F at a COP of {cop5:g}"
     else:
         return None
+    if blended_var:
+        caveat = "It blends low- and full-speed inverter draw at 32 °F; actual draw varies with outdoor temperature"
+    else:
+        caveat = "It assumes full output, and a variable-speed unit often runs lower"
     return {"kw": kw, "rough": True,
-            "source": f"a rough estimate from the certified rating: {how}. It assumes full output, and a variable-speed "
-                      "unit often runs lower"}
+            "source": f"a rough estimate from the certified rating: {how}. {caveat}"}
 
 
 def _utility_estimated(conn: sqlite3.Connection) -> dict | None:
@@ -197,14 +204,22 @@ def per_running_hour(conn: sqlite3.Connection, day: date) -> dict | None:
 
 
 def _cooling_draw(conn: sqlite3.Connection) -> dict | None:
-    """kW while cooling: the power monitor's average over cooling, else capacity divided by SEER2 (rough)."""
+    """kW while cooling: the power monitor's average over cooling, else capacity divided by EER2 (or SEER2) (rough)."""
     measured = _measured(conn, "cool")
     if measured:
         return measured
-    btuh, seer2 = config.get_float(conn, "rated_cooling_btuh"), config.get_float(conn, "seer2")
-    if not btuh or not seer2 or seer2 <= 0:
+    btuh = config.get_float(conn, "rated_cooling_btuh")
+    if not btuh or btuh <= 0:
         return None
+    eer2 = config.get_float(conn, "eer2")
+    seer2 = config.get_float(conn, "seer2")
     units = max(1.0, config.get_float(conn, "units") or 1.0)
+    if eer2 and eer2 > 0:
+        return {"kw": btuh * units / eer2 / 1000, "rough": True,
+                "source": f"a rough estimate from the certified rating: {btuh * units:,.0f} BTU/h of cooling divided by EER2 "
+                          f"{eer2:g} (full-load 95 °F efficiency)"}
+    if not seer2 or seer2 <= 0:
+        return None
     return {"kw": btuh * units / seer2 / 1000, "rough": True,
             "source": f"a rough estimate from the certified rating: {btuh * units:,.0f} BTU/h of cooling divided by SEER2 "
                       f"{seer2:g}. It is a season's average, not what it draws at any moment"}

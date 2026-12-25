@@ -11,7 +11,7 @@
   <h1 class="ask">How is the thermostat connected?</h1>
   <p id="su-answer" class="answer"></p>
   <p id="su-restart" class="status-caution" role="status" hidden>Saved. Restart HVAC Insight for the change to take effect.</p>
-  <p class="details">Every connection only reads. HVAC Insight never changes a setting on the thermostat.</p>
+  <p class="details">Connections read live data automatically; optional Manual Control &amp; Thermal Autopilot (Dry-Run by default) only send commands when you choose.</p>
   <ul id="su-power" class="su-results" aria-label="Power sensors now"></ul>
 
   <form id="su-form" class="su-form" autocomplete="off">
@@ -85,7 +85,7 @@
         <option value="generic">Generic columns</option>
       </select></label>
     <label class="su-choice"><input type="checkbox" name="celsius" value="true"><span>Temperatures are in °C (generic files)</span></label>
-    <label class="su-field"><span>Column names, only if not recognised (one <code>field=Column name</code> per line)</span>
+    <label class="su-field"><span>Column names, only if not recognized (one <code>field=Column name</code> per line)</span>
       <textarea name="mapping" rows="3" spellcheck="false" placeholder="indoor_temp=Room temperature"></textarea></label>
     <label class="su-field">Date order, for dates such as 05/01/2026
       <select name="date_order">

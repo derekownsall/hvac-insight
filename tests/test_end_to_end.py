@@ -131,6 +131,7 @@ def test_full_pipeline_synthetic_season(season, season_conn):
                   if route.path.startswith("/api/") and "GET" in getattr(route, "methods", ()) and "{" not in route.path})
     assert {"/api/now", "/api/performance", "/api/cold", "/api/equipment", "/api/whatif", "/api/sun", "/api/setbacks"} <= set(api), api
     for path in api:
-        r = client.get(path)
+        url = "/api/events?once=1" if path == "/api/events" else path
+        r = client.get(url)
         assert r.status_code == 200, (path, r.status_code, r.text[:200])
         assert "NaN" not in r.text and "Traceback" not in r.text, path

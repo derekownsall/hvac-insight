@@ -41,13 +41,25 @@ def clean_host(text: str) -> str:
     text = re.sub(r"^https?://", "", text, flags=re.IGNORECASE).rstrip("/")
     if not _HOST.match(text):
         raise ValueError("give the Shelly's address on your network, such as 192.168.1.50")
-    host_only = text.split(":", 1)[0]
+    if text.startswith("["):
+        end_bracket = text.find("]")
+        host_only = text[1:end_bracket]
+        rest = text[end_bracket + 1:]
+        port_text = rest[1:] if rest.startswith(":") else ""
+    else:
+        host_only, _, port_text = text.partition(":")
+    if port_text:
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise ValueError("port must be between 1 and 65535")
     try:
-        ip = ipaddress.ip_address(host_only)
+        ip = ipaddress.ip_address(host_only.split("%", 1)[0])
     except ValueError:
         ip = None
-    if ip is not None and ip.is_link_local:
-        raise ValueError("link-local metadata addresses are not allowed")
+    if ip is not None:
+        mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+        if ip.is_link_local or ip == ipaddress.ip_address("fd00:ec2::254") or (mapped is not None and mapped.is_link_local):
+            raise ValueError("link-local or cloud metadata addresses are not allowed")
     return text
 
 
@@ -115,6 +127,8 @@ class ShellyClient:
                         body = await response.json(content_type=None)
                 else:
                     body = None
+        except ShellyError:
+            raise
         except ValueError:
             raise ShellyError("did not understand the answer; is this the address of a Shelly?") from None
         except Exception as exc:

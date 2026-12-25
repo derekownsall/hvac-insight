@@ -38,6 +38,7 @@
   background: var(--action-soft); border-color: var(--action); color: var(--ink);
   box-shadow: 0 0 0 1px var(--action);
 }
+.tool-buttons .preset:focus-visible { outline: 2px solid var(--action); outline-offset: 2px; }
 .wi-sliders { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px 20px; }
 .wi-slider { display: grid; grid-template-columns: 1fr 5ch; gap: 4px 10px; align-items: center; }
 .wi-slider label { grid-column: 1 / -1; }

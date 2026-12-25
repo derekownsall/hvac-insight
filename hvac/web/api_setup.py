@@ -8,6 +8,7 @@ nothing here signs in to the thermostat cloud: that is ``python -m hvac login``.
 """
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from datetime import datetime
 
@@ -16,7 +17,7 @@ from fastapi import APIRouter, Body, Form, HTTPException, Request, UploadFile
 from hvac import config
 from hvac.sources import base, csv_import, factory, shelly
 from hvac.sources import home_assistant as ha
-from hvac.web.app import db_session, get_tz, now_utc, register_router, render_page
+from hvac.web.app import connection_factory, db_session, get_tz, now_utc, register_router, render_page
 from hvac.web.api_core import validate_setting
 
 router = APIRouter()
@@ -129,9 +130,17 @@ def get_setup(request: Request):
 
 @router.post("/api/setup/find")
 async def find_devices(request: Request, payload: dict = Body(...)):
-    with db_session(request) as conn:
-        chosen, typed = _choice(conn, {k: v for k, v in payload.items() if k in ("ha_url", "ha_token")})
-        token = _token(conn, chosen["ha_url"], typed)
+    conn_factory = connection_factory(request)
+
+    def _prepare():
+        conn = conn_factory()
+        try:
+            chosen, typed = _choice(conn, {k: v for k, v in payload.items() if k in ("ha_url", "ha_token")})
+            return chosen, _token(conn, chosen["ha_url"], typed)
+        finally:
+            conn.close()
+
+    chosen, token = await asyncio.to_thread(_prepare)
     async with _http(request) as http:
         try:
             states = await ha.HomeAssistantClient(http, chosen["ha_url"], token).states()
@@ -181,10 +190,19 @@ async def _test_home_assistant(http, chosen: dict, token: str, say) -> None:
 
 @router.post("/api/setup/test")
 async def test_connection(request: Request, payload: dict = Body(...)):
-    with db_session(request) as conn:
-        chosen, typed = _choice(conn, payload)
-        _check_complete(chosen)
-        token = _token(conn, chosen["ha_url"], typed) if _uses_ha(chosen) else ""
+    conn_factory = connection_factory(request)
+
+    def _prepare():
+        conn = conn_factory()
+        try:
+            chosen, typed = _choice(conn, payload)
+            _check_complete(chosen)
+            token = _token(conn, chosen["ha_url"], typed) if _uses_ha(chosen) else ""
+            return chosen, token
+        finally:
+            conn.close()
+
+    chosen, token = await asyncio.to_thread(_prepare)
     lines: list[dict] = []
 
     def say(ok: bool, text: str) -> None:

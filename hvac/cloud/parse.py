@@ -51,6 +51,16 @@ def _int(v: Any) -> int | None:
     return int(f) if f is not None else None
 
 
+def _ts_seconds(v: Any) -> int | None:
+    """Normalize a cloud Unix timestamp: treat <= 0 as missing, and convert milliseconds (> 1e12) to seconds."""
+    n = _int(v)
+    if n is None or n <= 0:
+        return None
+    if n > 1_000_000_000_000:
+        n //= 1000
+    return n
+
+
 def _on_off(v: Any) -> bool | None:
     if not isinstance(v, str):
         return None
@@ -183,7 +193,7 @@ def parse_live(msg: dict, mac: str, received_at: int) -> Sample | None:
         preset_id=_int(action.get("active_preset_id")),
         hold_active=_flag(action.get("hold_settings_active")),
         action_source=action_source,
-        status_changed_ts=_int(action.get("equipment_status_timestamp")),
+        status_changed_ts=_ts_seconds(action.get("equipment_status_timestamp")),
     )
 
 
@@ -220,7 +230,7 @@ def parse_record(dev: dict, received_at: int) -> Sample:
         preset_id=_int(pref.get("activePresetId")),
         hold_active=_flag(pref.get("holdSettingsActive")),
         action_source=action_source,
-        status_changed_ts=_int(pref.get("equipmentStatusTimestamp")),
+        status_changed_ts=_ts_seconds(pref.get("equipmentStatusTimestamp")),
     )
 
 

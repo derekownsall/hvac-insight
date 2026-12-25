@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import socket
+import time
 from collections.abc import Callable, Iterator
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -123,7 +124,7 @@ def render_result(result: AnalysisResult | None) -> dict:
 
 # ---- per-request helpers -----------------------------------------------------------------------
 # what belongs to the home; everything else shows the heat pump picked at the top of the page
-_HOME_API = ("/api/settings", "/api/setup", "/api/systems", "/api/sensors", "/api/bills", "/api/house", "/api/health",
+_HOME_API = ("/api/settings", "/api/setup", "/api/systems", "/api/sensors", "/api/bills", "/api/house",
              "/api/alerts", "/api/control", "/api/log", "/api/attachments", "/api/tags")
 _PICKED_PAGES = ("/power", "/report")   # pages whose first render reads the picked heat pump's data
 
@@ -390,11 +391,38 @@ def _refused_host(header: str) -> str:
             f"python -m hvac settings set web_allowed_hosts {name} (separate several names with commas).")
 
 
+def _normalize_host_port(netloc: str, scheme: str) -> str:
+    """Lower-case host[:port], removing the default :80 (http) or :443 (https) port."""
+    value = netloc.strip().lower()
+    if not value:
+        return ""
+    default_port = ":443" if scheme == "https" else ":80" if scheme == "http" else ""
+    if default_port and value.endswith(default_port):
+        host_part = value[:-len(default_port)]
+        if host_part and (host_part.endswith("]") or ":" not in host_part):
+            return host_part
+    return value
+
+
+def origin_matches_host(origin: str, host: str) -> bool:
+    """True when ``Origin`` refers to the same host and port as ``Host`` (normalizing default :80/:443)."""
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    norm_origin = _normalize_host_port(parsed.netloc, scheme)
+    norm_host = _normalize_host_port(host, scheme)
+    return bool(norm_origin) and norm_origin == norm_host
+
+
 # ---- security and size guard ------------------------------------------------------------------------
 class _Guard:
     """Pure ASGI middleware: refuses requests for a host name it does not know and writes from another site, caps
-    request bodies (streamed, so an oversize upload is cut off instead of buffered whole), and adds the security
-    headers."""
+    request bodies (streamed, so an oversize upload is cut off instead of buffered whole), adds the security
+    headers, and logs slow requests (>500 ms) and 5xx responses."""
 
     def __init__(self, app, hosts: Callable[[], list[str]] = list):
         self.app = app
@@ -404,21 +432,27 @@ class _Guard:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        t0 = time.monotonic()
+        status_code = 0
         exceeded = False
+        method = scope.get("method", "")
+        path = scope.get("path", "")
 
         async def send_with_headers(message):
+            nonlocal status_code
             if exceeded and not final:
                 return  # the app is failing because we cut its body off; its response is replaced by ours
             if message["type"] == "http.response.start":
+                status_code = int(message.get("status", 0))
                 h = MutableHeaders(scope=message)
                 h.setdefault("X-Content-Type-Options", "nosniff")
                 h.setdefault("Content-Security-Policy", _CSP)
-                if scope["path"].startswith("/api/"):
+                if path.startswith("/api/"):
                     h.setdefault("Cache-Control", "no-store")
                     h.setdefault("Referrer-Policy", "same-origin")
                 else:
                     h.setdefault("Referrer-Policy", "no-referrer")
-                if scope["path"].startswith("/static/"):
+                if path.startswith("/static/"):
                     h.setdefault("Cache-Control", "no-cache")   # ask again each time, so an update is seen at once
             await send(message)
 
@@ -435,18 +469,18 @@ class _Guard:
         if len(asked) != 1 or not host_allowed(asked[0], self.hosts):
             await refuse(403, _refused_host(asked[0] if asked else ""))
             return
-        if scope["method"] not in _SAFE_METHODS:
+        if method not in _SAFE_METHODS:
             if headers.get("sec-fetch-site", "").lower() == "cross-site":
                 await refuse(403, "cross-site request refused")
                 return
             origin = headers.get("origin")
-            if origin is not None and urlparse(origin).netloc.lower() != headers.get("host", "").lower():
+            if origin is not None and not origin_matches_host(origin, headers.get("host", "")):
                 await refuse(403, "cross-site request refused")
                 return
-            limit = MAX_UPLOAD_BYTES + UPLOAD_OVERHEAD if UPLOAD_PATH.match(scope["path"]) else JSON_BODY_LIMIT
-            if scope["path"] == "/api/bills/read":   # a bill PDF (hvac.bills refuses anything over its own limit)
+            limit = MAX_UPLOAD_BYTES + UPLOAD_OVERHEAD if UPLOAD_PATH.match(path) else JSON_BODY_LIMIT
+            if path == "/api/bills/read":   # a bill PDF (hvac.bills refuses anything over its own limit)
                 limit = bills.MAX_PDF_BYTES + UPLOAD_OVERHEAD
-            elif scope["path"] == "/api/bills/smarthub":
+            elif path == "/api/bills/smarthub":
                 limit = SMARTHUB_CSV_LIMIT + UPLOAD_OVERHEAD
             declared = headers.get("content-length", "")
             if declared.isdigit() and int(declared) > limit:
@@ -472,7 +506,14 @@ class _Guard:
             await self.app(scope, wrapped, send_with_headers)
         except Exception:
             if not exceeded:
+                status_code = status_code or 500
                 raise
+        finally:
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            if status_code >= 500:
+                log.error("5xx response: %s %s -> %d (%.0f ms)", method, path, status_code, elapsed_ms)
+            elif elapsed_ms > 500.0 and path != "/api/events":
+                log.warning("slow request: %s %s -> %d (%.0f ms)", method, path, status_code, elapsed_ms)
         if exceeded:
             await refuse(413, "request body too large")
 
@@ -524,6 +565,11 @@ def create_app(ctx=None, now: Callable[[], datetime] | None = None) -> FastAPI:
     for router in _ROUTERS:
         app.include_router(router)
     app.include_router(auth.router)
+
+    @app.get("/healthz", include_in_schema=False)
+    def healthz():
+        return {"ok": True}
+
     app.state.throttle = auth.Throttle()
     app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="static")
 

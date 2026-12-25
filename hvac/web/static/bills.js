@@ -1,6 +1,7 @@
-/* "Electric bills" page. Self-contained (the shared app.js is not touched); text goes in with textContent only. */
+/* "Electric bills" page. Text goes in with textContent only. */
 'use strict';
 (function () {
+  const Core = window.HVACCore || {};
   const $ = id => document.getElementById(id);
   const h = (tag, attrs, ...kids) => {
     const e = document.createElement(tag);
@@ -8,6 +9,7 @@
     for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid.nodeType ? kid : String(kid));
     return e;
   };
+  const toast = (msg, kind) => { if (Core.toast) Core.toast(msg, kind); };
   const FIELDS = ['start_date', 'end_date', 'kwh', 'total', 'energy_charges', 'fixed_charges', 'price_per_kwh'];
   const MAX_BYTES = 10 * 1024 * 1024;
   const isNum = v => typeof v === 'number' && isFinite(v);
@@ -90,11 +92,14 @@
       $('bl-file').value = '';
       clearFound();
       say('bl-read-msg', '');
-      say('bl-save-msg', 'Saved the bill for ' + period(res.bill) + '.' +
-        (res.overlaps.length ? ' Its period overlaps another saved bill; delete one if they are the same bill.' : ''), res.overlaps.length > 0);
+      const msg = 'Saved the bill for ' + period(res.bill) + '.' +
+        (res.overlaps.length ? ' Its period overlaps another saved bill; delete one if they are the same bill.' : '');
+      say('bl-save-msg', msg, res.overlaps.length > 0);
+      toast(res.overlaps.length ? 'Bill saved (period overlaps an existing bill).' : 'Bill saved.', res.overlaps.length ? 'caution' : 'ok');
       await refresh();
     } catch (err) {
       say('bl-save-msg', 'Not saved: ' + err.message, true);
+      toast('Could not save bill: ' + err.message, 'error');
     }
   }
 
@@ -119,15 +124,15 @@
       box.append(h('p', { class: 'answer' }, 'About ', h('span', { class: 'num' }, money(c.dollars, 0)),
         ' to run the heat pump for heating in a typical weather year' + (c.interval ? ' (range ' + money(c.interval[0], 0) + ' to ' + money(c.interval[1], 0) + ')' : '') +
         (c.rough ? '. This is a rough estimate.' : '.')),
-        h('p', { class: 'more' }, num(c.hours, 0) + ' heating hours × ' + num(j.power.kw, 2) + ' kW = ' + num(c.kwh, 0) +
-          ' kWh, at ' + money(j.price.price, 3) + ' each. Backup heat strips are not included.' + (c.interval ? ' The range reflects uncertainty in typical-year hours and estimated power.' : '')));
+        h('p', { class: 'more' }, num(c.hours, 0) + ' heating hours × ' + num(j.power.kw, 2) + '\u00A0kW = ' + num(c.kwh, 0) +
+          '\u00A0kWh, at ' + money(j.price.price, 3) + ' each. Backup heat strips are not included.' + (c.interval ? ' The range reflects uncertainty in typical-year hours and estimated power.' : '')));
     }
     const cool = j.cooling_cost;
     box.append(cool.ok
       ? h('p', { class: 'more' }, 'Cooling would add about ' + money(cool.dollars, 0) + (cool.interval ? ' (range ' + money(cool.interval[0], 0) + ' to ' + money(cool.interval[1], 0) + ')' : '') +
-        ': ' + num(cool.hours, 0) + ' cooling hours × ' + num(cool.kw, 2) + ' kW' + (cool.rough ? '. This is a rough estimate.' : '.') + ' Power while cooling: ' + cool.source + '.')
+        ': ' + num(cool.hours, 0) + ' cooling hours × ' + num(cool.kw, 2) + '\u00A0kW' + (cool.rough ? '. This is a rough estimate.' : '.') + ' Power while cooling: ' + cool.source + '.')
       : h('p', { class: 'waiting' }, 'No cooling estimate yet: ' + cool.reason + '.'));
-    if (j.power) box.append(h('p', { class: 'more' }, 'Power while heating: ' + num(j.power.kw, 2) + ' kW, ' + j.power.source + '.'));
+    if (j.power) box.append(h('p', { class: 'more' }, 'Power while heating: ' + num(j.power.kw, 2) + '\u00A0kW, ' + j.power.source + '.'));
   }
 
   function showList(j) {
@@ -138,10 +143,35 @@
     if (overlapping.size) box.append(h('p', { class: 'status-caution' }, 'Some saved periods overlap (marked below). If a bill was added twice, delete one.'));
     const rows = j.bills.map(b => {
       const button = h('button', { type: 'button', class: 'btn small', 'aria-label': 'Delete the bill for ' + period(b) }, 'Delete');
+      let resetTimer = null;
+      const resetButton = () => {
+        clearTimeout(resetTimer);
+        resetTimer = null;
+        delete button.dataset.sure;
+        button.textContent = 'Delete';
+        button.classList.remove('is-armed');
+      };
+      button.addEventListener('blur', resetButton);
       button.addEventListener('click', async () => {
-        if (button.dataset.sure !== 'yes') { button.dataset.sure = 'yes'; button.textContent = 'Delete for good?'; return; }
-        try { await api('/api/bills/' + b.id, { method: 'DELETE' }); await refresh(); }
-        catch (err) { say('bl-save-msg', 'Not deleted: ' + err.message, true); }
+        if (button.dataset.sure !== 'yes') {
+          button.dataset.sure = 'yes';
+          button.textContent = 'Delete for good?';
+          button.classList.add('is-armed');
+          clearTimeout(resetTimer);
+          resetTimer = setTimeout(resetButton, 5000);
+          return;
+        }
+        resetButton();
+        button.disabled = true;
+        try {
+          await api('/api/bills/' + b.id, { method: 'DELETE' });
+          toast('Deleted bill for ' + period(b) + '.', 'ok');
+          await refresh();
+        } catch (err) {
+          say('bl-save-msg', 'Not deleted: ' + err.message, true);
+          toast('Not deleted: ' + err.message, 'error');
+          button.disabled = false;
+        }
       });
       return h('tr', {},
         h('th', { scope: 'row', class: 'l' }, period(b), overlapping.has(b.id) ? h('span', { class: 'chip suggested' }, 'overlaps') : null),
@@ -194,16 +224,18 @@
       const hp = j.hp_estimate;
       let msg;
       if (j.granularity === 'daily') {
-        msg = 'Imported ' + j.days + ' days (' + j.start + ' to ' + j.end + ', ' + num(j.total_kwh, 0) + ' kWh).';
-        if (hp) msg += ' Estimated heating draw: ~' + num(hp.avg_hp_kw, 2) + ' kW (baseload ~' + num(hp.baseload_kwh_day, 1) + ' kWh/day, R² = ' + num(hp.r2, 2) + ' over ' + hp.n_days + ' days).';
+        msg = 'Imported ' + j.days + ' days (' + j.start + ' to ' + j.end + ', ' + num(j.total_kwh, 0) + '\u00A0kWh).';
+        if (hp) msg += ' Estimated heating draw: ~' + num(hp.avg_hp_kw, 2) + '\u00A0kW (baseload ~' + num(hp.baseload_kwh_day, 1) + '\u00A0kWh/day, R² = ' + num(hp.r2, 2) + ' over ' + hp.n_days + ' days).';
       } else {
-        msg = 'Imported ' + j.hours + ' hours (' + num(j.total_kwh, 1) + ' kWh).';
-        if (hp) msg += ' Estimated heat-pump draw: ~' + num(hp.avg_hp_kw, 2) + ' kW (baseload ~' + num(hp.baseload_kw, 2) + ' kW, R² = ' + num(hp.r2, 2) + ', ' + hp.n_hours + ' matched hours).';
+        msg = 'Imported ' + j.hours + ' hours (' + num(j.total_kwh, 1) + '\u00A0kWh).';
+        if (hp) msg += ' Estimated heat-pump draw: ~' + num(hp.avg_hp_kw, 2) + '\u00A0kW (baseload ~' + num(hp.baseload_kw, 2) + '\u00A0kW, R² = ' + num(hp.r2, 2) + ', ' + hp.n_hours + ' matched hours).';
       }
       say('bl-sh-msg', msg);
+      toast('Usage CSV imported.', 'ok');
       await refresh();
     } catch (err) {
       say('bl-sh-msg', 'Could not import CSV: ' + err.message, true);
+      toast('CSV import failed: ' + err.message, 'error');
     } finally {
       if (input) input.value = '';
     }

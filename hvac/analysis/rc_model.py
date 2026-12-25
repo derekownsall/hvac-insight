@@ -93,7 +93,7 @@ STRUCTURES = {
 }
 _SIMPLICITY = list(STRUCTURES)  # simplest first
 
-MOIST_MIN_KNOWN = 0.95          # q_w is fitted only if this share of the usable steps has a known outdoor moisture
+MOIST_MIN_KNOWN = 0.85          # q_w is fitted only if this share of the usable steps has a known outdoor moisture
 MOIST_MIN_SD = 0.5              # ... and it varies at least this much (g/kg): otherwise it cannot be told from q0
 SENSOR_NOISE_SD = 0.05          # irreducible sensor noise floor, degF
 MEAS_VAR = 1 / 12 + SENSOR_NOISE_SD**2  # default 1 degF quantisation + sensor noise, degF^2
@@ -393,9 +393,12 @@ def _segments(x: RCInputs) -> list[tuple[int, int]]:
         j = i
         while j < n and v[j]:
             j += 1
-        # steps i..j-1 are valid: points i..j
-        if j - i + 1 >= MIN_SEGMENT_POINTS and np.isfinite(x.y[i : j + 1]).any():
-            out.append((i, j))
+        # steps i..j-1 are valid: points i..j; trim any leading NaN readings so y_init has no look-ahead
+        fin = np.nonzero(np.isfinite(x.y[i : j + 1]))[0]
+        if len(fin):
+            a = i + int(fin[0])
+            if j - a + 1 >= MIN_SEGMENT_POINTS:
+                out.append((a, j))
         i = j + 1
     return out
 
@@ -458,8 +461,10 @@ def _discretize(theta: np.ndarray, structure: str, wind: np.ndarray, dt: float) 
     e1, e2 = np.exp(l1 * dt), np.exp(l2 * dt)
     p1, p2 = np.expm1(l1 * dt) / l1, np.expm1(l2 * dt) / l2
     d = disc
+    m11, m12, m21, m22 = (a11 - l2) / d, a12 / d, a21 / d, (a22 - l2) / d
     return {
         "kappa": kappa, "s": 2,
+        "l1": l1, "l2": l2, "m11": m11, "m12": m12, "m21": m21, "m22": m22,
         "phi11": (e1 * (a11 - l2) - e2 * (a11 - l1)) / d, "phi12": (e1 - e2) * a12 / d,
         "phi21": (e1 - e2) * a21 / d, "phi22": (e1 * (a22 - l2) - e2 * (a22 - l1)) / d,
         "psi1": (p1 * (a11 - l2) - p2 * (a11 - l1)) / d, "psi2": (p1 - p2) * a21 / d,
@@ -494,17 +499,37 @@ def _forcing(theta: np.ndarray, kappa: np.ndarray, to, sun, period, excess=0.0):
     return base, q
 
 
+def _exp_int(rate: np.ndarray, dt: float) -> np.ndarray:
+    """Exact integral ``int_0^dt exp(rate * s) ds``, numerically safe as ``rate -> 0``."""
+    x = rate * dt
+    return np.where(np.abs(x) > 1e-12, np.expm1(x) / x, 1.0) * dt
+
+
 def _process_cov(theta: np.ndarray, d: dict, dt: float):
+    """Exact discrete-time process noise covariance ``int_0^dt exp(A s) Q_c exp(A^T s) ds`` in the eigen-basis."""
     q = math.exp(theta[P["log_qproc"]])
     if d["s"] == 1:
-        return (dt / 2 * q * (d["phi11"] ** 2 + 1),)
+        return (q * _exp_int(-2.0 * d["kappa"], dt),)
     qm = MASS_NOISE_FRACTION * q
-    f11, f12, f21, f22 = d["phi11"], d["phi12"], d["phi21"], d["phi22"]
-    h = dt / 2
+    l1, l2 = d["l1"], d["l2"]
+    m11, m12, m21, m22 = d["m11"], d["m12"], d["m21"], d["m22"]
+    n11, n12, n21, n22 = 1.0 - m11, -m12, -m21, 1.0 - m22
+    i11 = _exp_int(2.0 * l1, dt)
+    i12 = _exp_int(l1 + l2, dt)
+    i22 = _exp_int(2.0 * l2, dt)
+    p11_00 = q * m11 * m11 + qm * m12 * m12
+    p11_01 = q * m11 * m21 + qm * m12 * m22
+    p11_11 = q * m21 * m21 + qm * m22 * m22
+    p12_00 = 2.0 * (q * m11 * n11 + qm * m12 * n12)
+    p12_01 = q * (m11 * n21 + n11 * m21) + qm * (m12 * n22 + n12 * m22)
+    p12_11 = 2.0 * (q * m21 * n21 + qm * m22 * n22)
+    p22_00 = q * n11 * n11 + qm * n12 * n12
+    p22_01 = q * n11 * n21 + qm * n12 * n22
+    p22_11 = q * n21 * n21 + qm * n22 * n22
     return (
-        h * (q * (f11**2 + 1) + qm * f12**2),
-        h * (q * f11 * f21 + qm * f12 * f22),
-        h * (q * f21**2 + qm * (f22**2 + 1)),
+        i11 * p11_00 + i12 * p12_00 + i22 * p22_00,
+        i11 * p11_01 + i12 * p12_01 + i22 * p22_01,
+        i11 * p11_11 + i12 * p12_11 + i22 * p22_11,
     )
 
 
@@ -832,8 +857,9 @@ def _finish(x: RCInputs, structure: str, theta: np.ndarray, loglik: float, conve
     span = np.maximum(uhi - ulo, 1e-12)
     at_bound = free & (((u - ulo) / span < 1e-4) | ((uhi - u) / span < 1e-4))
     k = int(free.sum())
-    n_eff = max(prep.n_obs / _hold_points(prep), 2.0)  # M10: account for held 1 F readings
-    bic = -2 * loglik + k * math.log(n_eff)
+    hold_h = _hold_points(prep)
+    n_eff = max(prep.n_obs / hold_h, 2.0)  # M10: account for held 1 F readings
+    bic = -2.0 * (loglik / hold_h) + k * math.log(n_eff)
     cov = np.full((len(PARAM_NAMES),) * 2, np.nan)
     method, model_form, shift = "none", "none", None
     if compute_cov and converged:
@@ -1152,6 +1178,10 @@ def simulate(
     on = False
     on_left = 0  # substeps still to run before the minimum on-time is met
     min_on_sub = max(int(min_on_steps), 1) * substeps
+    lag_steps = max(int(getattr(fit_, "run_lag", 0) or 0), 0)
+    lag_sub = lag_steps * substeps
+    delay_buf = [False] * lag_sub if lag_sub > 0 else None
+    buf_pos = 0
     for k in range(n):
         ti_out[k], tm_out[k] = ti, tm
         a11, c1, r1 = f11[k], cb1[k], cr1[k]
@@ -1171,6 +1201,15 @@ def simulate(
             on_left -= 1
             if on:
                 ran += 1
+            if delay_buf is not None:
+                deliver = delay_buf[buf_pos]
+                delay_buf[buf_pos] = on
+                buf_pos += 1
+                if buf_pos == lag_sub:
+                    buf_pos = 0
+            else:
+                deliver = on
+            if deliver:
                 n_ti = a11 * ti + c1 + r1
                 n_tm = (a21 * ti + a22 * tm + c2 + r2) if two else tm
                 if two:
@@ -1423,15 +1462,24 @@ def _duct_efficiency_from_settings(settings: dict[str, str]) -> float:
 
 
 def anchor(
-    fit_: RCFit, x: RCInputs, rated: dict[float, float], *, duct_efficiency: float = DEFAULT_DUCT_EFFICIENCY
+    fit_: RCFit,
+    x: RCInputs,
+    rated: dict[float, float],
+    *,
+    duct_efficiency: float = DEFAULT_DUCT_EFFICIENCY,
+    compressor_staging: str = "",
+    power_watts: np.ndarray | None = None,
+    power_max_w: float | None = None,
 ) -> tuple[dict | None, str | None]:
     """``anchor_absolute`` plus the reason when it cannot be done."""
     if fit_.mode != "heat":
         return None, "absolute values are only anchored for heating: the rated capacities in Settings are heating capacities"
     if not rated:
         return None, "no rated heat-pump capacities in Settings, so only normalised parameters (per unit of air heat capacity) are shown"
-    full = np.isfinite(x.run) & (x.run >= 0.999) & np.isfinite(x.to) & (x.to < ANCHOR_MAX_TO_F)
-    take = np.zeros(len(x), dtype=bool)
+    lag = max(int(getattr(fit_, "run_lag", 0) or 0), 0)
+    x_use = _shift_run(x, lag) if lag > 0 else x
+    full = np.isfinite(x_use.run) & (x_use.run >= 0.999) & np.isfinite(x_use.to) & (x_use.to < ANCHOR_MAX_TO_F)
+    take = np.zeros(len(x_use), dtype=bool)
     i, n = 0, len(full)
     while i < n:
         if not full[i]:
@@ -1446,13 +1494,49 @@ def anchor(
     if not take.any():
         return None, (f"no continuous heat-pump run of at least 60 minutes below {ANCHOR_MAX_TO_F:.0f} F in this window, "
                       "so the heat-pump output cannot be tied to its rating yet")
-    to = x.to[take]
+    is_inverter = str(compressor_staging or "").strip().lower() in ("variable", "inverter", "modulating")
+    load_ratio = 1.0
+    inverter_note: str | None = None
+    if is_inverter:
+        pw = None
+        if power_watts is not None and len(power_watts) == len(x_use):
+            pw = np.asarray(power_watts, dtype="float64")
+            if lag > 0 and len(pw) > lag:
+                pw_s = np.full_like(pw, np.nan)
+                pw_s[lag:] = pw[:-lag]
+                pw = pw_s
+        if pw is not None and power_max_w is not None and math.isfinite(power_max_w) and power_max_w > 0:
+            pw_take = pw[take]
+            if int(np.isfinite(pw_take).sum()) >= max(1, int(0.5 * take.sum())):
+                high_load = take & np.isfinite(pw) & (pw >= 0.85 * power_max_w)
+                if int(high_load.sum()) >= ANCHOR_MIN_RUN_STEPS:
+                    take = high_load
+                    pw_take = pw[take]
+                mean_w = float(np.nanmean(pw_take))
+                if math.isfinite(mean_w) and mean_w > 0:
+                    load_ratio = float(np.clip(mean_w / power_max_w, 0.25, 1.0))
+                    if load_ratio < 0.92:
+                        inverter_note = (
+                            f"variable-speed compressor averaged {load_ratio * 100:.0f}% of observed max power during "
+                            "continuous cold runs; rated output scaled by measured load ratio"
+                        )
+        else:
+            colder = take & (x_use.to <= 15.0)
+            if int(colder.sum()) >= ANCHOR_MIN_RUN_STEPS:
+                take = colder
+                inverter_note = "variable-speed compressor anchored on continuous runs at <= 15 F to minimize part-load bias"
+            else:
+                inverter_note = (
+                    "variable-speed compressor may modulate below rated output during continuous runs above 15 F; "
+                    "absolute Ca/UA may be biased high without a heat-pump power monitor"
+                )
+    to = x_use.to[take]
     th = fit_.params
     q_model = float(np.mean(th["q0"] + th["q1"] * (to - 32.0)))
     if not q_model > 0:
         return None, "the fitted heat-pump delivery is not positive during the cold runs, so it cannot be scaled to the rating"
     eff = float(duct_efficiency) if math.isfinite(duct_efficiency) and 0.5 <= duct_efficiency <= 1.0 else DEFAULT_DUCT_EFFICIENCY
-    s = float(np.mean(rated_capacity(rated, to)) * eff) / q_model
+    s = float(np.mean(rated_capacity(rated, to)) * eff * load_ratio) / q_model
     ua = th["k_ua"] * s
     frac = SYSTEMATIC_BAND_PCT / 100.0
     out = {
@@ -1470,17 +1554,31 @@ def anchor(
         "duct_efficiency": eff,
         "systematic_band_pct": SYSTEMATIC_BAND_PCT,
     }
+    if is_inverter:
+        out["inverter_load_ratio"] = load_ratio
+    if inverter_note:
+        out["inverter_note"] = inverter_note
     return out, None
 
 
 def anchor_absolute(
-    fit_: RCFit, x: RCInputs, rated: dict[float, float], *, duct_efficiency: float = DEFAULT_DUCT_EFFICIENCY
+    fit_: RCFit,
+    x: RCInputs,
+    rated: dict[float, float],
+    *,
+    duct_efficiency: float = DEFAULT_DUCT_EFFICIENCY,
+    compressor_staging: str = "",
+    power_watts: np.ndarray | None = None,
+    power_max_w: float | None = None,
 ) -> dict | None:
     """Scale the normalised parameters to BTU/h by assuming the heat pump delivers its rated capacity (times
     ``duct_efficiency``, default 0.85) during continuous aux-free runs of at least 60 minutes below 25 F:
     ``s = mean(rated(To)) * duct_efficiency / mean(q0 + q1 (To - 32))`` is the air heat capacity Ca in BTU/F.
     Includes a ±25% systematic band on absolute UA and Ca. Returns dict or None (no such runs, no ratings, or cooling)."""
-    return anchor(fit_, x, rated, duct_efficiency=duct_efficiency)[0]
+    return anchor(
+        fit_, x, rated, duct_efficiency=duct_efficiency,
+        compressor_staging=compressor_staging, power_watts=power_watts, power_max_w=power_max_w,
+    )[0]
 
 
 # ---------------------------------------------------------------------------------- engine analysis
@@ -1522,7 +1620,17 @@ def _idle_stretches(x: RCInputs) -> int:
     return count
 
 
-def _delta_interval(value: float, grad: dict[str, float], fit_: RCFit) -> tuple[float, float] | None:
+def _log_ci(value: float, sd: float, z: float = CI_Z) -> tuple[float, float]:
+    """Asymmetric 90% CI in log-space so strictly positive (or strictly negative cooling q0) bounds stay nonzero."""
+    if value > 0.0:
+        step = min(z * sd / value, 20.0)
+        return (value * math.exp(-step), value * math.exp(step))
+    av = -value
+    step = min(z * sd / av, 20.0)
+    return (-av * math.exp(step), -av * math.exp(-step))
+
+
+def _delta_interval(value: float, grad: dict[str, float], fit_: RCFit, *, log_space: bool = False) -> tuple[float, float] | None:
     names = list(grad)
     idx = [P[n] for n in names]
     sub = fit_.cov[np.ix_(idx, idx)]
@@ -1533,7 +1641,34 @@ def _delta_interval(value: float, grad: dict[str, float], fit_: RCFit) -> tuple[
     if not var >= 0 or not math.isfinite(var):
         return None
     sd = math.sqrt(var)
+    if log_space and value != 0.0:
+        return _log_ci(value, sd, CI_LEVEL)
     return value - CI_LEVEL * sd, value + CI_LEVEL * sd
+
+
+def _load_inverter_power(conn, x: RCInputs, start: pd.Timestamp, end: pd.Timestamp) -> tuple[np.ndarray | None, float | None]:
+    """Load 5-min mean heat-pump watts aligned to ``x.index`` and observed max draw for inverter anchoring."""
+    if len(x) == 0:
+        return None, None
+    try:
+        from hvac.analysis import power
+        from hvac.analysis.frames import secs
+
+        if not power.has_data(conn):
+            return None, None
+        ts_p, w_p = power.load_power(conn, "heat_pump", start, end)
+        if len(ts_p) < 2:
+            return None, None
+        max_w = power.observed_max(ts_p, w_p)
+        if max_w is None or not math.isfinite(max_w) or max_w <= 0:
+            return None, None
+        edges = np.append(secs(x.index), secs(x.index)[-1] + 300.0)
+        kwh, cov_s = power.integrate(ts_p, w_p, edges)
+        watts_5m = np.where(cov_s > 0, kwh * 3.6e6 / np.where(cov_s > 0, cov_s, 1.0), np.nan)
+        return watts_5m, float(max_w)
+    except Exception:
+        log.debug("Could not load heat-pump power for inverter RC anchoring", exc_info=True)
+        return None, None
 
 
 def rc_analysis(inp: EngineInput, mode: str = "heat") -> AnalysisResult:
@@ -1586,10 +1721,23 @@ def rc_analysis(inp: EngineInput, mode: str = "heat") -> AnalysisResult:
             f"so far ({n_days} usable {season} day(s) in total); at least {MIN_DAYS} are needed",
             n=n_indoor,
         )
-    return _analyse(kind, x, inp.settings, n_indoor)
+    power_watts, power_max_w = (None, None)
+    staging = str(inp.settings.get("compressor_staging", "") or "").strip().lower()
+    if mode == "heat" and staging in ("variable", "inverter", "modulating"):
+        power_watts, power_max_w = _load_inverter_power(inp.conn, x, start, end)
+    return _analyse(kind, x, inp.settings, n_indoor, power_watts=power_watts, power_max_w=power_max_w)
 
 
-def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_starts: int = 8) -> AnalysisResult:
+def _analyse(
+    kind: str,
+    x: RCInputs,
+    settings: dict[str, str],
+    n_days: int,
+    n_starts: int = 8,
+    *,
+    power_watts: np.ndarray | None = None,
+    power_max_w: float | None = None,
+) -> AnalysisResult:
     prep = _prepare(x)
     if prep.n_obs < MIN_OBS:
         return AnalysisResult.refuse(kind, "not enough continuous thermostat and weather data in the window to fit the thermal model", n=n_days)
@@ -1606,6 +1754,7 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
     free = _free_mask(f.structure, f.fit_offset, f.w_ref is not None)
     space = _space(f.mode)
     not_identified: list[str] = []
+    _LOG_CI_ALWAYS = {"r_m", "k_m", *SUN_PARAMS, "q0"}
     for name in ("k_ua", "k_inf", "r_m", "k_m", *SUN_PARAMS, *GAIN_PARAMS, "q0", "q1", "c_off"):
         if name in ("k_inf", "r_m", "k_m") and not free[P[name]]:
             values[name] = 0.0
@@ -1615,7 +1764,13 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
         if math.isfinite(sd) and sd > NOT_IDENTIFIED_RANGE * (space.hi[P[name]] - space.lo[P[name]]):
             not_identified.append(name)  # a (nearly) flat likelihood direction: an interval would be meaningless
         elif math.isfinite(sd):
-            intervals[name] = (th[name] - CI_LEVEL * sd, th[name] + CI_LEVEL * sd)
+            v_cur = th[name]
+            if name in _LOG_CI_ALWAYS and v_cur != 0.0:
+                intervals[name] = _log_ci(v_cur, sd, CI_LEVEL)
+            elif name == "k_ua" and v_cur > 0.0 and (v_cur - CI_LEVEL * sd) <= 0.25 * v_cur:
+                intervals[name] = _log_ci(v_cur, sd, CI_LEVEL)
+            else:
+                intervals[name] = (v_cur - CI_LEVEL * sd, v_cur + CI_LEVEL * sd)
     if f.w_ref is not None:
         values["q_w"] = th["q_w"]
         sd = f.sd("q_w")
@@ -1640,12 +1795,16 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
             d_tau = (_tau(tp, f.structure) - f.tau_h) / eps
         if math.isfinite(d_tau):
             grad[name] = float(d_tau)
-    iv = _delta_interval(f.tau_h, grad, f)
+    iv = _delta_interval(f.tau_h, grad, f, log_space=(f.tau_h > 0.0))
     if iv is not None:
         intervals["tau_h"] = iv
     rated = rated_from_settings(settings)
     duct_eff = _duct_efficiency_from_settings(settings)
-    absolute, why = anchor(f, x, rated, duct_efficiency=duct_eff)
+    staging = str(settings.get("compressor_staging", "") or "").strip()
+    absolute, why = anchor(
+        f, x, rated, duct_efficiency=duct_eff,
+        compressor_staging=staging, power_watts=power_watts, power_max_w=power_max_w,
+    )
     details: dict = {
         "structure": f.structure, "selection": f.selection, "cov_method": f.cov_method, "at_bounds": list(f.at_bounds),
         "run_lag": int(f.run_lag),
@@ -1680,6 +1839,10 @@ def _analyse(kind: str, x: RCInputs, settings: dict[str, str], n_days: int, n_st
             f"estimated (duct_efficiency={absolute['duct_efficiency']:.2f}, ±{absolute['systematic_band_pct']:.0f}% systematic band): "
             "assumes the heat pump delivers its rated capacity during long aux-free runs in the cold"
         )
+        if "inverter_load_ratio" in absolute:
+            details["inverter_load_ratio"] = absolute["inverter_load_ratio"]
+        if "inverter_note" in absolute:
+            details["inverter_note"] = absolute["inverter_note"]
     else:
         details["absolute"] = why
     rt = f.holdout_runtime

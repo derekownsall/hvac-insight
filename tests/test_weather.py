@@ -143,7 +143,7 @@ def test_radiation_midpoint_alignment():
 
 
 def test_wall_irradiance_sanity():
-    # Mid-January solar noon at 83.94 W is about 17:45 UTC; the row ending 18:15 is centred there.
+    # Mid-January solar noon at a mid-latitude US longitude is about 17:45 UTC; the row ending 18:15 is centred there.
     df = frame({"ghi": [450.0], "dni": [800.0], "diffuse": [100.0], "snow_depth": [0.0]}, start="2026-01-15 18:15")
     out = sun.add_sun_columns(df, LAT, LON, 60).iloc[0]
     assert 25 < out["sun_elevation"] < 35 and abs(out["sun_azimuth"] - 180) < 6

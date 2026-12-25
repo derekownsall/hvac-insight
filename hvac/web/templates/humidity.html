@@ -13,10 +13,18 @@
   <h2 class="ask">How much moisture does the house add?</h2>
   <div id="hum-scatter" class="figure" role="img" aria-label="Indoor minus outdoor humidity ratio plotted against indoor-outdoor temperature difference"></div>
   <p id="hum-scatter-note" class="details"></p>
+  <div class="explain-pair">
+    <p class="explain-plain">Each dot shows how much extra water vapor stays inside your home compared with outside air (in grams per kilogram of dry air). Higher dots on cold days mean less dry outdoor air leaking in.</p>
+    <p class="explain-tech explain-note">Plots daily indoor-minus-outdoor humidity ratio ΔW = W<sub>in</sub> − W<sub>out</sub> (g/kg dry air) against ΔT = T<sub>in</sub> − T<sub>out</sub> (°F). Under steady indoor moisture generation, a tighter envelope (lower ACH) raises ΔW for a given ΔT.</p>
+  </div>
 </section>
 <section>
   <h2 class="ask">Is the air too humid or too dry?</h2>
   <div id="hum-cards"></div>
   <div id="hum-comfort" class="scroll"></div>
+  <div class="explain-pair">
+    <p class="explain-plain">Checks winter dryness and summer mugginess. In summer, indoor dew point is the clearest comfort gauge: below 55&nbsp;°F feels crisp, while above 60&nbsp;°F starts feeling sticky.</p>
+    <p class="explain-tech explain-note">Evaluates seasonal indoor relative humidity (winter dry band &lt; 30% RH, window condensation risk &gt; 50–55% RH in freezing weather) and indoor dew point T<sub>dp</sub> (ASHRAE 55 summer comfort ceiling ≈ 60–62&nbsp;°F).</p>
+  </div>
 </section>
 {% endblock %}

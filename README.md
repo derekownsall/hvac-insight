@@ -4,7 +4,8 @@
 
 HVAC Insight records your thermostat and the local weather on your own computer, then answers questions in plain
 language: How much heating and cooling does the house need? Did the air sealing help? Will the heat pump keep up? What is
-it costing? It only reads. It never sends a command to your thermostat.
+it costing? It monitors read-only by default, with optional Manual Control and physics-driven Thermal Autopilot
+(running in Dry-Run shadow mode by default until you explicitly enable live control).
 
 **[▶ Watch the 7-minute video](https://derekownsall.github.io/hvac-insight/)**
 

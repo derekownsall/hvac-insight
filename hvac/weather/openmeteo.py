@@ -9,6 +9,7 @@ import asyncio
 import time
 from datetime import date, timedelta
 
+import aiohttp
 import pandas as pd
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -74,6 +75,7 @@ RETRY_BACKOFF_S = 1.0
 
 async def _get_json(http, url: str, params: dict) -> dict:
     for attempt in range(3):
+        long_retry_after = False
         try:
             async with http.get(url, params=params) as resp:
                 status = getattr(resp, "status", 200)
@@ -85,6 +87,7 @@ async def _get_json(http, url: str, params: dict) -> dict:
                         try:
                             ra_val = float(ra)
                             if ra_val > 30.0:
+                                long_retry_after = True
                                 resp.raise_for_status()
                             delay = max(delay, min(ra_val, 30.0))
                         except (TypeError, ValueError):
@@ -93,6 +96,10 @@ async def _get_json(http, url: str, params: dict) -> dict:
                     continue
                 resp.raise_for_status()
                 return await resp.json()
+        except aiohttp.ClientResponseError as exc:
+            if long_retry_after or (exc.status < 500 and exc.status != 429) or attempt >= 2:
+                raise
+            await asyncio.sleep(RETRY_BACKOFF_S * (2 ** attempt))
         except (aiohttp.ClientError, TimeoutError, OSError):
             if attempt >= 2:
                 raise

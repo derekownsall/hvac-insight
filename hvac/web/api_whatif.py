@@ -138,8 +138,10 @@ def api_whatif_run(request: Request, payload: dict = Body(...)):
 
 @router.get("/api/whatif/jobs/{job_id}")
 def api_whatif_job(request: Request, job_id: str):
+    with db_session(request) as conn:
+        db_path = conn.execute("PRAGMA database_list").fetchone()[2]
     job = jobs.jobs_of(request.app).get(job_id)
-    if job is None or job.key[0] != "whatif":
+    if job is None or len(job.key) < 3 or job.key[0] != "whatif" or job.key[2][0] != db_path:
         raise HTTPException(404, jobs.LOST_MESSAGE)
     return jobs.respond(job)
 

@@ -47,7 +47,24 @@ _monotonic = time.monotonic
 
 
 _CACHE_LOCK = threading.Lock()
+_WRITE_LOCK = threading.Lock()
 _LOAD_CACHE: tuple[tuple[Path, int, int], dict] | None = None
+
+
+def _write_auth_file(stored: dict) -> None:
+    """Atomically write ``web_auth.json`` under ``_WRITE_LOCK`` using a unique temp filename."""
+    with _WRITE_LOCK:
+        path = _path()
+        part = path.with_name(f"web_auth.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+        try:
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(stored, f)
+            os.replace(part, path)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+        _invalidate_cache()
 
 
 # ---- the stored password -----------------------------------------------------------------------------
@@ -105,24 +122,19 @@ def set_password(password: str) -> None:
     salt = secrets.token_bytes(16)
     stored = {"salt": salt.hex(), "hash": _digest(password, salt, **_SCRYPT).hex(),
               "secret": secrets.token_hex(32), **_SCRYPT}
-    path = _path()
-    part = path.with_name(path.name + ".new")
-    part.unlink(missing_ok=True)
-    with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
-        json.dump(stored, f)
-    os.replace(part, path)
-    _invalidate_cache()
+    _write_auth_file(stored)
 
 
 def remove_password() -> bool:
     """Turn the password off; False if none was set."""
-    try:
-        _path().unlink()
-    except FileNotFoundError:
+    with _WRITE_LOCK:
+        try:
+            _path().unlink()
+        except FileNotFoundError:
+            _invalidate_cache()
+            return False
         _invalidate_cache()
-        return False
-    _invalidate_cache()
-    return True
+        return True
 
 
 def verify(password: str, stored: dict) -> bool:
@@ -206,8 +218,10 @@ class RequireLogin:
         connection = HTTPConnection(scope)
         signed_in = valid_session(connection.cookies.get(COOKIE, ""), stored)
         if scope["type"] == "websocket":
+            from hvac.web.app import origin_matches_host
+
             origin = connection.headers.get("origin")
-            if signed_in and (origin is None or urlparse(origin).netloc.lower() == connection.headers.get("host", "").lower()):
+            if signed_in and (origin is None or origin_matches_host(origin, connection.headers.get("host", ""))):
                 await self.app(scope, receive, send)
             else:
                 await send({"type": "websocket.close", "code": 1008})
@@ -268,17 +282,22 @@ def _cookie_secure(request: Request) -> bool:
 
 
 def _rotate_session_secret() -> None:
-    stored = load()
-    if not stored:
-        return
-    updated = {**stored, "secret": secrets.token_hex(32)}
-    path = _path()
-    part = path.with_name(path.name + ".new")
-    part.unlink(missing_ok=True)
-    with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
-        json.dump(updated, f)
-    os.replace(part, path)
-    _invalidate_cache()
+    with _WRITE_LOCK:
+        stored = load()
+        if not stored:
+            return
+        updated = {**stored, "secret": secrets.token_hex(32)}
+        path = _path()
+        part = path.with_name(f"web_auth.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+        try:
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(updated, f)
+            os.replace(part, path)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+        _invalidate_cache()
 
 
 @router.post("/login", include_in_schema=False)

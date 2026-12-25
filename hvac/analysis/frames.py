@@ -258,9 +258,8 @@ def state_on_grid(
     bp = bp[np.isfinite(bp)]
     mid = (bp[:-1] + bp[1:]) / 2
     pos = np.searchsorted(tau, mid, side="right") - 1
-    apos = np.searchsorted(t, mid, side="right") - 1
     seg_status = np.where(pos >= 0, status[np.clip(pos, 0, None)], np.nan)
-    seg_aux = np.where(apos >= 0, aux_arr[np.clip(apos, 0, None)], False)
+    seg_aux = np.where(pos >= 0, aux_arr[np.clip(pos, 0, None)], False)
     known = (pos >= 0) & (mid < ku) & ~_inside(mid, gs, ge) & ~np.isnan(seg_status)
     length = np.diff(bp)
     cum_known = np.concatenate([[0.0], np.cumsum(np.where(known, length, 0.0))])
@@ -286,19 +285,21 @@ def state_on_grid(
     out["aux_frac"] = np.where(full, aux_s / step_s, np.nan)
     out["coverage"] = coverage
 
-    # Indoor temperature steps (skipping jumps that span a gap: those are not real steps).
+    # Indoor temperature steps across consecutive finite readings (skipping jumps that span a gap).
     temp = samples["indoor_temp"].to_numpy(dtype="float64")
     steps: list[list] = [[] for _ in range(n)]
-    if len(t) > 1:
-        idx = np.nonzero(~np.isnan(temp[1:]) & ~np.isnan(temp[:-1]) & (temp[1:] != temp[:-1]))[0] + 1
-        for i in idx:
+    fin = np.nonzero(np.isfinite(temp))[0]
+    if len(fin) > 1:
+        chg = np.nonzero(temp[fin[1:]] != temp[fin[:-1]])[0]
+        for k in chg:
+            i_prev, i = int(fin[k]), int(fin[k + 1])
             if len(gs):
                 j = np.searchsorted(gs, t[i], side="left") - 1
-                if j >= 0 and ge[j] > t[i - 1]:
+                if j >= 0 and ge[j] > t[i_prev]:
                     continue
             b = int((t[i] - edges[0]) // step_s)
             if 0 <= b < n:
-                steps[b].append((pd.Timestamp(int(t[i]), unit="s", tz="UTC"), float(temp[i - 1]), float(temp[i])))
+                steps[b].append((pd.Timestamp(int(t[i]), unit="s", tz="UTC"), float(temp[i_prev]), float(temp[i])))
     out["temp_steps"] = pd.Series(steps, index=grid, dtype="object")
     return out
 

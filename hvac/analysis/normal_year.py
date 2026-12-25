@@ -187,6 +187,7 @@ def _season_minutes(days: pd.DataFrame, values: dict, details: dict, kind: str) 
     tb = _effective_tb(values, details, kind)
     is_2p = (details or {}).get("model_form") == "2P" or values.get("balance_point") is None
     hourly_temps = days.attrs.get("hourly_temps")
+    dd_hr: np.ndarray | None = None
     if not is_2p and hourly_temps is not None and len(hourly_temps) == len(days):
         sign = 1.0 if kind == "cp_heat" else -1.0
         dd_daily = np.maximum(0.0, sign * (tb - out))
@@ -204,10 +205,11 @@ def _season_minutes(days: pd.DataFrame, values: dict, details: dict, kind: str) 
             wind_ref = float((details or {}).get("wind_ref") or 0.0)
             w_arr = pd.to_numeric(frame["wind_mean"], errors="coerce").to_numpy(dtype="float64") - wind_ref
             adj = adj + float(values["wind_coef"]) * w_arr * delta_dd / 24.0
-        # When balance_point_observed is False, changepoint.predict clamped dd_daily <= 0 to 0.0;
-        # keep weather-only adjustments off on out_mean >= tb (or <= tb) out-of-season days.
         pred = pred + adj
     season = out < tb if kind == "cp_heat" else out > tb
+    if dd_hr is not None:
+        near_shoulder = (out < tb + 9.0) if kind == "cp_heat" else (out > tb - 9.0)
+        season = season | ((dd_hr > 0) & near_shoulder)
     return pred, season
 
 

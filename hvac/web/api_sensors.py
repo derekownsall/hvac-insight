@@ -1,6 +1,7 @@
 """The Rooms page: optional room and outdoor thermometers."""
 from __future__ import annotations
 
+import asyncio
 import math
 from datetime import datetime
 
@@ -117,7 +118,14 @@ def add_reading(request: Request, payload: dict = Body(...)):
             raise HTTPException(422, "time must be written like 2027-01-04T12:00:00-05:00") from None
         if when.tzinfo is None:
             raise HTTPException(422, "time needs a zone, such as -05:00 or Z")
-        ts = int(when.timestamp())
+        if not (1970 <= when.year <= 2200):
+            raise HTTPException(422, "time is out of the supported date range")
+        try:
+            ts = int(when.timestamp())
+        except (ValueError, OSError, OverflowError):
+            raise HTTPException(422, "time is out of the supported date range") from None
+        if ts < 0:
+            raise HTTPException(422, "time is out of the supported date range")
         if ts > now + _FUTURE_S:
             raise HTTPException(422, "time is in the future")
     with main_session(request) as conn:
@@ -148,9 +156,12 @@ def import_readings(request: Request, file: UploadFile, sensor: str = Form(...),
 @router.post("/api/sensors/find")
 async def find_sensors(request: Request):
     """Home Assistant's temperature and humidity sensors, using the address and token saved on the Setup page."""
-    with main_session(request) as conn:
-        url = config.get_setting(conn, "ha_url")
-    token = ha.load_token(url, saved_url=url) if url else None
+    def _read_ha() -> tuple[str, str | None]:
+        with main_session(request) as conn:
+            ha_url = config.get_setting(conn, "ha_url")
+        return ha_url, (ha.load_token(ha_url, saved_url=ha_url) if ha_url else None)
+
+    url, token = await asyncio.to_thread(_read_ha)
     if not token:
         raise HTTPException(422, "connect Home Assistant on the Setup page first")
     ctx = request.app.state.ctx

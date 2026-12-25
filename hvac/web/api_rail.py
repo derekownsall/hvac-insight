@@ -14,16 +14,23 @@ import json
 import logging
 import math
 import sqlite3
+import threading
+from collections import OrderedDict
 
 import pandas as pd
 from fastapi import APIRouter, Request
 
 from hvac import config
 from hvac.analysis import coldlimit, engine, hotlimit
-from hvac.web.app import db_session, get_tz, now_utc, register_router
+from hvac.web.app import db_session, get_tz, now_utc, register_router, served_system
 
 log = logging.getLogger(__name__)
 router = APIRouter()
+
+_RAIL_CACHE_LOCK = threading.Lock()
+_RAIL_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_MAX_RAIL_CACHE = 16
+_RAIL_TTL_S = 30
 
 
 def _num(value) -> float | None:
@@ -47,8 +54,34 @@ def _design(conn: sqlite3.Connection) -> float | None:
     return _num(normals.get("design_temp_99")) if isinstance(normals, dict) else None
 
 
-def build_rail(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
+def _rail_cache_key(conn: sqlite3.Connection, now: pd.Timestamp, system_id: int) -> tuple | None:
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2] or ""
+    if not db_path:
+        return None
+    row = conn.execute(
+        "SELECT"
+        " (SELECT MAX(ts) FROM sample),"
+        " (SELECT MAX(ts) FROM weather),"
+        " (SELECT MAX(fetched_at) FROM weather),"
+        " (SELECT MAX(id) FROM model_fit),"
+        " (SELECT MAX(created_at) FROM model_fit),"
+        " (SELECT value FROM setting WHERE key = 'tz'),"
+        " (SELECT value FROM setting WHERE key = 'normals_json'),"
+        " (SELECT value FROM setting WHERE key = 'nws_station')"
+    ).fetchone()
+    return (db_path, system_id, int(now.timestamp()) // _RAIL_TTL_S, tuple(row))
+
+
+def build_rail(conn: sqlite3.Connection, now: pd.Timestamp, *, system_id: int = 1) -> dict:
     from hvac.web.api_core import _outdoor
+
+    cache_key = _rail_cache_key(conn, now, system_id)
+    if cache_key is not None:
+        with _RAIL_CACHE_LOCK:
+            hit = _RAIL_CACHE.get(cache_key)
+            if hit is not None:
+                _RAIL_CACHE.move_to_end(cache_key)
+                return {"markers": [dict(m) for m in hit["markers"]]}
 
     def outdoor():
         o = _outdoor(conn, now)
@@ -120,13 +153,20 @@ def build_rail(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
                 marker["approx"] = True
                 marker["label"] = "heating starts (early)"
             markers.append(marker)
-    return {"markers": markers}
+    result = {"markers": markers}
+    if cache_key is not None:
+        with _RAIL_CACHE_LOCK:
+            _RAIL_CACHE[cache_key] = {"markers": [dict(m) for m in markers]}
+            while len(_RAIL_CACHE) > _MAX_RAIL_CACHE:
+                _RAIL_CACHE.popitem(last=False)
+    return result
 
 
 @router.get("/api/rail")
 def api_rail(request: Request):
+    system_id = served_system(request)
     with db_session(request) as conn:
-        return build_rail(conn, now_utc(request))
+        return build_rail(conn, now_utc(request), system_id=system_id)
 
 
 register_router(router)

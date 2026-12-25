@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hvac-insight"
 version = "0.1.0"
-description = "Read-only thermostat and weather analytics"
+description = "Local thermostat and weather analytics with optional SmartHVAC control and Thermal Autopilot"
 requires-python = ">=3.13"
 dependencies = [
     "aiohttp>=3.10",
@@ -27,6 +27,8 @@ dependencies = [
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
+    "pytest-xdist>=3.6",
+    "pytest-timeout>=2.3",
 ]
 
 [tool.setuptools.packages.find]

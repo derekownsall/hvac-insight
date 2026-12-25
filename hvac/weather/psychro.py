@@ -26,7 +26,7 @@ def pressure_for_elevation(elevation_m: float | None) -> float:
         h = float(elevation_m)
     except (TypeError, ValueError):
         return STANDARD_PRESSURE_HPA
-    if not np.isfinite(h):
+    if not np.isfinite(h) or h < -500.0 or h >= 44000.0:
         return STANDARD_PRESSURE_HPA
     return float(STANDARD_PRESSURE_HPA * (1.0 - 2.25577e-5 * h) ** 5.25588)
 
@@ -50,27 +50,34 @@ def sat_vapor_pressure_pa(t_f):
 
 
 def humidity_ratio(t_f, rh_pct, pressure_hpa=STANDARD_PRESSURE_HPA):
-    """Humidity ratio W in kg of water per kg of dry air. NaN when the vapour pressure is not below
-    the total pressure (not a physical state) or an input is missing."""
+    """Humidity ratio W in kg of water per kg of dry air. NaN when RH is outside [0, 100],
+    pressure is non-positive, the vapour pressure is not below the total pressure (not a physical state),
+    or an input is missing."""
     es_hpa = np.asarray(sat_vapor_pressure_pa(t_f), dtype="float64") / 100.0
     p = np.asarray(pressure_hpa, dtype="float64")
-    e = np.asarray(rh_pct, dtype="float64") / 100.0 * es_hpa
+    rh = np.asarray(rh_pct, dtype="float64")
+    e = (rh / 100.0) * es_hpa
+    valid = (rh >= 0.0) & (rh <= 100.0) & (p > 0.0) & ((p - e) > 0.0)
     with np.errstate(all="ignore"):
         w = _EPS * e / (p - e)
-    return _ret(np.where((p - e) > 0, w, np.nan))
+    return _ret(np.where(valid, w, np.nan))
 
 
 def dew_point_f(t_f, rh_pct):
     """Dew point in degrees F: the exact inverse of ``sat_vapor_pressure_pa`` (Buck 1981), so that
     ``sat_vapor_pressure_pa(dew_point_f(t, rh)) == rh/100 * sat_vapor_pressure_pa(t)`` and the dew point equals
-    the temperature at 100 % RH. NaN where RH <= 0 or an input is missing."""
+    the temperature at 100 % RH. NaN where RH is outside (0, 100] or an input is missing."""
     t = _c(t_f)
-    rh = np.asarray(rh_pct, dtype="float64") / 100.0
+    rh_raw = np.asarray(rh_pct, dtype="float64")
+    rh = np.where((rh_raw > 0.0) & (rh_raw <= 100.0), rh_raw / 100.0, np.nan)
     with np.errstate(all="ignore"):
-        # ln(e / A) = (B - Td/D) Td / (C + Td)  ->  Td^2 / D - (B - L) Td + L C = 0, the lower root
-        lnr = np.log(np.where(rh > 0, rh, np.nan)) + (_B - t / _D) * t / (_C + t)
+        # ln(e / A) = (B - Td/D) Td / (C + Td)  ->  Td^2 / D - (B - L) Td + L C = 0
+        # Rationalized lower root avoids catastrophic cancellation near L = 0 (Td = 0 C / 32 F):
+        # Td = 2 * L * C / ((B - L) + sqrt((B - L)^2 - 4 * L * C / D))
+        lnr = np.log(rh) + (_B - t / _D) * t / (_C + t)
         disc = (_B - lnr) ** 2 - 4.0 * lnr * _C / _D
-        td = ((_B - lnr) - np.sqrt(np.where(disc >= 0, disc, np.nan))) * _D / 2.0
+        denom = (_B - lnr) + np.sqrt(np.where(disc >= 0.0, disc, np.nan))
+        td = np.where(((_C + t) > 0.0) & (denom > 0.0), 2.0 * lnr * _C / denom, np.nan)
     return _ret(_f(td))
 
 

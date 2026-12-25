@@ -64,6 +64,14 @@ _TURN = {
     "two": {t: (0.712 * 0.850, 1.0) for t in RATED_F},
     "single": {t: (1.0, 1.0) for t in RATED_F},
 }
+# OpenStudio-HPXML / RESNET HERS Addendum 82 COP multipliers relative to full rated output: (low, full, high)
+_COP_TURN = {
+    "variable": {47: (0.939 / 0.730, 1.0, 0.939),
+                 17: (0.902 / 0.798, 1.0, 0.902),
+                 5: (1.0 / 0.866, 1.0, 1.0)},
+    "two": {t: (1.0 / 0.850, 1.0, 1.0) for t in RATED_F},
+    "single": {t: (1.0, 1.0, 1.0) for t in RATED_F},
+}
 
 
 def compressor(staging: str) -> str:
@@ -100,11 +108,111 @@ def draw_points(b47: float, b17: float, b5: float | None, hspf2: float, cop5: fl
     return {t: (full[t] * _TURN[kind][t][0], full[t], full[t] * _TURN[kind][t][1]) for t in RATED_F}
 
 
+def rated_cop_points(b47: float, b17: float, b5: float | None, hspf2: float, cop5: float | None,
+                     kind: str) -> dict[int, tuple[float, float, float]]:
+    """Heating COP at 47, 17 and 5 degF as (lowest speed, full rated output, highest speed).
+
+    Derived directly from the same OpenStudio-HPXML / RESNET ratios as ``draw_points``, so COP is
+    invariant to ``units`` and avoids double-penalizing max-speed boost capacity vs. power.
+    """
+    cop47 = _cop47(hspf2, b17 / b47, kind)
+    cop17 = cop47 / _EIRM17[kind]
+    if cop5 and cop5 > 0:
+        c5 = float(cop5)
+    elif kind == "variable":
+        c5 = cop17 * 0.902 / 1.164
+    else:
+        cap5_est = b5 if (b5 and b5 > 0) else max(0.1 * b17, b17 + (b17 - b47) * (17 - 5) / (47 - 17))
+        w47 = b47 / (cop47 * BTUH_PER_WATT)
+        w17 = b17 / (cop17 * BTUH_PER_WATT)
+        w5 = max(50.0, w17 + (w17 - w47) * (17 - 5) / (47 - 17))
+        c5 = cap5_est / (w5 * BTUH_PER_WATT)
+    base = {47: cop47, 17: cop17, 5: max(1.0, c5)}
+    return {t: tuple(max(1.0, base[t] * m) for m in _COP_TURN[kind][t]) for t in RATED_F}
+
+
 def at(points: dict, temp: float) -> tuple[float, float, float]:
-    """(low, full, high) watts at ``temp``: straight lines between the rated temperatures, carried on beyond them."""
+    """(low, full, high) watts or COP at ``temp``: straight lines between the rated temperatures, carried on beyond them."""
     a, b = (5, 17) if temp < 17 else (17, 47)
     share = (temp - a) / (b - a)
     return tuple(max(0.0, lo + (hi - lo) * share) for lo, hi in zip(points[a], points[b]))
+
+
+def _blend_speed(vals: tuple[float, float, float], temp_f: float, kind: str, tb: float, cold_limit_f: float) -> float:
+    """Continuously weight (low, full, high) from low near ``tb`` toward full at ``cold_limit_f`` and high below it."""
+    lo, full, hi = vals
+    if kind == "single":
+        return float(full)
+    span = max(10.0, float(tb) - float(cold_limit_f))
+    if temp_f >= cold_limit_f:
+        u = max(0.0, min(1.0, (float(tb) - float(temp_f)) / span))
+        return float(lo + u * (full - lo))
+    if kind == "variable":
+        u_hi = max(0.0, min(1.0, (float(cold_limit_f) - float(temp_f)) / 10.0))
+        return float(full + u_hi * (hi - full))
+    return float(full)
+
+
+def weighted_draw_w(
+    points: dict,
+    temp_f: float,
+    *,
+    kind: str = "variable",
+    tb: float = 58.0,
+    cold_limit_f: float = 25.0,
+) -> float:
+    """Expected running electrical draw (W) at outdoor ``temp_f`` with continuous inverter speed weighting."""
+    return _blend_speed(at(points, temp_f), temp_f, kind, tb, cold_limit_f)
+
+
+def cop_triplet(conn: sqlite3.Connection, temp_f: float) -> tuple[float, float, float, str]:
+    """Return ``(cop_low, cop_full, cop_high, kind)`` at dry-bulb outdoor ``temp_f``."""
+    b47, b17, b5, hspf2, cop5 = (config.get_float(conn, k) for k in
+                                 ("rated_btuh_47", "rated_btuh_17", "rated_btuh_5", "hspf2", "cop_5f"))
+    kind = compressor(config.get_setting(conn, "compressor_staging"))
+    if all(v and v > 0 for v in (b47, b17, hspf2)):
+        pts = rated_cop_points(b47, b17, b5 if b5 and b5 > 0 else None, hspf2, cop5 if cop5 and cop5 > 0 else None, kind)
+        lo, full, hi = at(pts, temp_f)
+        return (
+            max(1.1, min(6.5, float(lo))),
+            max(1.1, min(6.0, float(full))),
+            max(1.1, min(6.0, float(hi))),
+            kind,
+        )
+    # Fallback cold-climate variable-speed heat-pump curve
+    base = max(1.3, min(4.8, 2.0 + max(0.0, (float(temp_f) - 5.0)) * (1.8 / 42.0)))
+    hi_mult = 0.939 if temp_f >= 32.0 else (0.902 if temp_f >= 11.0 else 1.0)
+    lo_mult = 1.22 if temp_f >= 32.0 else 1.13
+    if kind == "single":
+        return base, base, base, kind
+    if kind == "two":
+        return min(6.0, base / 0.850), base, base, kind
+    return min(6.5, base * lo_mult), base, max(1.1, base * hi_mult), kind
+
+
+def cop_at(
+    conn: sqlite3.Connection,
+    temp_f: float,
+    *,
+    speed: str = "normal",
+    tb: float = 58.0,
+    cold_limit_f: float = 25.0,
+) -> float:
+    """Estimate heating COP at dry-bulb outdoor ``temp_f``.
+
+    - ``speed="boost"`` uses the true OpenStudio-HPXML max-speed COP (``cop_high``) without double penalty.
+    - ``speed="normal"`` interpolates smoothly between part-load ``cop_low`` (near ``tb``) and
+      ``cop_full``/``cop_high`` (near/below ``cold_limit_f``).
+    - ``speed="low"`` / ``"full"`` return those discrete speed points directly.
+    """
+    lo, full, hi, kind = cop_triplet(conn, temp_f)
+    if speed == "boost" or speed == "high":
+        return hi
+    if speed == "low":
+        return lo
+    if speed == "full":
+        return full
+    return max(1.1, min(6.5, _blend_speed((lo, full, hi), temp_f, kind, tb, cold_limit_f)))
 
 
 def _ratings(conn: sqlite3.Connection) -> dict | None:

@@ -64,11 +64,13 @@ def _daily(conn: sqlite3.Connection, sensor_id: str, tz: str) -> pd.Series:
 
 
 def _all_days(conn: sqlite3.Connection) -> pd.DataFrame:
-    """The two figures of every stored day that the adjustment needs, taken out by the database."""
+    """The figures of every stored day that the adjustment needs, taken out by the database."""
     rows = conn.execute(
         "SELECT date, CASE WHEN json_valid(data_json) THEN json_extract(data_json, '$.indoor_mean') END,"
-        " CASE WHEN json_valid(data_json) THEN json_extract(data_json, '$.out_mean') END FROM day").fetchall()
-    return pd.DataFrame({"indoor_mean": [r[1] for r in rows], "out_mean": [r[2] for r in rows]},
+        " CASE WHEN json_valid(data_json) THEN json_extract(data_json, '$.out_mean') END,"
+        " CASE WHEN json_valid(data_json) THEN json_extract(data_json, '$.season') END FROM day").fetchall()
+    return pd.DataFrame({"indoor_mean": [r[1] for r in rows], "out_mean": [r[2] for r in rows],
+                         "season": [r[3] for r in rows]},
                         index=pd.DatetimeIndex(pd.to_datetime([r[0] for r in rows])))
 
 
@@ -83,6 +85,7 @@ def apply(conn: sqlite3.Connection, days: pd.DataFrame, tz: str, base: pd.DataFr
     index = pd.DatetimeIndex(base.index)
     indoor, out = (pd.to_numeric(base[k], errors="coerce") if k in base else pd.Series(float("nan"), index=index)
                    for k in ("indoor_mean", "out_mean"))
+    seasons = base["season"].astype("object") if "season" in base else pd.Series(None, index=index, dtype="object")
     inside, outside = [], []
     for sensor_id, place in sensors:
         own = _daily(conn, sensor_id, tz)
@@ -94,10 +97,31 @@ def apply(conn: sqlite3.Connection, days: pd.DataFrame, tz: str, base: pd.DataFr
     adjust = pd.Series(0.0, index=index)
     house = None
     if inside:
-        filled = [g.reindex(index).fillna(g.median()) for g in inside]
+        # Impute missing sensor days per season (falling back to overall median) so summer/winter diffs do not bleed
+        filled = []
+        for g in inside:
+            re = g.reindex(index)
+            overall_med = float(g.median())
+            if seasons.notna().any():
+                g_seas = seasons.reindex(g.index)
+                for s_val in seasons.dropna().unique():
+                    s_g = g[g_seas == s_val]
+                    s_med = float(s_g.median()) if not s_g.empty else overall_med
+                    re = re.mask(re.isna() & (seasons == s_val), s_med)
+            filled.append(re.fillna(overall_med))
         house = indoor + sum(filled) / (len(filled) + 1)          # the thermostat counts as one room
         measured = index[index.isin(pd.concat(inside).index)]
-        adjust -= (house - house.reindex(measured).mean()).fillna(0.0)
+        # Center per season so winter (~68 F) and summer (~75 F) indoor means never leak across seasons
+        grand_mean = float(house.reindex(measured).mean())
+        ref_mean = pd.Series(grand_mean, index=index, dtype="float64")
+        if seasons.notna().any():
+            m_seas = seasons.reindex(measured)
+            m_house = house.reindex(measured)
+            for s_val in seasons.dropna().unique():
+                s_vals = m_house[m_seas == s_val].dropna()
+                if not s_vals.empty:
+                    ref_mean = ref_mean.mask(seasons == s_val, float(s_vals.mean()))
+        adjust -= (house - ref_mean).fillna(0.0)
     if outside:
         gap = pd.concat(outside, axis=1).mean(axis=1)
         adjust += (gap.reindex(index) - gap.median()).fillna(0.0)

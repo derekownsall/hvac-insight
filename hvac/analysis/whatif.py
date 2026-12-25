@@ -235,24 +235,28 @@ def whatif(
             values[key] = None
         return _finish(fit_cool, "cooling", changes, values, intervals, details, n_draws)
 
-    # physical cold limit and hold time (heating fit)
+    # physical cold limit and hold time (heating fit) at realistic design wind when infiltration is modelled
+    has_wind = bool(rc.STRUCTURES.get(fit_heat.structure, {}).get("wind")) and float(fit_heat.params.get("k_inf") or 0.0) > 0.0
+    design_wind = float(coldlimit.WIND_MPH) if has_wind else 0.0
+    details["design_wind_mph"] = design_wind
+    cl_key = "limit_wind10_f" if design_wind > 0.0 else "limit_f"
     base_fit, new_fit = _apply(fit_heat, fit_heat.theta(), {}), _apply(fit_heat, fit_heat.theta(), changes)
     for tag, f in (("base", base_fit), ("new", new_fit)):
         phys = coldlimit.physical(f, heat_sp, n_draws=1)
-        values[f"cold_limit_{tag}"] = phys.values.get("limit_f") if phys.ok else None
+        values[f"cold_limit_{tag}"] = phys.values.get(cl_key) if phys.ok else None
         if not phys.ok:
             details[f"cold_limit_{tag}_reason"] = phys.refusal
-        hold = coldlimit.hold_time(f, heat_sp, float(design))
+        hold = coldlimit.hold_time(f, heat_sp, float(design), wind=design_wind)
         values[f"hold_time_{tag}"] = hold
         if hold is None:
             details[f"hold_time_{tag}_reason"] = f"the house does not fall {coldlimit.HOLD_DROP_F:.0f} degF within {coldlimit.HOLD_MAX_H} hours at {design:.0f} degF"
     cl_b, cl_n, ho_b, ho_n = [], [], [], []
     for theta in draws["heating"]:
         fb, fn = _apply(fit_heat, theta, {}), _apply(fit_heat, theta, changes)
-        cl_b.append(float(coldlimit._limit_from(fb.theta(), heat_sp, 0.0)[0]))
-        cl_n.append(float(coldlimit._limit_from(fn.theta(), heat_sp, 0.0)[0]))
-        ho_b.append(coldlimit.hold_time(fb, heat_sp, float(design)))
-        ho_n.append(coldlimit.hold_time(fn, heat_sp, float(design)))
+        cl_b.append(float(coldlimit._limit_from(fb.theta(), heat_sp, design_wind)[0]))
+        cl_n.append(float(coldlimit._limit_from(fn.theta(), heat_sp, design_wind)[0]))
+        ho_b.append(coldlimit.hold_time(fb, heat_sp, float(design), wind=design_wind))
+        ho_n.append(coldlimit.hold_time(fn, heat_sp, float(design), wind=design_wind))
     for key, sample in (("cold_limit_base", cl_b), ("cold_limit_new", cl_n), ("hold_time_base", ho_b), ("hold_time_new", ho_n)):
         iv = _interval(sample, values[key])
         if iv is not None:

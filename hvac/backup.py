@@ -11,6 +11,7 @@ Restore checks every entry's name and size before it writes anything, and keeps 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import re
 import shutil
@@ -33,12 +34,14 @@ _ATTACHMENT = re.compile(r"attachments/\d{1,12}/[A-Za-z0-9_-][A-Za-z0-9._-]{0,15
 _RESERVED = re.compile(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?")   # names Windows treats as devices
 
 REMOVED = "removed"
-_SECRET_SETTING = re.compile(r"(?i)token|secret|passw|api_?key|pin_?code|^ntfy_topic$")
-_NETWORK_SETTING = re.compile(r"(?i)^(device_mac|mrcool_devices|ha_url|shelly_host|dashboard_url|web_host|web_allowed_hosts)$")
+_SECRET_SETTING = re.compile(r"(?i)token|secret|passw|api_?key|pin_?code|^ntfy_topic$|^heartbeat_url$")
+_NETWORK_SETTING = re.compile(
+    r"(?i)^(device_mac|mrcool_devices|ha_url|ha_climate_entity|ha_power_.*|shelly_host|dashboard_url|web_host|web_allowed_hosts)$"
+)
 # keys inside stored thermostat messages, compared in lower case without "_" or "-"
 _SECRET_FIELD = re.compile(r"token|secret|passw|pincode|apikey|authorization|^(wifiname|ssid|address|apartment|ownername|sessionid|email|userid|phone|mobile|macaddress)$")
 _MAY_HOLD_SECRETS = ("token", "secret", "passw", "pin", "api", "authorization", "wifi", "ssid", "address", "apartment",
-                     "owner", "session", "email", "userid", "phone", "mobile", "macaddress", "eyJ", "@")
+                     "owner", "session", "email", "userid", "user_id", "phone", "mobile", "macaddress", "mac_address", "eyJ", "@")
 _JWT = re.compile(r"eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
 _EMAIL = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")   # the cloud account's name
 _URL_SIGN_IN = re.compile(r"(?i)\b(https?://)[^/\s\"@]+@")
@@ -149,7 +152,7 @@ def _scrub(conn: sqlite3.Connection, known: set[str]) -> None:
         if "setting" in tables:
             for key, value in conn.execute("SELECT key, value FROM setting").fetchall():
                 if _SECRET_SETTING.search(key) or _NETWORK_SETTING.search(key):
-                    if key == "ntfy_topic" and value:
+                    if key in ("ntfy_topic", "heartbeat_url") and value:
                         topics.add(value)
                     conn.execute("DELETE FROM setting WHERE key = ?", (key,))
                 elif key == "last_config_json" and isinstance(value, str) and value:
@@ -164,6 +167,8 @@ def _scrub(conn: sqlite3.Connection, known: set[str]) -> None:
                 "entities = '', power_entity = ''",
                 (REMOVED,),
             )
+        if "room_sensor" in tables:
+            conn.execute("UPDATE room_sensor SET entity = '', humidity_entity = ''")
         # both tables of stored thermostat messages
         for table in (t for t in ("raw_event", "unrecognized_message") if t in tables):
             where = " OR ".join(["payload_json LIKE ?"] * len(_MAY_HOLD_SECRETS))
@@ -208,17 +213,30 @@ def _scrub(conn: sqlite3.Connection, known: set[str]) -> None:
                             if cleaned != cell:
                                 updates.append((cleaned, row_id))
                     if updates:
-                        conn.executemany(f'UPDATE OR REPLACE "{table}" SET "{column}" = ? WHERE rowid = ?', updates)
+                        try:
+                            conn.executemany(f'UPDATE "{table}" SET "{column}" = ? WHERE rowid = ?', updates)
+                        except sqlite3.IntegrityError:
+                            for val, rid in updates:
+                                with contextlib.suppress(sqlite3.IntegrityError):
+                                    conn.execute(f'UPDATE "{table}" SET "{column}" = ? WHERE rowid = ?', (val, rid))
     conn.execute("VACUUM")
 
 
 def _copy_database(source: Path, target: Path, known: set[str], full: bool = False) -> None:
     with contextlib.closing(sqlite3.connect(source, timeout=30)) as src, contextlib.closing(sqlite3.connect(target)) as copy:
-        src.backup(copy)
+        src.backup(copy, pages=500, sleep=0.05)
         if full:
             copy.execute("PRAGMA journal_mode=DELETE")
         else:
             _scrub(copy, known)
+
+
+def _hash_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(_CHUNK):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 # ---- backup -------------------------------------------------------------------------------------------------------------
@@ -241,22 +259,26 @@ def write_backup(folder: Path, out: Path, full: bool = False) -> dict:
     try:
         # the copies are cleaned inside the data folder, never in a shared temporary folder
         with tempfile.TemporaryDirectory(prefix=".backup-", dir=folder, ignore_cleanup_errors=True) as staging:
+            checksums: dict[str, str] = {}
             with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                for database in databases:
+                    copy = Path(staging) / database.name
+                    _copy_database(database, copy, known, full=full)
+                    checksums[database.name] = _hash_file(copy)
+                    z.write(copy, database.name)
+                    copy.unlink()
+                for name, path in attachments:
+                    checksums[name] = _hash_file(path)
+                    z.write(path, name)
                 manifest = {
                     "app": APP,
                     "format": FORMAT,
                     "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "sha256": checksums,
                 }
                 if full:
                     manifest["full"] = True
                 z.writestr("manifest.json", json.dumps(manifest))
-                for database in databases:
-                    copy = Path(staging) / database.name
-                    _copy_database(database, copy, known, full=full)
-                    z.write(copy, database.name)
-                    copy.unlink()
-                for name, path in attachments:
-                    z.write(path, name)
         with contextlib.suppress(OSError):
             import os
 
@@ -307,6 +329,17 @@ def maybe_auto_backup(folder: Path, now: datetime | None = None) -> Path | None:
 
 
 # ---- restore ------------------------------------------------------------------------------------------------------------
+def _read_manifest(z: zipfile.ZipFile) -> dict:
+    with z.open("manifest.json") as mf:
+        raw_manifest = mf.read(512 * 1024 + 1)
+    if len(raw_manifest) > 512 * 1024:
+        raise BackupError("manifest.json is too large to be restored")
+    manifest = json.loads(raw_manifest)
+    if not isinstance(manifest, dict) or manifest.get("app") != APP or manifest.get("format") != FORMAT:
+        raise BackupError("this backup is not from HVAC Insight, or is from a newer version")
+    return manifest
+
+
 def _checked_entries(z: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
     """The files to restore, after every name and size has been checked."""
     infos = z.infolist()
@@ -321,7 +354,7 @@ def _checked_entries(z: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
     for info in infos:
         name = info.orig_filename
         if name == "manifest.json":
-            limit = 64 * 1024
+            limit = 512 * 1024
         elif _DB_NAME.fullmatch(name):
             limit = MAX_DB_BYTES
         elif _ATTACHMENT.fullmatch(name) and not any(_RESERVED.fullmatch(p) for p in name.split("/")):
@@ -333,37 +366,76 @@ def _checked_entries(z: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
             raise BackupError(f"{name} is too large to be restored")
         if name != "manifest.json":
             wanted.append(info)
-    with z.open("manifest.json") as mf:
-        raw_manifest = mf.read(64 * 1024 + 1)
-    if len(raw_manifest) > 64 * 1024:
-        raise BackupError("manifest.json is too large to be restored")
-    manifest = json.loads(raw_manifest)
-    if not isinstance(manifest, dict) or manifest.get("app") != APP or manifest.get("format") != FORMAT:
-        raise BackupError("this backup is not from HVAC Insight, or is from a newer version")
+    _read_manifest(z)
     if not any(_DB_NAME.fullmatch(i.orig_filename) for i in wanted):
         raise BackupError("the backup holds no database")
     return wanted
 
 
-def _extract(z: zipfile.ZipFile, info: zipfile.ZipInfo, target: Path) -> None:
+def _extract(z: zipfile.ZipFile, info: zipfile.ZipInfo, target: Path, expected_sha256: str | None = None) -> str:
     target.parent.mkdir(parents=True, exist_ok=True)
     written = 0
+    digest = hashlib.sha256()
     with z.open(info) as source, target.open("xb") as out:
         while chunk := source.read(_CHUNK):
             written += len(chunk)
             if written > info.file_size:
                 raise BackupError(f"{info.orig_filename} is larger than it says")
+            digest.update(chunk)
             out.write(chunk)
+    actual = digest.hexdigest()
+    if expected_sha256 is not None and actual.lower() != str(expected_sha256).lower():
+        raise BackupError(f"{info.orig_filename} failed SHA-256 verification")
+    return actual
 
 
-def _check_database(path: Path) -> None:
+def _check_database(path: Path, full_integrity: bool = False) -> None:
+    pragma = "PRAGMA integrity_check" if full_integrity else "PRAGMA quick_check"
     try:
         with contextlib.closing(sqlite3.connect(path)) as conn:
-            sound = conn.execute("PRAGMA quick_check").fetchone()[0] == "ok" and "setting" in _tables(conn)
+            rows = conn.execute(pragma).fetchall()
+            sound = rows == [("ok",)] and "setting" in _tables(conn)
     except sqlite3.Error:
         sound = False
     if not sound:
         raise BackupError(f"{path.name} in the backup is damaged or is not an HVAC Insight database")
+
+
+def verify_zip(path: Path) -> bool:
+    """Verify backup archive integrity: manifest, SHA-256 checksums (when present), and SQLite PRAGMA integrity_check."""
+    path = Path(path)
+    try:
+        with zipfile.ZipFile(path) as z:
+            wanted = _checked_entries(z)
+            manifest = _read_manifest(z)
+            sha_map = manifest.get("sha256")
+            if sha_map is not None and not isinstance(sha_map, dict):
+                return False
+            with tempfile.TemporaryDirectory(prefix=".verify-", ignore_cleanup_errors=True) as staging:
+                for info in wanted:
+                    expected = None
+                    if isinstance(sha_map, dict):
+                        if info.orig_filename not in sha_map:
+                            return False
+                        expected = sha_map[info.orig_filename]
+                    if _DB_NAME.fullmatch(info.orig_filename):
+                        db_path = Path(staging) / info.orig_filename
+                        _extract(z, info, db_path, expected_sha256=expected)
+                        _check_database(db_path, full_integrity=True)
+                    else:
+                        digest = hashlib.sha256()
+                        written = 0
+                        with z.open(info) as source:
+                            while chunk := source.read(_CHUNK):
+                                written += len(chunk)
+                                if written > info.file_size:
+                                    return False
+                                digest.update(chunk)
+                        if expected is not None and digest.hexdigest().lower() != str(expected).lower():
+                            return False
+        return True
+    except (BackupError, zipfile.BadZipFile, ValueError, EOFError, NotImplementedError, RuntimeError, OSError, sqlite3.Error):
+        return False
 
 
 def _existing(folder: Path) -> list[Path]:
@@ -411,6 +483,8 @@ def restore(path: Path, folder: Path, replace: bool = False) -> dict:
     try:
         with zipfile.ZipFile(path) as z:
             wanted = _checked_entries(z)
+            manifest = _read_manifest(z)
+            sha_map = manifest.get("sha256") if isinstance(manifest.get("sha256"), dict) else {}
             folder.mkdir(parents=True, exist_ok=True)
             existing = _existing(folder)
             if existing and not replace:
@@ -420,7 +494,8 @@ def restore(path: Path, folder: Path, replace: bool = False) -> dict:
                 raise BackupError("there is not enough free disk space for this backup")
             with tempfile.TemporaryDirectory(prefix=".restore-", dir=folder, ignore_cleanup_errors=True) as staging:
                 for info in wanted:
-                    _extract(z, info, Path(staging) / info.orig_filename)
+                    expected = sha_map.get(info.orig_filename)
+                    _extract(z, info, Path(staging) / info.orig_filename, expected_sha256=expected)
                 databases = [Path(staging) / i.orig_filename for i in wanted if _DB_NAME.fullmatch(i.orig_filename)]
                 for database in databases:
                     _check_database(database)

@@ -30,7 +30,7 @@ import pvlib
 
 WALL_AZIMUTHS = {"wall_n": 0, "wall_e": 90, "wall_s": 180, "wall_w": 270}
 WALL_COLUMNS = tuple(WALL_AZIMUTHS)
-SUN_MODEL_VERSION = "2"   # 1: isotropic sky, hills block the beam only. 2: Perez sky, hills hide part of the sky
+SUN_MODEL_VERSION = "3"   # 1: isotropic sky; 2: Perez sky; 3: hills also block Perez horizon band where h > 0
 SNOW_ALBEDO, GROUND_ALBEDO = 0.6, 0.2
 SNOW_DEPTH_THRESHOLD_M = 0.01
 WALLS_KEY = "house_wall_azimuths"   # setting: JSON list of the four outward wall normals (compass degrees)
@@ -112,6 +112,20 @@ def sky_view_factor(profile: np.ndarray | None, surface_azimuth: float) -> float
     return float(np.average(open_sky, weights=np.cos(d)))
 
 
+def horizon_band_view_factor(profile: np.ndarray | None, surface_azimuth: float) -> float:
+    """The cosine-weighted share (0..1) of a vertical wall's 0-degree horizon left unblocked by hills.
+
+    The Perez horizon-brightening band sits along the mathematical horizon (elevation 0 deg), so terrain with
+    elevation > 0 deg blocks that segment of the horizon band completely."""
+    if profile is None:
+        return 1.0
+    step = np.radians(0.5)
+    d = np.arange(-np.pi / 2 + step / 2, np.pi / 2, step)
+    h = horizon_height(profile, surface_azimuth + np.degrees(d))
+    unblocked = (h <= 0.0).astype("float64")
+    return float(np.average(unblocked, weights=np.cos(d)))
+
+
 def house_geometry(conn: sqlite3.Connection) -> tuple[list[float] | None, np.ndarray | None]:
     """(wall normals, horizon profile) from the settings; either is None when not set."""
     def get(key: str) -> str:
@@ -174,6 +188,7 @@ def add_sun_columns(
     twilight = known & (dhi > 0) & (zen >= 90.0)
     for wall, surface_azimuth in wall_azimuths(walls).items():
         view = sky_view_factor(horizon, surface_azimuth)
+        hor_view = horizon_band_view_factor(horizon, surface_azimuth)
         sky = np.zeros(n)
         sky[twilight] = dhi[twilight] * 0.5 * view
         if modelled.any():
@@ -183,7 +198,7 @@ def add_sun_columns(
             # the names changed between pvlib versions
             iso, circ, band = (np.asarray(parts.get(f"poa_{k}", parts.get(k)), dtype="float64")
                                for k in ("isotropic", "circumsolar", "horizon"))
-            sky[m] = np.clip(view * (iso + band) + np.where(sun_up[m], circ, 0.0), 0.0, None)
+            sky[m] = np.clip(view * iso + hor_view * band + np.where(sun_up[m], circ, 0.0), 0.0, None)
         facing = np.clip(pvlib.irradiance.aoi_projection(90, surface_azimuth, zen, sun_az), 0.0, None)
         beam = np.where(sun_up, dni * facing, 0.0)
         ground = ghi * albedo.to_numpy() * 0.5   # a vertical wall sees the ground with a view factor of one half

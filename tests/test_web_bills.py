@@ -151,7 +151,8 @@ def test_measured_power_wins_over_the_ratings(conn):
     rated(conn)
     measured(conn, 120)
     d = cost.power_draw(conn)
-    assert d["kw"] == pytest.approx(1.6) and not d["rough"] and "measured" in d["source"]
+    # 2h of readings without outdoor temperature span wins over ratings but stays marked rough until >=3h & >=10 F span.
+    assert d["kw"] == pytest.approx(1.6) and d["rough"] and "measured" in d["source"]
 
 def test_too_few_readings_or_only_backup_heat_fall_back(conn):
     rated(conn)

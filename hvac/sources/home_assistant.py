@@ -33,7 +33,7 @@ POLL_S = 30
 TOKEN_FILE = "ha_token"
 _TOKEN = re.compile(r"^[!-~]{1,4096}$")   # printable ASCII without spaces: what can go in a header
 
-_MODES = {"off": 0, "heat": 1, "cool": 2, "heat_cool": 3, "auto": 3}
+_MODES = {"off": 0, "fan_only": 0, "heat": 1, "cool": 2, "dry": 2, "heat_cool": 3, "auto": 3}
 _RUNNING = {"heating": 1, "cooling": 1, "preheating": 1, "defrosting": 1, "drying": 1, "idle": 0, "off": 0, "fan": 0}
 _PRESETS = {"none": 0, "home": 1, "away": 2, "sleep": 3, "eco": 4, "boost": 5, "comfort": 6, "activity": 7,
             "away_indefinitely": 8, "temp": 9, "vacation": 10}
@@ -71,11 +71,13 @@ def clean_url(text: str) -> str:
     if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
         raise ValueError(problem)
     try:
-        ip = ipaddress.ip_address(parts.hostname)
+        ip = ipaddress.ip_address(parts.hostname.split("%", 1)[0])
     except ValueError:
         ip = None
-    if ip is not None and ip.is_link_local:
-        raise ValueError("link-local metadata addresses are not allowed")
+    if ip is not None:
+        mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+        if ip.is_link_local or ip == ipaddress.ip_address("fd00:ec2::254") or (mapped is not None and mapped.is_link_local):
+            raise ValueError("link-local or cloud metadata addresses are not allowed")
     return text.rstrip("/")
 
 
@@ -122,7 +124,14 @@ def save_token(token: str, url: str) -> None:
             os.chmod(temp_name, 0o600)
         except OSError:
             pass
-        os.replace(temp_name, path)
+        for attempt in range(5):
+            try:
+                os.replace(temp_name, path)
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     except BaseException:
         try:
             os.unlink(temp_name)
@@ -159,12 +168,22 @@ class HomeAssistantClient:
         self._now = now
         self._cached_unit: str | None = None
         self._cached_unit_at: float | None = None
+        self._from_file: bool = bool(token) and _token_path().exists() and load_token(self.url, saved_url=self.url) == token
 
     def refresh_token(self) -> bool:
-        """Take up the token saved for this address, if there is one; True when there is a token to send. For the
-        long-running pollers, so that a token saved on the Setup page works without a restart."""
+        """Take up the token saved for this address, if there is one; True when the token changed.
+        Clears a file-backed token from memory if the token file is deleted. For the long-running pollers,
+        so that a token saved (or deleted) on the Setup page works without a restart."""
         saved = load_token(self.url, saved_url=self.url)
-        changed = saved is not None and saved != self._token
+        if saved is None:
+            if self._from_file and not _token_path().exists():
+                self._token = None
+                self._cached_unit = None
+                self._cached_unit_at = None
+                self._from_file = False
+            return False
+        changed = saved != self._token
+        self._from_file = True
         if changed:
             self._token = saved
             self._cached_unit = None
@@ -176,6 +195,8 @@ class HomeAssistantClient:
         return bool(self._token)
 
     async def get(self, path: str):
+        if not self._token:
+            raise AuthFailed("Home Assistant access token is missing")
         try:
             async with self.http.get(self.url + path, headers={"Authorization": f"Bearer {self._token}"},
                                      allow_redirects=False) as response:
@@ -190,6 +211,8 @@ class HomeAssistantClient:
                         body = await response.json(content_type=None)
                 else:
                     body = None
+        except HomeAssistantError:
+            raise
         except ValueError:
             raise HomeAssistantError("did not understand the answer; is this the address of Home Assistant?") from None
         except Exception as exc:  # no detail from the exception: it could repeat what was sent
@@ -349,7 +372,7 @@ def parse_climate(state, unit: str, ts: int) -> Sample | None:
     if equipment is not None:
         running = int(direction is not None)
     else:   # "drying" counts here: without names it is the compressor of a mini split in dry mode
-        running = _RUNNING.get(action) if action else (0 if raw_mode == "off" else None)
+        running = _RUNNING.get(action) if action else (0 if raw_mode in ("off", "fan_only") else None)
         if action in ("aux", "aux_heating", "emergency"):
             running = 1
     stage = _stage(equipment, running)
@@ -455,7 +478,7 @@ class HomeAssistantThermostat(base.SourceBase):
         self.note_error(message, **kind)
         return False
 
-    def _since(self, sample: Sample, state, ts: int) -> int | None:
+    def _since(self, sample: Sample, states, ts: int) -> int | None:
         """When the running state last changed; None when nobody knows (first reading, or after a gap)."""
         recent = self._last_event is not None and ts - self._last_event <= self.gap_after_s
         previous = self._previous
@@ -467,7 +490,9 @@ class HomeAssistantThermostat(base.SourceBase):
             return None
         if previous[0] == sample.equipment_status:
             return previous[1]
-        changed = _changed_at(state)
+        zone_states = states if isinstance(states, list) else [states]
+        times = [t for st in zone_states if (t := _changed_at(st)) is not None]
+        changed = max(times) if times else None
         return int(min(max(changed, self._last_event), ts)) if changed is not None else ts
 
     def _remember_presets(self, states) -> None:
@@ -521,13 +546,13 @@ class HomeAssistantThermostat(base.SourceBase):
                         if any(p is None for p in parsed):
                             missing = ", ".join(e for e, p in zip(entities, parsed) if p is None)
                             return self._fail(f"{missing} is unavailable in Home Assistant")
-            sample, state = merge_zones(parsed), states[0]
+            sample = merge_zones(parsed)
             if sample.action_source is not None:
                 self._mark = sample.action_source
             elif sample.mode == 3:
                 sample = replace(sample, action_source=self._mark)
             self._remember_presets(states)
-            sample = replace(sample, status_changed_ts=self._since(sample, state, ts))
+            sample = replace(sample, status_changed_ts=self._since(sample, states, ts))
             self.record(sample)
             self._previous = (sample.equipment_status, sample.status_changed_ts)
             return True

@@ -59,18 +59,23 @@ def add(conn: sqlite3.Connection, name: str, place: str, source: str, *, entity:
     else:
         entity = humidity_entity = ""
     system = _system(conn, system)
-    taken = {s["id"] for s in sensors(conn)}
-    if len(taken) >= MAX_SENSORS:
-        raise ValueError(f"no more than {MAX_SENSORS} thermometers")
     base = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "sensor"
-    sensor_id, n = base, 1
-    while sensor_id in taken:
-        n += 1
-        sensor_id = f"{base}_{n}"
-    with conn:
-        conn.execute("INSERT INTO room_sensor(id, name, place, source, entity, humidity_entity, system) "
-                     "VALUES (?,?,?,?,?,?,?)", (sensor_id, name, place, source, entity, humidity_entity, system))
-    return get(conn, sensor_id)
+    for _ in range(MAX_SENSORS + 5):
+        taken = {s["id"] for s in sensors(conn)}
+        if len(taken) >= MAX_SENSORS:
+            raise ValueError(f"no more than {MAX_SENSORS} thermometers")
+        sensor_id, n = base, 1
+        while sensor_id in taken:
+            n += 1
+            sensor_id = f"{base}_{n}"
+        try:
+            with conn:
+                conn.execute("INSERT INTO room_sensor(id, name, place, source, entity, humidity_entity, system) "
+                             "VALUES (?,?,?,?,?,?,?)", (sensor_id, name, place, source, entity, humidity_entity, system))
+            return get(conn, sensor_id)
+        except sqlite3.IntegrityError:
+            continue
+    raise ValueError("could not allocate a unique thermometer id")
 
 
 def _system(conn: sqlite3.Connection, value) -> int:
@@ -183,11 +188,19 @@ async def poll_home_assistant(conn: sqlite3.Connection, client: ha.HomeAssistant
                 if bulk_states is not None:
                     humidity = bulk_states.get(s["humidity_entity"])
                     if humidity is None:
-                        log.debug("sensor %s: %s not in /api/states", s["id"], s["humidity_entity"])
-                        continue
+                        log.debug("sensor %s: %s not in /api/states; recording temp without humidity",
+                                  s["id"], s["humidity_entity"])
+                    else:
+                        rh = ha._number(humidity.get("state")) if isinstance(humidity, dict) else None
                 else:
-                    humidity = await client.state(s["humidity_entity"])
-                rh = ha._number(humidity.get("state")) if isinstance(humidity, dict) else None
+                    try:
+                        humidity = await client.state(s["humidity_entity"])
+                        rh = ha._number(humidity.get("state")) if isinstance(humidity, dict) else None
+                    except ha.AuthFailed:
+                        raise
+                    except ha.HomeAssistantError as exc:
+                        log.debug("sensor %s humidity (%s): %s; recording temp without humidity",
+                                  s["id"], s["humidity_entity"], exc)
         except ha.AuthFailed:
             raise
         except ha.HomeAssistantError as exc:
@@ -211,7 +224,10 @@ def import_csv(conn: sqlite3.Connection, sensor_id: str, text: str, celsius: boo
     if time_at is None or temp_at is None:
         raise ValueError("the file needs a time column (timestamp, time or date) and a temperature column")
     date_at = csv_import._find(header, ("date",))
-    tz = ZoneInfo(config.get_setting(conn, "tz") or "UTC")
+    try:
+        tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
+    except Exception:
+        tz = ZoneInfo("America/New_York")
     unit = csv_import._unit(header[temp_at])[1]
     celsius = celsius if unit is None else unit == "c"
     result = {"rows": len(rows), "added": 0, "already": 0, "bad": 0}
@@ -230,20 +246,40 @@ def import_csv(conn: sqlite3.Connection, sensor_id: str, text: str, celsius: boo
     decimal_comma = delimiter != ","
     previous = None
     with csv_import.IMPORT_LOCK:
-        for i in csv_import.oldest_first(times):
-            when = times[i]
-            temp = csv_import._fahrenheit(csv_import._number(cell(rows[i], temp_at), decimal_comma), celsius)
-            if when is None or not 1999 <= when.year <= 2100 or _within(temp, *csv_import.TEMP_LIMITS) is None:
-                result["bad"] += 1
-                continue
-            previous = ts = csv_import._epoch(when, tz, previous)
-            if ts < csv_import.MIN_TS or (latest is not None and ts > latest):
-                result["bad"] += 1
-            elif record(conn, sensor_id, ts, temp,
-                        csv_import._number(cell(rows[i], rh_at).removesuffix("%"), decimal_comma)):
+        conn.execute("BEGIN IMMEDIATE")
+        pending = 0
+        try:
+            for i in csv_import.oldest_first(times):
+                when = times[i]
+                temp = csv_import._fahrenheit(csv_import._number(cell(rows[i], temp_at), decimal_comma), celsius)
+                temp_ok = _within(temp, *csv_import.TEMP_LIMITS)
+                if when is None or not 1999 <= when.year <= 2100 or temp_ok is None:
+                    result["bad"] += 1
+                    continue
+                previous = ts = csv_import._epoch(when, tz, previous)
+                if not csv_import.MIN_TS <= ts <= csv_import.MAX_TS or (latest is not None and ts > latest):
+                    result["bad"] += 1
+                    continue
+                if conn.execute(
+                    "SELECT 1 FROM room_sample WHERE sensor_id = ? AND ts = ?", (sensor_id, int(ts))
+                ).fetchone():
+                    result["already"] += 1
+                    continue
+                rh_val = _within(csv_import._number(cell(rows[i], rh_at).removesuffix("%"), decimal_comma), 0.0, 100.0)
+                conn.execute(
+                    "INSERT INTO room_sample(ts, sensor_id, temp, rh) VALUES (?,?,?,?)",
+                    (int(ts), sensor_id, temp_ok, rh_val),
+                )
                 result["added"] += 1
-            else:
-                result["already"] += 1
+                pending += 1
+                if pending >= 500:
+                    conn.commit()
+                    conn.execute("BEGIN IMMEDIATE")
+                    pending = 0
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
     return result
 
 
@@ -255,7 +291,10 @@ def _difference(conn: sqlite3.Connection, sensor: dict, now: int, readings: sqli
     if sensor["place"] == "inside":
         sql = "SELECT ts, indoor_temp FROM sample WHERE ts BETWEEN ? AND ? AND indoor_temp IS NOT NULL ORDER BY ts"
     else:
-        sql = "SELECT ts, temp FROM weather WHERE ts BETWEEN ? AND ? AND temp IS NOT NULL ORDER BY ts"
+        sql = (
+            "SELECT ts, temp FROM weather WHERE source <> 'forecast' AND ts BETWEEN ? AND ? AND temp IS NOT NULL "
+            "ORDER BY ts, CASE source WHEN 'obs' THEN 0 WHEN 'archive' THEN 1 WHEN 'station' THEN 2 ELSE 0 END"
+        )
     ref = (readings or conn).execute(sql, (now - _WEEK_S - _COMPARE_WITHIN_S, now)).fetchall()
     times = [r[0] for r in ref]
     diffs = []

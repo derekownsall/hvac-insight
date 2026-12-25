@@ -117,9 +117,17 @@ class CieloClient:
 
     def reload_if_changed(self) -> bool:
         """Re-read session.json when it was rewritten by someone else (for example `python -m hvac login` while
-        the app runs). A reload clears the "sign-in rejected" block. True when the file was (re)loaded."""
+        the app runs). If session.json was deleted from disk, clear the cached session in memory so revoked
+        credentials do not linger. A reload clears the "sign-in rejected" block. True when the session state changed."""
         stamp = self._file_stamp()
-        if stamp is None or stamp == self._stamp:
+        if stamp is None:
+            if self._stamp is not None:
+                self.s = {}
+                self._stamp = None
+                self._auth_blocked = False
+                return True
+            return False
+        if stamp == self._stamp:
             return False
         try:
             loaded = json.loads(self.file.read_text(encoding="utf-8"))
@@ -144,7 +152,14 @@ class CieloClient:
                 os.chmod(tmp_name, 0o600)
             except OSError:
                 pass
-            os.replace(tmp_name, self.file)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_name, self.file)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
         except BaseException:
             try:
                 os.unlink(tmp_name)
@@ -172,10 +187,21 @@ class CieloClient:
 
     @property
     def logged_in(self) -> bool:
-        return bool(self.s.get("access_token"))
+        token = self.s.get("access_token")
+        return isinstance(token, str) and bool(token)
+
+    def _require_token(self) -> str:
+        token = self.s.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise AuthError("session.json is missing access_token: run `python -m hvac login` again")
+        return token
 
     def needs_refresh(self) -> bool:
-        return time.time() - self.s.get("token_time", 0) > REFRESH_AFTER_S
+        try:
+            token_time = float(self.s.get("token_time", 0))
+        except (TypeError, ValueError):
+            token_time = 0.0
+        return time.time() - token_time > REFRESH_AFTER_S
 
     def _ios_headers(self, auth: bool = False) -> dict:
         h = {
@@ -185,7 +211,7 @@ class CieloClient:
             "user-agent": IOS_USER_AGENT,
         }
         if auth:
-            h["authorization"] = self.s["access_token"]
+            h["authorization"] = self._require_token()
         return h
 
     def _web_headers(self) -> dict:
@@ -194,7 +220,7 @@ class CieloClient:
             "referer": ORIGIN + "/",
             "origin": ORIGIN + "/",
             "user-agent": WEB_USER_AGENT,
-            "authorization": self.s["access_token"],
+            "authorization": self._require_token(),
             "x-api-key": WEB_X_API_KEY,
         }
 
@@ -289,7 +315,7 @@ class CieloClient:
     async def _get(self, url: str) -> dict:
         await self.ensure_fresh()
         for attempt in range(2):
-            token = self.s["access_token"]
+            token = self._require_token()
             try:
                 async with self.http.get(URL(url, encoded=True), headers=self._web_headers()) as r:
                     text = await _read_text(r)
@@ -305,9 +331,19 @@ class CieloClient:
             if status != 200:
                 raise CloudError(f"GET {url} -> HTTP {status}: {redact(text)[:300]}")
             try:
-                return json.loads(text)
+                data = json.loads(text)
             except ValueError as exc:
                 raise CloudError(f"GET {url}: reply was not JSON") from exc
+            if isinstance(data, dict) and str(data.get("status")) in ("401", "403", "498"):
+                j_status = str(data.get("status"))
+                if attempt == 0:
+                    await self.refresh(seen_token=token)
+                    continue
+                if j_status in ("401", "403"):
+                    self._block()
+                    raise AuthError(f"GET {url} unauthorized after refresh (status {j_status})")
+                raise CloudError(f"GET {url} -> JSON status {j_status}: {redact(text)[:300]}")
+            return data
         raise AuthError(f"GET {url} unauthorized after refresh")
 
     async def devices_raw(self) -> dict:
@@ -316,7 +352,7 @@ class CieloClient:
     async def ws_connect(self) -> aiohttp.ClientWebSocketResponse:
         await self.ensure_fresh()
         for attempt in range(2):
-            token = self.s["access_token"]
+            token = self._require_token()
             try:
                 return await self._ws_connect()
             except aiohttp.WSServerHandshakeError as exc:
@@ -331,9 +367,13 @@ class CieloClient:
                 raise CloudError(f"websocket connect failed: {redact(repr(exc))}") from exc
 
     async def _ws_connect(self) -> aiohttp.ClientWebSocketResponse:
+        token = self._require_token()
+        session_id = self.s.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            raise AuthError("session.json is missing session_id: run `python -m hvac login` again")
         return await self.http.ws_connect(
             WSS,
-            params={"sessionId": self.s["session_id"], "token": self.s["access_token"]},
+            params={"sessionId": session_id, "token": token},
             headers={
                 "Host": "wss.smartcielo.com",
                 "Cache-control": "no-cache",

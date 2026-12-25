@@ -41,7 +41,10 @@
 <section aria-labelledby="pw-temp-ask">
   <h2 class="ask" id="pw-temp-ask">How much does it draw when it runs?</h2>
   <div id="pw-temp"></div>
-  <p class="details">Average watts of the heat pump while running, by outdoor temperature in 5 °F bands. The table says how many hours are behind each point.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Average electrical watts your heat pump draws while running across 5&nbsp;°F outdoor temperature bands. A variable-speed unit smoothly ramps up watts as temperatures get more extreme.</p>
+    <p class="explain-tech explain-note">Mean active-run power (W) stratified into 5&nbsp;°F outdoor bins alongside observed run-hours per bin; excludes auxiliary strip heat and telemetry gaps &gt; 10&nbsp;min.</p>
+  </div>
 </section>
 <section aria-labelledby="pw-expected-ask">
   <h2 class="ask" id="pw-expected-ask">Is that what its ratings suggest?</h2>
@@ -65,9 +68,16 @@
 <section aria-labelledby="pw-idle-ask">
   <h2 class="ask" id="pw-idle-ask">What does it use while idle?</h2>
   <div id="pw-idle"></div>
+  <div class="explain-pair">
+    <p class="explain-plain">Standby power drawn by the outdoor unit and air handler while idle—control boards, crankcase heater, and electronics—even when the heat pump is not running.</p>
+    <p class="explain-tech explain-note">Electrical power (W) sampled during confirmed compressor-off and fan-off intervals, annualized into estimated standby kWh/yr overhead.</p>
+  </div>
 </section>
 <section class="details">
-  <p>Efficiency (COP) is not shown: the monitor measures electricity going in, not heat coming out.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Efficiency (COP) is not shown directly: a power monitor measures electricity going in, not the heat moving out into the house.</p>
+    <p class="explain-tech explain-note">Field COP = Q<sub>delivered</sub> / P<sub>elec</sub> requires supply/return enthalpy and airflow measurement; circuit power monitoring measures electrical input P<sub>elec</sub> (W/kWh) without direct sensible/latent thermal output.</p>
+  </div>
 </section>
 {% endif %}
 </div>

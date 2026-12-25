@@ -39,7 +39,7 @@ _XML = """<?xml version="1.0" encoding="UTF-16"?>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author">
-    <Exec><Command>{command}</Command><Arguments>-m hvac run</Arguments><WorkingDirectory>{workdir}</WorkingDirectory></Exec>
+    <Exec><Command>{command}</Command><Arguments>{arguments}</Arguments><WorkingDirectory>{workdir}</WorkingDirectory></Exec>
   </Actions>
 </Task>
 """
@@ -49,13 +49,27 @@ class AutostartError(RuntimeError):
     pass
 
 
-def build_task_xml(python: str | Path, workdir: str | Path, user: str, at_boot: bool = False) -> str:
+def build_task_xml(
+    python: str | Path,
+    workdir: str | Path,
+    user: str,
+    at_boot: bool = False,
+    *,
+    watchdog: bool = False,
+    data_dir: str | Path | None = None,
+) -> str:
     boot_trigger = "    <BootTrigger><Enabled>true</Enabled></BootTrigger>\n" if at_boot else ""
     logon_type = "S4U" if at_boot else "InteractiveToken"
     run_level = "HighestAvailable" if at_boot else "LeastPrivilege"
+    args = ["-m", "hvac", "run"]
+    if watchdog:
+        args.append("--watchdog")
+    if data_dir is not None and str(data_dir).strip():
+        args.extend(["--data-dir", os.path.normpath(str(data_dir).strip())])
     return _XML.format(
         user=escape(user),
         command=escape(str(python)),
+        arguments=escape(subprocess.list2cmdline(args)),
         workdir=escape(str(workdir)),
         boot_trigger=boot_trigger,
         logon_type=logon_type,
@@ -87,11 +101,20 @@ def install(
     user: str | None = None,
     tmp_dir: Path | None = None,
     at_boot: bool = False,
+    data_dir: str | Path | None = None,
 ) -> str:
     """Register (or replace) the logon (and optional boot) task for the current user. Raises AutostartError."""
     workdir = Path(workdir) if workdir else Path(__file__).resolve().parent.parent
     python = Path(python) if python else _default_python()
-    xml = build_task_xml(python, workdir, user or _default_user(), at_boot=at_boot)
+    effective_data = data_dir if data_dir is not None else os.environ.get("HVAC_DATA")
+    xml = build_task_xml(
+        python,
+        workdir,
+        user or _default_user(),
+        at_boot=at_boot,
+        watchdog=True,
+        data_dir=effective_data,
+    )
     fd, name = tempfile.mkstemp(suffix=".xml", dir=tmp_dir)
     os.close(fd)
     path = Path(name)

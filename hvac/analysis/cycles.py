@@ -17,6 +17,7 @@ import pandas as pd
 
 from hvac.weather.store import load_weather
 
+from hvac.analysis.direction import infer_auto_direction
 from hvac.analysis.frames import as_utc_ts, load_gaps, load_samples, merged_gaps, secs
 
 CYCLE_COLUMNS = [
@@ -114,14 +115,20 @@ def build_cycles(samples: pd.DataFrame, gaps: pd.DataFrame | None, weather_1h: p
             end_known = bool(np.isfinite(status[j]))
             end = float(np.clip(sct[j], t[j - 1], t[j])) if end_known and np.isfinite(sct[j]) else t[j]
 
+        run = slice(i, j if j is not None else len(t))
+        aux_on = bool(aux[run].any())
         mode = modes[i]
         if mode == "auto":
-            mode = "unknown" if np.isnan(temp[i]) or np.isnan(heat_sp[i]) else (
-                "heat" if temp[i] < heat_sp[i] + _AUTO_HEAT_MARGIN_F else "cool")
+            ti_val = None if np.isnan(temp[i]) else float(temp[i])
+            hsp_val = None if np.isnan(heat_sp[i]) else float(heat_sp[i])
+            csp_val = None if np.isnan(cool_sp[i]) else float(cool_sp[i])
+            if not aux_on and ti_val is not None and hsp_val is not None and ti_val >= hsp_val + _AUTO_HEAT_MARGIN_F:
+                mode = "cool"
+            else:
+                mode = infer_auto_direction(ti_val, hsp_val, csp_val, 1, aux_on) or "unknown"
         sp = cool_sp[i] if mode == "cool" else heat_sp[i]
-        run = slice(i, j if j is not None else len(t))
         rows.append((start, end, mode, np.nanmax(stage[run]) if np.isfinite(stage[run]).any() else np.nan,
-                     bool(aux[run].any()), temp[i], temp[j] if j is not None else np.nan, sp, start_known and end_known))
+                     aux_on, temp[i], temp[j] if j is not None else np.nan, sp, start_known and end_known))
 
     if not rows:
         return pd.DataFrame({c: pd.Series(dtype="object") for c in CYCLE_COLUMNS})

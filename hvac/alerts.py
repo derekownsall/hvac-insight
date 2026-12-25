@@ -18,10 +18,12 @@ Nothing here talks to the thermostat cloud: the only network call is the POST to
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
 import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -74,6 +76,7 @@ class RuleContext:
     collector_status: dict
     settings: dict
     samples_48h: pd.DataFrame | None = None  # only the 48-hour dryness rule needs it
+    _pending_settings: dict[str, str] | None = None  # deferred writes collected during read-only compute_outcomes()
 
 
 @dataclass
@@ -102,6 +105,21 @@ _TAGS = {"falling_behind": "warning,thermometer", "connection_down": "rotating_l
 _warned_no_topic = False
 
 
+def _safe_zone(name: str | None) -> ZoneInfo:
+    try:
+        return ZoneInfo((name or "").strip() or "America/New_York")
+    except Exception:
+        return ZoneInfo("America/New_York")
+
+
+def _safe_header_title(title: str) -> str:
+    """Sanitize and ASCII-encode the ntfy Title header so aiohttp never raises UnicodeEncodeError."""
+    s = (title or "").replace("\u2014", "-").replace("\u2013", "-").replace("\u2212", "-")
+    s = s.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
+    s = s.replace("\r", " ").replace("\n", " ")
+    return s.encode("ascii", errors="ignore").decode("ascii").strip() or "HVAC Insight alert"
+
+
 async def send_ntfy(http, server: str, topic: str, alert: Alert, dashboard_url: str) -> bool:
     """POST the alert to ``{server}/{topic}``. False (never an exception) if there is no topic or it fails."""
     global _warned_no_topic
@@ -111,16 +129,27 @@ async def send_ntfy(http, server: str, topic: str, alert: Alert, dashboard_url: 
             _warned_no_topic = True
         return False
     headers = {
-        "Title": alert.title,
+        "Title": _safe_header_title(alert.title),
         "Priority": str(alert.priority),
         "Tags": _TAGS.get(alert.kind, "house"),
         "Click": dashboard_url.rstrip("/") + alert.click_path,
     }
+    post_kwargs: dict = {
+        "data": alert.message.encode("utf-8"),
+        "headers": headers,
+        "timeout": aiohttp.ClientTimeout(total=NTFY_TIMEOUT_S),
+        "allow_redirects": False,
+    }
     try:
-        async with http.post(
-            f"{server.rstrip('/')}/{topic}", data=alert.message.encode("utf-8"), headers=headers,
-            timeout=aiohttp.ClientTimeout(total=NTFY_TIMEOUT_S),
-        ) as resp:
+        sig = inspect.signature(http.post)
+        if "allow_redirects" not in sig.parameters and not any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            post_kwargs.pop("allow_redirects", None)
+    except (TypeError, ValueError):
+        pass
+    try:
+        async with http.post(f"{server.rstrip('/')}/{topic}", **post_kwargs) as resp:
             if resp.status < 300:
                 return True
             log.warning("ntfy answered %s for alert %r", resp.status, alert.kind)
@@ -189,10 +218,7 @@ async def _send_late(conn: sqlite3.Connection, ctx: RuleContext, http, rule_kind
     if not since.isdigit() or int(ctx.now.timestamp()) - int(since) > LATE_MAX_S:
         config.set_setting(conn, _late_key(rule_kind), "")
         return None
-    try:
-        zone = ZoneInfo(ctx.settings.get("tz") or "America/New_York")
-    except Exception:
-        zone = ZoneInfo("America/New_York")
+    zone = _safe_zone(ctx.settings.get("tz"))
     when = datetime.fromtimestamp(int(since), zone).strftime("%a %b %d %H:%M")
     late = Alert("connection_restored", "Data connection was down",
                  f"From about {when}: {message} It is working again. (This alert is delivered late: it could not be "
@@ -247,7 +273,10 @@ def _rule_outcome(ctx: RuleContext, rule, active: bool) -> tuple[list[Alert] | N
 
 
 def compute_outcomes(conn: sqlite3.Connection, ctx: RuleContext) -> dict[str, tuple[list[Alert] | None, Alert | None, bool]]:
-    """Every rule's outcome (see ``_rule_outcome``). ``ctx.conn`` and ``conn`` must belong to the calling thread."""
+    """Every rule's outcome (see ``_rule_outcome``). ``ctx.conn`` and ``conn`` must belong to the calling thread.
+    Strictly read-only: any setting caches computed by rules are staged in ``ctx._pending_settings`` for ``evaluate``."""
+    if isinstance(ctx, RuleContext) and ctx._pending_settings is None:
+        ctx._pending_settings = {}
     return {rule.kind: _rule_outcome(ctx, rule, _is_active(conn, rule.kind) or bool(config.get_setting(conn, _late_key(rule.kind))))
             for rule in list(RULES.values())}
 
@@ -282,6 +311,11 @@ async def evaluate(
     _reannounce_unsent(conn, ctx)
     if outcomes is None:
         outcomes = compute_outcomes(conn, ctx)
+    pending = getattr(ctx, "_pending_settings", None)
+    if isinstance(pending, dict) and pending:
+        for k, v in list(pending.items()):
+            config.set_setting(conn, k, v)
+        pending.clear()
     for rule in list(RULES.values()):
         if rule.kind not in outcomes:
             continue
@@ -339,7 +373,7 @@ def morning_digest(conn: sqlite3.Connection, now: datetime) -> Alert | None:
     from hvac import cost
     from hvac.analysis import coldlimit
 
-    tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
+    tz = _safe_zone(config.get_setting(conn, "tz"))
     local_now = now.astimezone(tz)
     yday_date = local_now.date() - timedelta(days=1)
     yday = yday_date.isoformat()
@@ -428,7 +462,7 @@ async def maybe_send_digest(conn: sqlite3.Connection, http, now: datetime) -> bo
     muted = {m.strip().lower() for m in (config.get_setting(conn, "alerts_muted") or "").split(",") if m.strip()}
     if "daily_digest" in muted or "all" in muted:
         return False
-    tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
+    tz = _safe_zone(config.get_setting(conn, "tz"))
     local_now = now.astimezone(tz)
     if not (target_hour <= local_now.hour < min(24, target_hour + 4)):
         return False
@@ -503,15 +537,32 @@ def _valid_heartbeat_url(raw: str) -> str | None:
     return text
 
 
-async def maybe_ping_heartbeat(conn: sqlite3.Connection, http) -> bool:
+async def maybe_ping_heartbeat(
+    conn: sqlite3.Connection,
+    http,
+    *,
+    collector_status: dict | None = None,
+    now: datetime | None = None,
+) -> bool:
     """Ping ``heartbeat_url`` with a lightweight GET when configured and neither ``connection_down`` nor
-    ``weather_stale`` is active."""
+    ``weather_stale`` is active or currently failing live (even if ntfy delivery is down)."""
     if http is None:
         return False
     url = _valid_heartbeat_url(config.get_setting(conn, "heartbeat_url"))
     if not url:
         return False
     if _is_active(conn, "connection_down") or _is_active(conn, "weather_stale"):
+        return False
+    now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    live_settings = {k: config.get_setting(conn, k) for k in ("lat", "lon", "tz", "thermostat_source")}
+    if collector_status is not None:
+        st = dict(collector_status)
+    elif live_settings.get("thermostat_source") == "csv":
+        st = {"live": False}
+    else:
+        st = {}
+    live_ctx = RuleContext(conn=conn, now=now_dt, samples_24h=None, collector_status=st, settings=live_settings)
+    if _connection_problem(live_ctx) is not None or bool(weather_stale(live_ctx)):
         return False
     try:
         async with http.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=10)) as resp:
@@ -553,6 +604,9 @@ async def check_secondary_systems(conn: sqlite3.Connection, http, ctx=None, now:
 async def alerts_job(ctx) -> None:
     """Runner job: check the rules every 5 minutes until ``ctx.stop`` is set. The first check comes one
     interval after start-up, so the collector has had time to connect before "no data" is judged."""
+    hb = getattr(ctx, "job_heartbeats", None)
+    if isinstance(hb, dict):
+        hb["alerts"] = time.time()
     conn = ctx.conn_factory()
     try:
         while True:
@@ -565,7 +619,9 @@ async def alerts_job(ctx) -> None:
                 status = ctx.collector.status if ctx.collector is not None else {}
                 await run_once(conn, ctx.http, status, conn_factory=ctx.conn_factory)
                 await check_secondary_systems(conn, ctx.http, ctx=ctx)
-                await maybe_ping_heartbeat(conn, ctx.http)
+                await maybe_ping_heartbeat(conn, ctx.http, collector_status=status)
+                if isinstance(hb, dict):
+                    hb["alerts"] = time.time()
             except Exception:
                 log.exception("alert check failed; will try again in %d s", CHECK_EVERY_S)
     finally:
@@ -666,7 +722,7 @@ def falling_behind(ctx: RuleContext) -> list[Alert]:
     t = np.append((win.index - win.index[0]).total_seconds().to_numpy() / 3600.0, (end - win.index[0]).total_seconds() / 3600.0)
     y = np.append(win["indoor_temp"].to_numpy(dtype="float64"), win["indoor_temp"].iloc[-1])
     slope = float(np.polyfit(t, y, 1)[0])  # degF per hour over the window
-    if not slope <= 0:
+    if not slope <= 1e-9:  # a flat window can fit as a hair above zero
         return []
     last = win.iloc[-1]
     behind = float(last["heat_sp"] - last["indoor_temp"])
@@ -796,14 +852,9 @@ def _fmt_minutes(minutes: float) -> str:
 def unusual_day(ctx: RuleContext) -> list[Alert]:
     """From 07:00 local: yesterday's runtime was outside what the weather explains (expected-vs-actual flagged
     it) and nobody has tagged the day. One announcement per day (the cooldown also covers a restart)."""
-    from zoneinfo import ZoneInfo
-
     from hvac.analysis import engine
 
-    try:
-        tz = ZoneInfo(ctx.settings.get("tz") or "America/New_York")
-    except Exception:
-        tz = ZoneInfo("America/New_York")
+    tz = _zone(ctx)
     local = ctx.now.astimezone(tz)
     if not UNUSUAL_FROM_HOUR <= local.hour < UNUSUAL_UNTIL_HOUR:
         return []
@@ -871,14 +922,9 @@ def equipment_trend(ctx: RuleContext) -> list[Alert]:
     """Mondays from 08:00 local: a heat-pump trend alarm (capacity or recovery speed, heating or cooling) raised in the last 14 days that has not
     been announced yet. Only drops are announced (a rise is no reason to service the unit). Alarms of the same series
     within 42 days of each other are one episode, announced once."""
-    from zoneinfo import ZoneInfo
-
     from hvac.analysis import engine
 
-    try:
-        zone = ZoneInfo(ctx.settings.get("tz") or "America/New_York")
-    except Exception:
-        zone = ZoneInfo("America/New_York")
+    zone = _zone(ctx)
     local = pd.Timestamp(ctx.now).tz_convert(zone)
     if local.weekday() != 0 or local.hour < EQUIPMENT_ALERT_HOUR:
         return []
@@ -1070,10 +1116,7 @@ _TAGS.update(backup_heat_mild="warning,fire", short_cycling="warning,repeat", st
 
 
 def _zone(ctx: RuleContext) -> ZoneInfo:
-    try:
-        return ZoneInfo(ctx.settings.get("tz") or "America/New_York")
-    except Exception:
-        return ZoneInfo("America/New_York")
+    return _safe_zone(ctx.settings.get("tz"))
 
 
 def _day_bounds(today, days_ago: int, zone: ZoneInfo) -> tuple[int, int]:
@@ -1243,15 +1286,25 @@ def _idle_figures(ctx: RuleContext, zone: ZoneInfo, today) -> list[dict]:
 
 
 def _standby_rise(ctx: RuleContext, zone: ZoneInfo, today, active: bool) -> str | None:
+    pending = getattr(ctx, "_pending_settings", None)
+    raw_cached = (
+        pending["idle_power_figures"]
+        if isinstance(pending, dict) and "idle_power_figures" in pending
+        else config.get_setting(ctx.conn, "idle_power_figures")
+    )
     try:
-        cached = json.loads(config.get_setting(ctx.conn, "idle_power_figures") or "null")
+        cached = json.loads(raw_cached or "null")
     except ValueError:
         cached = None
     if cached and cached.get("date") == today.isoformat():
         figures = cached["figures"]
     else:   # months of power readings: worked out once a day, not every five minutes
         figures = _idle_figures(ctx, zone, today)
-        config.set_setting(ctx.conn, "idle_power_figures", json.dumps({"date": today.isoformat(), "figures": figures}))
+        payload = json.dumps({"date": today.isoformat(), "figures": figures})
+        if isinstance(pending, dict):
+            pending["idle_power_figures"] = payload
+        else:
+            config.set_setting(ctx.conn, "idle_power_figures", payload)
     if not figures:
         return None
     high = [f for f in figures if f["high"] >= (2 if active else IDLE_BAD_DAYS)]
@@ -1372,33 +1425,54 @@ def _setting_float(settings: dict, key: str, default: float) -> float:
 
 def indoor_extreme(ctx: RuleContext) -> list[Alert]:
     """Safety guardrail regardless of thermostat mode: indoor temp stays <= indoor_freeze_f or >= indoor_overheat_f
-    across at least 2 consecutive recent readings (or >= 10 min) so a single sensor glitch cannot trigger it."""
+    across at least 2 consecutive recent readings in 30 min OR held at the latest reading for >= 10 min while
+    telemetry is fresh and online (handling state deduplication when temperature stops changing)."""
     heard = heard_ts(ctx)
     now_s = int(ctx.now.timestamp())
-    if heard is None or heard < now_s - FRESH_S:
-        return []
-    frame = ctx.samples_24h
-    if frame is None or len(frame) == 0 or "indoor_temp" not in frame.columns:
+    if heard is None or heard < now_s - 30 * 60 or offline_since(ctx.conn) is not None:
         return []
     end = pd.Timestamp(ctx.now)
-    recent = frame[(frame.index >= end - pd.Timedelta(minutes=30)) & (frame.index <= end)]["indoor_temp"].dropna()
-    if len(recent) < 2:
-        return []
-    tail = recent.iloc[-2:]
+    frame = ctx.samples_24h
+    valid = (
+        frame[frame.index <= end]["indoor_temp"].dropna()
+        if frame is not None and len(frame) > 0 and "indoor_temp" in frame.columns
+        else pd.Series(dtype="float64")
+    )
+    if len(valid) == 0:
+        row = ctx.conn.execute(
+            "SELECT ts, indoor_temp FROM sample WHERE ts <= ? AND indoor_temp IS NOT NULL ORDER BY ts DESC, rowid DESC LIMIT 1",
+            (now_s,),
+        ).fetchone()
+        if row is None:
+            return []
+        valid = pd.Series(
+            [float(row["indoor_temp"])],
+            index=pd.DatetimeIndex([pd.Timestamp(int(row["ts"]), unit="s", tz="UTC")]),
+            dtype="float64",
+        )
+    latest_ts = valid.index[-1]
+    latest_val = float(valid.iloc[-1])
+    held_s = (end - latest_ts).total_seconds()
+    recent = valid[valid.index >= end - pd.Timedelta(minutes=30)]
     freeze_f = _setting_float(ctx.settings, "indoor_freeze_f", 52.0)
     overheat_f = _setting_float(ctx.settings, "indoor_overheat_f", 88.0)
-    if bool((tail <= freeze_f).all()):
-        cur = float(tail.iloc[-1])
+
+    freeze_hit = latest_val <= freeze_f and (
+        (len(recent) >= 2 and bool((recent.iloc[-2:] <= freeze_f).all())) or held_s >= 10 * 60
+    )
+    if freeze_hit:
         return [Alert(
             "indoor_extreme", "Indoor temperature dangerously low",
-            f"Indoor temperature has stayed at or below {freeze_f:.0f} °F (now {cur:.1f} °F). Check heat, power, and pipes.",
+            f"Indoor temperature has stayed at or below {freeze_f:.0f} °F (now {latest_val:.1f} °F). Check heat, power, and pipes.",
             priority=5, click_path="/",
         )]
-    if bool((tail >= overheat_f).all()):
-        cur = float(tail.iloc[-1])
+    overheat_hit = latest_val >= overheat_f and (
+        (len(recent) >= 2 and bool((recent.iloc[-2:] >= overheat_f).all())) or held_s >= 10 * 60
+    )
+    if overheat_hit:
         return [Alert(
             "indoor_extreme", "Indoor temperature dangerously high",
-            f"Indoor temperature has stayed at or above {overheat_f:.0f} °F (now {cur:.1f} °F). Check cooling and ventilation.",
+            f"Indoor temperature has stayed at or above {overheat_f:.0f} °F (now {latest_val:.1f} °F). Check cooling and ventilation.",
             priority=5, click_path="/",
         )]
     return []
@@ -1418,7 +1492,7 @@ def filter_status(conn: sqlite3.Connection, now: datetime) -> dict:
             "interval_hours": interval_h, "interval_days": interval_d,
             "pct_hours": 0.0, "pct_days": 0.0, "due": False,
         }
-    tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
+    tz = _safe_zone(config.get_setting(conn, "tz"))
     try:
         last_dt = datetime.fromisoformat(str(row["date"])[:10]).replace(tzinfo=tz)
         last_ts = int(last_dt.timestamp())
@@ -1448,11 +1522,11 @@ def filter_status(conn: sqlite3.Connection, now: datetime) -> dict:
     }
 
 
-def filter_due(ctx: RuleContext) -> list[Alert]:
+def filter_due(ctx: RuleContext) -> list[Alert] | None:
     """Daytime reminder when runtime hours or days since the last logged filter change exceed the configured interval."""
     local_now = ctx.now.astimezone(_zone(ctx))
     if not (9 <= local_now.hour < 20):
-        return []
+        return None
     st = filter_status(ctx.conn, ctx.now)
     if not st["tracked"] or not st["due"]:
         return []
@@ -1474,7 +1548,7 @@ RULE_META: dict[str, tuple[str, str]] = {
     "wont_keep_up": ("Cold-weather forecast shortfall", "24 h thermal forecast predicts indoor temp dropping >2 °F below heating setpoint."),
     "wont_keep_up_cool": ("Hot-weather forecast shortfall", "24 h thermal forecast predicts indoor temp rising >2 °F above cooling setpoint."),
     "indoor_extreme": ("Freeze / overheat safety", "Indoor temperature reaches dangerous freeze or overheat thresholds regardless of mode."),
-    "connection_down": ("Thermostat connection down", "No thermostat readings for 30+ min (or cloud sign-in rejected), with all-clear when restored."),
+    "connection_down": ("Thermostat connection down", "No thermostat readings for 20+ min (or cloud sign-in rejected), with all-clear when restored."),
     "humidity": ("Indoor humidity extremes", "Indoor humidity stays above 60% for 24 h or below 25% for 48 h."),
     "unusual_day": ("Unusually high daily runtime", "Yesterday's runtime exceeded the expected weather-normalized range."),
     "equipment_trend": ("Equipment performance drop", "Weekly check for sustained drops in delivered capacity or setback recovery speed."),

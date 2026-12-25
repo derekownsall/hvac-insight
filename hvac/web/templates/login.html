@@ -5,7 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#F2F5F9" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#06090F" media="(prefers-color-scheme: dark)">
-<meta name="apple-mobile-web-app-title" content="Heat pump">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="HVAC Insight">
 <link rel="manifest" href="/static/manifest.json">
 <link rel="icon" href="/static/icon-192.png">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
@@ -16,7 +19,7 @@
 <body>
 <main class="signin">
 <section>
-  <h1 class="ask">HVAC Insight</h1>
+  <h1 class="ask signin-brand">HVAC Insight</h1>
   {% if message %}<p class="waiting" role="alert">{{ message }}</p>{% endif %}
   <form method="post" action="/login" class="form">
     <label class="full">Password<input type="password" name="password" autocomplete="current-password" maxlength="1024" required autofocus></label>

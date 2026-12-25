@@ -77,7 +77,7 @@ import pandas as pd
 
 from hvac.analysis import changepoint, engine, normal_year, rc_model, setbacks
 from hvac.analysis.frames import load_config_changes, load_days, load_gaps, load_samples, local_day_bounds
-from hvac.analysis.stats import AnalysisResult, fractional_savings_uncertainty, interval
+from hvac.analysis.stats import AnalysisResult, bootstrap_interval, fractional_savings_uncertainty, interval
 from hvac.weather.store import load_weather
 from hvac.weather.typical_year import load_typical_year
 
@@ -302,6 +302,9 @@ def _physical(conn, tz, before_days, after_days, settings, season: Season) -> tu
     for name, r in (("before", rb), ("after", ra)):
         if not r.ok:
             return {}, None, f"the thermal model could not be fitted to the {name} period: {r.refusal}", windows, rb, ra
+        if rc_model.usable_fit(r, season.mode) is None:
+            why = (r.details or {}).get("physics_warning") or "model confidence is still insufficient"
+            return {}, None, f"the thermal model for the {name} period is not reliable enough yet ({why})", windows, rb, ra
     changes = param_changes(rb, ra)
     return changes, headline(changes), None, windows, rb, ra
 
@@ -349,9 +352,12 @@ def _counterfactual(conn, tz: str, rb: AnalysisResult | None, a0: date, a1: date
     runtime that actually happened, on the usable days of the season (see the module note). (result, None) or (None, why)."""
     if rb is None or not rb.ok:
         return None, "the before period's thermal model is not available"
-    fit_ = rc_model.fit_from_result(rb, season.mode)
+    fit_ = rc_model.usable_fit(rb, season.mode)
     if fit_ is None:
-        return None, "the before period's thermal model cannot be rebuilt for a simulation"
+        why = (rb.details or {}).get("physics_warning") or (
+            "model confidence is still insufficient" if rb.grade == "insufficient" else "it cannot be rebuilt for a simulation"
+        )
+        return None, f"the before period's thermal model is not reliable enough yet ({why})"
     got, why = _sim_inputs(conn, tz, a0, a1, season.mode)
     if got is None:
         return None, why
@@ -470,8 +476,15 @@ def _normal_year(conn, tz, before_fit: AnalysisResult, after_days: pd.DataFrame,
     iv = None
     k = min(len(db_), len(da))
     if k >= 20:   # the draws are independent, so pairing them by position is as good as any pairing
+        diffs = np.asarray(da[:k]) - np.asarray(db_[:k])
+        blocks_b = int((before_fit.details or {}).get("bootstrap_blocks") or 0)
+        blocks_a = int((after_fit.details or {}).get("bootstrap_blocks") or 0)
+        n_blk = min(blocks_b, blocks_a)
         try:
-            iv = interval(np.asarray(da[:k]) - np.asarray(db_[:k]), changepoint.CI_LEVEL)
+            if n_blk >= 2:
+                iv = bootstrap_interval(diffs, ha - hb, n_blk, changepoint.CI_LEVEL)
+            else:
+                iv = interval(diffs, changepoint.CI_LEVEL)
         except ValueError:
             iv = None
     return ha - hb, iv, {"normal_year": {f"{season.name}_hours_before": hb, f"{season.name}_hours_after": ha, "typical_days": int(len(days))}}
@@ -488,8 +501,8 @@ def _rc_normal_year(conn, tz: str, rb: AnalysisResult | None, ra: AnalysisResult
     """Both thermal models run through the typical weather year under the after period's hour-of-day setpoints:
     (change in heating hours, interval, details), or (None, None, None) when they cannot be (the change-point
     rating is used then). Sun is handled physically here, so a season-to-season change of sun does not leak in."""
-    fb = rc_model.fit_from_result(rb, season.mode) if rb is not None else None
-    fa = rc_model.fit_from_result(ra, season.mode) if ra is not None else None
+    fb = rc_model.usable_fit(rb, season.mode) if rb is not None else None
+    fa = rc_model.usable_fit(ra, season.mode) if ra is not None else None
     if fb is None or fa is None or sp_by_hour is None:
         return None, None, None
     typical = load_typical_year(conn)
@@ -598,8 +611,12 @@ def _statistical_interval(fit: AnalysisResult, ub: pd.DataFrame, ua: pd.DataFram
     from the before mean, because the daily sun coefficient is learnt from day-to-day (cloud) variation of a daily
     radiation total and is not a reliable guide to a seasonal change of sun (the sun climbs, and the walls and the roof
     see different shares of it), so that part of the prediction is counted as unknown, not as corrected."""
-    u1 = fractional_savings_uncertainty(fit.metrics.get("cv_rmse", float("nan")), int(fit.n), len(ua),
-                                        fit.metrics.get("rho", float("nan")), 1.0, changepoint.CI_LEVEL)
+    n_params = int((fit.details or {}).get("n_params", 2))
+    rho_val = fit.metrics.get("rho", float("nan"))
+    u1 = fractional_savings_uncertainty(
+        fit.metrics.get("cv_rmse", float("nan")), int(fit.n), len(ua),
+        rho_val, 1.0, changepoint.CI_LEVEL, n_params=n_params,
+    )
     before_mean = float(pd.to_numeric(ub[runtime], errors="coerce").mean())
     g14 = None
     if math.isfinite(u1) and pred_mean > 0 and math.isfinite(before_mean) and before_mean > 0:
@@ -614,12 +631,23 @@ def _statistical_interval(fit: AnalysisResult, ub: pd.DataFrame, ua: pd.DataFram
     lo_gap = hi_gap = 0.0
     have_boot = len(pcts) >= 20
     if have_boot:
-        p_lo, p_hi = interval(pcts, changepoint.CI_LEVEL)
+        blocks = int((fit.details or {}).get("bootstrap_blocks") or 0)
+        if blocks >= 2:
+            p_lo, p_hi = bootstrap_interval(pcts, savings, blocks, changepoint.CI_LEVEL)
+        else:
+            p_lo, p_hi = interval(pcts, changepoint.CI_LEVEL)
         lo_gap, hi_gap = max(savings - p_lo, 0.0), max(p_hi - savings, 0.0)
     if g14 is None and not have_boot:
         return None, None, len(pcts), None
+    # When bootstrap parameter draws are present, strip the baseline regression variance term (2/n_eff) from
+    # GL14 FSU so baseline parameter uncertainty is not double-counted on top of the bootstrap interval.
+    g14_use = g14
+    if have_boot and g14 is not None:
+        r_eff = max(0.0, float(rho_val)) if math.isfinite(rho_val) else 0.0
+        n_eff = float(fit.n) * (1.0 - r_eff) / (1.0 + r_eff) if r_eff < 1.0 else float(fit.n)
+        g14_use = g14 / math.sqrt(1.0 + 2.0 / max(n_eff, 1.0))
     sun = _sun_term_points(fit, ub, ua, pred_mean)
-    g2 = (g14 or 0.0) ** 2 + (sun or 0.0) ** 2
+    g2 = (g14_use or 0.0) ** 2 + (sun or 0.0) ** 2
     return (savings - math.sqrt(lo_gap**2 + g2), savings + math.sqrt(hi_gap**2 + g2)), g14, len(pcts), sun
 
 
@@ -758,8 +786,8 @@ def _compare(conn: sqlite3.Connection, before: tuple, after: tuple, season: Seas
                          "predicted": None if not np.isfinite(p) else float(max(p, 0.0)), "model": None})
     details["days"] = rows
 
-    # the thermal fits take the days nearest the change; for cooling, nearest among the days that had a cooling season
-    near = ((b0, b1), (a0, a1)) if season.mode == "heat" else ((b0, ub.index[-1].date()), (ua.index[0].date(), a1))
+    # the thermal fits take the days nearest the change among usable days of that season
+    near = ((b0, ub.index[-1].date()), (ua.index[0].date(), a1))
     changes_, head, note, windows, rb, ra = _physical(conn, tz, *near, settings, season)
     details["param_changes"] = changes_
     details["headline"] = head

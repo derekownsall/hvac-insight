@@ -8,8 +8,18 @@
     location.reload();
   });
 })();
-/* On a phone the page tabs scroll sideways: bring the open one into view. */
+/* On a phone the page tabs scroll sideways: center the active tab and maintain edge fade state. */
 (function () {
-  const current = document.querySelector('.subnav a[aria-current]');
-  if (current) current.parentElement.scrollLeft = current.offsetLeft - current.parentElement.clientWidth / 2 + current.offsetWidth / 2;
+  const subnav = document.querySelector('.subnav');
+  if (!subnav) return;
+  const active = subnav.querySelector('a.active, a[aria-current]');
+  const updateFade = () => {
+    subnav.classList.toggle('is-end', subnav.scrollWidth - subnav.clientWidth - subnav.scrollLeft <= 6);
+  };
+  if (active) {
+    subnav.scrollLeft = Math.max(0, active.offsetLeft - subnav.clientWidth / 2 + active.offsetWidth / 2);
+  }
+  updateFade();
+  subnav.addEventListener('scroll', updateFade, { passive: true });
+  window.addEventListener('resize', updateFade);
 })();

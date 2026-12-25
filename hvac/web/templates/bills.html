@@ -5,6 +5,10 @@
   <h1 class="ask">What does electricity cost here?</h1>
   <p id="bl-answer" class="answer" aria-live="polite"></p>
   <p id="bl-source" class="more"></p>
+  <div class="explain-pair">
+    <p class="explain-plain">Your electricity price here is the marginal rate: what one extra kWh actually costs on your bill, leaving out fixed monthly customer charges that stay the same whether the heat pump runs or not.</p>
+    <p class="explain-tech explain-note">Effective marginal tariff = (usage charges + proportional taxes &amp; riders) / billed kWh. Fixed base/customer charges are excluded because changing HVAC runtime only alters variable kWh.</p>
+  </div>
 </section>
 <section class="bl-section">
   <h2 class="ask">What would a year of heating and cooling cost?</h2>
@@ -50,6 +54,10 @@
 <section class="bl-section">
   <h2 class="ask">How much electricity went with how much heating and cooling?</h2>
   <div id="bl-usage"></div>
+  <div class="explain-pair">
+    <p class="explain-plain">Matches your utility usage against heat pump running hours to estimate real-world kW draw and everyday household baseload. A higher fit score means thermostat runtime closely tracks your electric bills.</p>
+    <p class="explain-tech explain-note">OLS regression of billing-period or SmartHub hourly/daily utility kWh on HVAC run-hours yields effective heating/cooling kW (slope) and non-HVAC baseload (intercept). R² reports the share of utility kWh variance explained by runtime.</p>
+  </div>
 </section>
 <script src="/static/bills.js" defer></script>
 {% endblock %}

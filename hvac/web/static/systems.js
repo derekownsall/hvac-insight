@@ -1,9 +1,14 @@
 'use strict';
 /* The Heat pumps page. */
 (function () {
+  const Core = window.HVACCore || {};
   const $ = id => document.getElementById(id);
   const el = (tag, attrs, ...kids) => { const e = document.createElement(tag); Object.assign(e, attrs); e.append(...kids); return e; };
   const add = $('sy-add');
+  const toast = (msg, kind) => { if (Core.toast) Core.toast(msg, kind); };
+  const confirmAction = (title, body, okLabel) => Core.confirmDialog
+    ? Core.confirmDialog(title, body, okLabel)
+    : Promise.resolve(window.confirm(body));
 
   async function call(path, body) {
     const options = body === undefined ? {} : { method: 'POST', body: body instanceof FormData ? body : JSON.stringify(body) };
@@ -21,9 +26,9 @@
   const unit = basis => basis === 'power' ? 'kWh' : 'run minutes';
   const sentence = t => t.charAt(0).toUpperCase() + t.slice(1);
   const loss = (f, basis) => f.heat_loss == null ? sentence(f.why || 'Not known yet.')
-    : f.heat_loss.toFixed(1) + ' ' + unit(basis) + ' for each degree-day; heating starts below ' + f.balance_point.toFixed(0) + ' °F outdoors.';
+    : f.heat_loss.toFixed(1) + ' ' + unit(basis) + ' for each degree-day; heating starts below ' + f.balance_point.toFixed(0) + '\u00A0°F outdoors.';
   const gain = (f, basis) => f.heat_gain == null ? sentence(f.why || 'Not known yet.')
-    : f.heat_gain.toFixed(1) + ' ' + unit(basis) + ' for each degree-day; cooling starts above ' + f.balance_point.toFixed(0) + ' °F outdoors.';
+    : f.heat_gain.toFixed(1) + ' ' + unit(basis) + ' for each degree-day; cooling starts above ' + f.balance_point.toFixed(0) + '\u00A0°F outdoors.';
   const field = (label, input) => el('label', {}, label, input);
   const choice = (value, options) => {
     const s = el('select', {}, ...options.map(([v, t]) => el('option', { value: v, textContent: t })));
@@ -47,11 +52,15 @@
     save.addEventListener('click', async () => {
       const body = { id: s.id, name: name.value, tons: tons.value, units: units.value, backup: backup.value };
       if (entities) body.entities = entities.value;
-      try { await call('/api/systems/update', body); load(); } catch (e) { note.textContent = 'Not saved: ' + e.message + '.'; }
+      try {
+        await call('/api/systems/update', body);
+        toast('Saved "' + name.value + '".', 'ok');
+        load();
+      } catch (e) { note.textContent = 'Not saved: ' + e.message + '.'; toast('Not saved: ' + e.message, 'error'); }
     });
     const parts = [
       el('span', { className: 'label', textContent: s.name }),
-      el('p', { className: 'more', textContent: s.run_hours_week == null ? 'No full day of readings yet.' : s.run_hours_week + ' h running in the last 7 days.' + (s.share == null ? '' : ' About ' + Math.round(s.share * 100) + '% of the total; this share can swing a lot when two units warm the same air.') }),
+      el('p', { className: 'more', textContent: s.run_hours_week == null ? 'No full day of readings yet.' : s.run_hours_week + '\u00A0h running in the last 7 days.' + (s.share == null ? '' : ' About ' + Math.round(s.share * 100) + '% of the total; this share can swing a lot when two units warm the same air.') }),
       el('p', { className: 'more', textContent: 'On its own: ' + loss(s.fit) }),
       ...(s.cool_fit ? [el('p', { className: 'more', textContent: 'On its own in summer: ' + gain(s.cool_fit) })] : []),
       el('details', {}, el('summary', { textContent: 'Settings' }), ...fields, save, note,
@@ -65,6 +74,7 @@
       const mapping = el('textarea', { rows: 2, spellcheck: false, placeholder: 'indoor_temp=Room temperature' });
       const file = el('input', { type: 'file', accept: '.csv,text/csv' });
       file.addEventListener('change', async () => {
+        if (!file.files || !file.files[0]) return;
         const form = new FormData();
         form.append('file', file.files[0]);
         form.append('preset', preset.value);
@@ -74,25 +84,37 @@
         form.append('mapping', mapping.value);
         file.value = '';   // so the same file can be chosen again with other settings
         note.textContent = 'Reading the file.';
-        try { note.textContent = (await call('/api/systems/' + s.id + '/import', form)).message; load(); } catch (e) { note.textContent = 'Not uploaded: ' + e.message + '.'; }
+        try {
+          const res = await call('/api/systems/' + s.id + '/import', form);
+          note.textContent = res.message;
+          toast(res.message || 'Imported readings.', 'ok');
+          load();
+        } catch (e) { note.textContent = 'Not uploaded: ' + e.message + '.'; toast('Upload failed: ' + e.message, 'error'); }
       });
       const undo = el('button', { type: 'button', className: 'small', textContent: 'Remove imported readings' });
       undo.addEventListener('click', async () => {
-        if (!window.confirm('Remove every reading imported from files for "' + s.name + '"? Readings recorded live stay.')) return;
-        try { note.textContent = (await call('/api/systems/' + s.id + '/remove-imported', { confirm: true })).message; load(); } catch (e) { note.textContent = 'Not removed: ' + e.message + '.'; }
+        const ok = await confirmAction('Remove imported readings?', 'Remove every reading imported from files for "' + s.name + '"? Readings recorded live stay.', 'Remove imported');
+        if (!ok) return;
+        try {
+          const res = await call('/api/systems/' + s.id + '/remove-imported', { confirm: true });
+          note.textContent = res.message;
+          toast(res.message || 'Removed imported readings.', 'ok');
+          load();
+        } catch (e) { note.textContent = 'Not removed: ' + e.message + '.'; toast('Not removed: ' + e.message, 'error'); }
       });
       const remove = el('button', { type: 'button', className: 'small', textContent: 'Remove' });
       remove.addEventListener('click', async () => {
-        if (!window.confirm('Remove "' + s.name + '"? Its readings are kept in its file.')) return;
+        const ok = await confirmAction('Remove heat pump?', 'Remove "' + s.name + '"? Its readings are kept in its file.', 'Remove');
+        if (!ok) return;
         try {
           await call('/api/systems/remove', { id: s.id });
           document.cookie = 'system=1; path=/; max-age=31536000; SameSite=Lax';
           location.reload();
-        } catch (e) { note.textContent = 'Not removed: ' + e.message + '.'; }
+        } catch (e) { note.textContent = 'Not removed: ' + e.message + '.'; toast('Not removed: ' + e.message, 'error'); }
       });
       parts[parts.length - 1].append(field('File layout', preset), field('Date order', order),
         field('Temperatures are in °C (generic files)', celsius), field('Replace readings imported for the same times', replace),
-        field('Column names, if not recognised (field=Column name)', mapping),
+        field('Column names, if not recognized (field=Column name)', mapping),
         field('Upload past readings (CSV)', file), undo, remove);   // the Settings box
     }
     return el('div', {}, ...parts);
@@ -128,9 +150,10 @@
     try {
       const s = await call('/api/systems/add', Object.fromEntries(new FormData(add)));
       $('sy-add-note').textContent = 'Added ' + s.name + '. Readings start within a minute or two.';
+      toast('Added "' + s.name + '".', 'ok');
       add.elements.name.value = '';
       load();
-    } catch (e) { $('sy-add-note').textContent = 'Not added: ' + e.message + '.'; }
+    } catch (e) { $('sy-add-note').textContent = 'Not added: ' + e.message + '.'; toast('Not added: ' + e.message, 'error'); }
   });
 
   $('sy-unseen').addEventListener('submit', async ev => {
@@ -138,8 +161,9 @@
     try {
       await call('/api/systems/unseen', { text: ev.target.elements.text.value });
       $('sy-unseen-note').textContent = 'Saved.';
+      toast('Saved unseen heat source.', 'ok');
       load();
-    } catch (e) { $('sy-unseen-note').textContent = 'Not saved: ' + e.message + '.'; }
+    } catch (e) { $('sy-unseen-note').textContent = 'Not saved: ' + e.message + '.'; toast('Not saved: ' + e.message, 'error'); }
   });
 
   source();

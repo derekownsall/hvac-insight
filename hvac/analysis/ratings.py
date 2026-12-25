@@ -21,6 +21,7 @@ from hvac import config
 from hvac.analysis import coldlimit, engine
 
 ES_SEER2_MIN = 15.2
+ES_EER2_MIN = 10.0
 ES_HSPF2_MIN = 8.1
 ES_COP5_MIN = 1.75
 ES_CAP_RATIO_MIN = 0.70
@@ -29,14 +30,39 @@ ACCA_CPH_HEALTHY = 3.0
 ACCA_CPH_WATCH = 4.5
 ACCA_SHORT10_HEALTHY = 0.35
 ACCA_SHORT10_WATCH = 0.50
+INVERTER_CPH_HEALTHY = 2.0
+INVERTER_CPH_WATCH = 3.0
+INVERTER_SHORT10_HEALTHY = 0.20
+INVERTER_SHORT10_WATCH = 0.35
 
 IECC_TIGHT_MAX = 20.0
 IECC_AVERAGE_MAX = 30.0
 SITE_UA_TIGHT_MAX = 0.30        # BTU / (h * F * ft2) site-built IECC envelope conductance
 SITE_UA_TYPICAL_MAX = 0.50
-HUD_UA_TIGHT_MAX = 0.42         # BTU / (h * F * ft2) HUD 24 CFR 3280 Zone II/III manufactured home
-HUD_UA_TYPICAL_MAX = 0.68
+HUD_UA_TIGHT_MAX = 0.36         # BTU / (h * F * ft2) HUD 24 CFR 3280 double-wide manufactured home
+HUD_UA_TYPICAL_MAX = 0.56
 DESIGN_INDOOR_F = 68.0
+DESIGN_WIND_MPH = 10.0
+
+# 24 CFR § 3280.506 HUD Manufactured Home Thermal Zone state classifications
+_HUD_ZONE_1_STATES = {"FL", "HI", "LA", "TX"}
+_HUD_ZONE_2_STATES = {
+    "AL", "AR", "AZ", "CA", "DC", "DE", "GA", "KS", "KY", "MD",
+    "MO", "MS", "NC", "NM", "OK", "SC", "TN", "VA",
+}
+_HUD_ZONE_3_STATES = {
+    "AK", "CO", "CT", "IA", "ID", "IL", "IN", "MA", "ME", "MI",
+    "MN", "MT", "ND", "NE", "NH", "NJ", "NV", "NY", "OH", "OR",
+    "PA", "RI", "SD", "UT", "VT", "WA", "WI", "WV", "WY",
+}
+_STATE_NAME_TO_ABBR = {
+    "kentucky": "KY", "tennessee": "TN", "virginia": "VA", "north carolina": "NC",
+    "south carolina": "SC", "georgia": "GA", "alabama": "AL", "mississippi": "MS",
+    "arkansas": "AR", "oklahoma": "OK", "missouri": "MO", "kansas": "KS",
+    "maryland": "MD", "delaware": "DE", "new mexico": "NM", "arizona": "AZ",
+    "california": "CA", "florida": "FL", "louisiana": "LA", "texas": "TX", "hawaii": "HI",
+    "ohio": "OH", "indiana": "IN", "illinois": "IL", "west virginia": "WV", "pennsylvania": "PA",
+}
 
 
 def _fin(v) -> bool:
@@ -56,14 +82,56 @@ def _design_temp(conn: sqlite3.Connection) -> float | None:
     return float(d) if _fin(d) else None
 
 
-def _climate_zone_labels(normals: dict, housing_type: str) -> tuple[str, str]:
-    """Return ``(short_label, standard_label)`` from ``hdd65_annual`` and ``housing_type``."""
+def _state_from_location(location_name: str | None) -> str | None:
+    raw = (location_name or "").strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) >= 2:
+        token = parts[-1].split()[0].upper()
+        if len(token) == 2 and token.isalpha() and token in (_HUD_ZONE_1_STATES | _HUD_ZONE_2_STATES | _HUD_ZONE_3_STATES):
+            return token
+    low = raw.lower()
+    for name, abbr in _STATE_NAME_TO_ABBR.items():
+        if name in low:
+            return abbr
+    return None
+
+
+def _hud_zone(conn: sqlite3.Connection | None, normals: dict) -> str | None:
+    """Resolve HUD Thermal Zone (24 CFR § 3280.506) from state/coordinates first, else HDD65."""
+    if conn is not None:
+        st = _state_from_location(config.get_setting(conn, "location_name"))
+        if st in _HUD_ZONE_1_STATES:
+            return "Zone I"
+        if st in _HUD_ZONE_2_STATES:
+            return "Zone II"
+        if st in _HUD_ZONE_3_STATES:
+            return "Zone III"
+        lat = config.get_float(conn, "lat")
+        lon = config.get_float(conn, "lon")
+        if _fin(lat) and _fin(lon):
+            # Kentucky (all HUD Zone II despite ~4,500–4,800 HDD65) and southern Zone II states below Zone III line
+            if 36.5 <= lat <= 39.2 and -89.6 <= lon <= -81.9:
+                return "Zone II"
+            if 31.5 <= lat < 36.5 and -103.0 <= lon <= -75.0:
+                return "Zone II"
+            if lat < 31.5 and -106.0 <= lon <= -79.0:
+                return "Zone I"
     hdd = normals.get("hdd65_annual")
+    if _fin(hdd):
+        return "Zone III" if hdd >= 4500 else ("Zone II" if hdd >= 2500 else "Zone I")
+    return None
+
+
+def _climate_zone_labels(normals: dict, housing_type: str, conn: sqlite3.Connection | None = None) -> tuple[str, str]:
+    """Return ``(short_label, standard_label)`` from state/coords, ``hdd65_annual``, and ``housing_type``."""
     if housing_type == "manufactured_hud":
-        if _fin(hdd):
-            zone = "Zone III" if hdd >= 4500 else ("Zone II" if hdd >= 2500 else "Zone I")
+        zone = _hud_zone(conn, normals)
+        if zone is not None:
             return f"HUD {zone}", f"HUD 24 CFR 3280 ({zone})"
         return "HUD Zone II/III", "HUD 24 CFR 3280"
+    hdd = normals.get("hdd65_annual")
     if _fin(hdd):
         if hdd < 900:
             z = 1
@@ -87,13 +155,14 @@ def _climate_zone_labels(normals: dict, housing_type: str) -> tuple[str, str]:
 
 def _efficiency_rating(conn: sqlite3.Connection) -> dict:
     seer2 = config.get_float(conn, "seer2")
+    eer2 = config.get_float(conn, "eer2")
     hspf2 = config.get_float(conn, "hspf2")
     cop5 = config.get_float(conn, "cop_5f")
     cap47 = config.get_float(conn, "rated_btuh_47")
     cap5 = config.get_float(conn, "rated_btuh_5")
     cap_ratio = (cap5 / cap47) if (_fin(cap5) and _fin(cap47) and cap47 > 0) else None
 
-    if all(v is None for v in (seer2, hspf2, cop5, cap_ratio)):
+    if all(v is None for v in (seer2, eer2, hspf2, cop5, cap_ratio)):
         return {
             "id": "efficiency",
             "title": "Heat-pump efficiency",
@@ -101,12 +170,14 @@ def _efficiency_rating(conn: sqlite3.Connection) -> dict:
             "label_plain": "No ratings yet",
             "label_tech": "No ENERGY STAR data",
             "detail_plain": "Look up your model on the Your heat pump page to check efficiency.",
-            "detail_tech": "Enter certified SEER2, HSPF2, COP 5°F, and 47°F/5°F capacity ratings.",
+            "detail_tech": "Enter certified SEER2, EER2, HSPF2, COP 5°F, and 47°F/5°F capacity ratings.",
         }
 
     checks = []
     if _fin(seer2):
         checks.append(("SEER2", seer2, ES_SEER2_MIN, seer2 >= ES_SEER2_MIN, f"{seer2:.1f} (≥ {ES_SEER2_MIN:g})"))
+    if _fin(eer2):
+        checks.append(("EER2", eer2, ES_EER2_MIN, eer2 >= ES_EER2_MIN, f"{eer2:.1f} (≥ {ES_EER2_MIN:g})"))
     if _fin(hspf2):
         checks.append(("HSPF2", hspf2, ES_HSPF2_MIN, hspf2 >= ES_HSPF2_MIN, f"{hspf2:.1f} (≥ {ES_HSPF2_MIN:g})"))
     if _fin(cop5):
@@ -115,11 +186,12 @@ def _efficiency_rating(conn: sqlite3.Connection) -> dict:
         pct = cap_ratio * 100.0
         checks.append(("5°F/47°F cap", pct, ES_CAP_RATIO_MIN * 100.0, cap_ratio >= ES_CAP_RATIO_MIN, f"{pct:.0f}% (≥ {ES_CAP_RATIO_MIN * 100:.0f}%)"))
 
-    all_four_present = len(checks) == 4
+    check_names = {c[0] for c in checks}
+    all_four_present = {"SEER2", "HSPF2", "COP 5°F", "5°F/47°F cap"} <= check_names
     all_pass = all(c[3] for c in checks)
-    core_present = "SEER2" in {c[0] for c in checks} and "HSPF2" in {c[0] for c in checks}
+    core_present = "SEER2" in check_names and "HSPF2" in check_names
     core_checks = {c[0]: c[3] for c in checks}
-    core_pass = core_checks.get("SEER2", False) and core_checks.get("HSPF2", False)
+    core_pass = core_checks.get("SEER2", False) and core_checks.get("HSPF2", False) and core_checks.get("EER2", True)
 
     summary_tech = "ENERGY STAR Cold Climate: " + " · ".join(f"{c[0]} {c[4]} {'✓' if c[3] else '✗'}" for c in checks)
     if all_four_present and all_pass:
@@ -152,7 +224,14 @@ def _efficiency_rating(conn: sqlite3.Connection) -> dict:
     }
 
 
-def _cycling_rating(eq) -> dict:
+def _cycling_rating(eq, staging: str = "") -> dict:
+    is_var = "variable" in (staging or "").lower()
+    cph_ok = INVERTER_CPH_HEALTHY if is_var else ACCA_CPH_HEALTHY
+    cph_watch = INVERTER_CPH_WATCH if is_var else ACCA_CPH_WATCH
+    s10_ok = INVERTER_SHORT10_HEALTHY if is_var else ACCA_SHORT10_HEALTHY
+    s10_watch = INVERTER_SHORT10_WATCH if is_var else ACCA_SHORT10_WATCH
+    std_lbl = "Variable-speed inverter" if is_var else "ACCA Manual S"
+
     if eq is None or not eq.ok:
         return {
             "id": "cycling",
@@ -161,7 +240,7 @@ def _cycling_rating(eq) -> dict:
             "label_plain": "Waiting for cycles",
             "label_tech": "No complete cycles yet",
             "detail_plain": "Needs complete heating or cooling cycles to judge start/stop frequency.",
-            "detail_tech": "ACCA Manual S target: ≤ 3 starts/hr in part-load weather.",
+            "detail_tech": f"{std_lbl} target: ≤ {cph_ok:g} starts/hr in part-load weather.",
         }
     v = eq.values or {}
     cph = v.get("cycles_per_active_hour")
@@ -176,25 +255,25 @@ def _cycling_rating(eq) -> dict:
             "label_plain": "Waiting for data",
             "label_tech": "cycles_per_active_hour unavailable",
             "detail_plain": "Not enough completed heating cycles yet.",
-            "detail_tech": "ACCA Manual S target: ≤ 3 starts/hr in part-load weather.",
+            "detail_tech": f"{std_lbl} target: ≤ {cph_ok:g} starts/hr in part-load weather.",
         }
     s10_pct = short10 * 100.0 if _fin(short10) else None
-    short_high = _fin(short10) and short10 > ACCA_SHORT10_WATCH
-    short_mod = _fin(short10) and short10 > ACCA_SHORT10_HEALTHY
+    short_high = _fin(short10) and short10 > s10_watch
+    short_mod = _fin(short10) and short10 > s10_ok
 
-    if cph <= ACCA_CPH_HEALTHY and not short_mod:
-        status, plain, tech = "ok", "Healthy cycling", "ACCA Manual S: healthy"
+    if cph <= cph_ok and not short_mod:
+        status, plain, tech = "ok", "Healthy cycling", f"{std_lbl}: healthy"
         detail_plain = f"Starts about {cph:.1f} times/hr in part-load weather — easy on the compressor."
-    elif cph <= ACCA_CPH_WATCH or (cph <= ACCA_CPH_HEALTHY and short_mod and not short_high):
-        status, plain, tech = "caution", "Watch short runs", "ACCA Manual S: borderline"
+    elif (cph <= cph_watch and not short_high) or (cph <= cph_ok and short_mod and not short_high):
+        status, plain, tech = "caution", "Watch short runs", f"{std_lbl}: borderline"
         detail_plain = f"{cph:.1f} starts/hr in part-load weather; mild weather can trigger shorter runs."
     else:
-        status, plain, tech = "problem", "Frequent short cycling", "ACCA Manual S: high cycling"
+        status, plain, tech = "problem", "Frequent short cycling", f"{std_lbl}: high cycling"
         detail_plain = f"{cph:.1f} starts/hr in part-load weather suggests frequent brief runs (possible oversizing or setback/differential tuning)."
 
-    parts = [f"{cph:.2f} starts/hr in part-load weather (target ≤ {ACCA_CPH_HEALTHY:g})"]
+    parts = [f"{cph:.2f} starts/hr in part-load weather (target ≤ {cph_ok:g})"]
     if s10_pct is not None:
-        parts.append(f"{s10_pct:.0f}% under 10 min")
+        parts.append(f"{s10_pct:.0f}% under 10 min (target ≤ {s10_ok * 100:.0f}%)")
     return {
         "id": "cycling",
         "title": "Cycling health",
@@ -271,19 +350,25 @@ def _envelope_rating(conn: sqlite3.Connection, design_f: float | None, cp_heat) 
     housing_type = (config.get_setting(conn, "housing_type") or "site_built").strip().lower()
     is_hud = housing_type == "manufactured_hud"
     normals = _normals_dict(conn)
-    zone_short, _ = _climate_zone_labels(normals, housing_type)
+    zone_short, _ = _climate_zone_labels(normals, housing_type, conn)
     rc = engine.latest(conn, "rc_heat")
     ua = None
+    ua_inf = 0.0
     if rc is not None and rc.ok and rc.grade != "insufficient" and not (rc.details or {}).get("physics_warning"):
         cand = (rc.values or {}).get("ua_btuh_per_f")
         if _fin(cand) and cand > 0:
             ua = float(cand)
+            if (rc.details or {}).get("structure") == "2R2C_wind":
+                cand_inf = (rc.values or {}).get("ua_inf_btuh_per_f_mph")
+                if _fin(cand_inf) and cand_inf > 0:
+                    ua_inf = float(cand_inf)
     bp = cp_heat.values.get("balance_point") if (cp_heat is not None and cp_heat.ok) else None
 
     if sqft is not None and sqft > 0 and ua is not None:
         ua_per_sqft = ua / sqft
+        ua_design = ua + ua_inf * DESIGN_WIND_MPH
         tight_max, typ_max = (HUD_UA_TIGHT_MAX, HUD_UA_TYPICAL_MAX) if is_hud else (SITE_UA_TIGHT_MAX, SITE_UA_TYPICAL_MAX)
-        load_per_sqft = (ua * max(DESIGN_INDOOR_F - design_f, 1.0) / sqft) if design_f is not None else None
+        load_per_sqft = (ua_design * max(DESIGN_INDOOR_F - design_f, 1.0) / sqft) if design_f is not None else None
         load_phrase = f" (~{load_per_sqft:.0f} BTU/h·ft² on a design day)" if load_per_sqft is not None else ""
         if ua_per_sqft <= tight_max:
             status, plain, tech = "ok", "Tight, well-insulated", f"{zone_short}: high-perf"
@@ -314,12 +399,16 @@ def _envelope_rating(conn: sqlite3.Connection, design_f: float | None, cp_heat) 
                 )
             else:
                 detail_plain = f"Conductance {ua_per_sqft:.2f} BTU/(h·°F·ft²){load_phrase} — air sealing or attic insulation would pay off most."
+        wind_note = f" + {ua_inf * DESIGN_WIND_MPH:.0f} wind @{DESIGN_WIND_MPH:.0f} mph" if ua_inf > 0 else ""
         tech_parts = [
-            f"UA/ft² = {ua_per_sqft:.2f} BTU/(h·°F·ft²) (UA {ua:.0f} BTU/h·°F, {sqft:.0f} ft²; "
+            f"UA/ft² = {ua_per_sqft:.2f} BTU/(h·°F·ft²) (UA {ua:.0f}{wind_note} BTU/h·°F, {sqft:.0f} ft²; "
             f"tight ≤ {tight_max:.2f}, typical ≤ {typ_max:.2f})"
         ]
         if load_per_sqft is not None and design_f is not None:
-            tech_parts.append(f"Peak load ≈ {load_per_sqft:.1f} BTU/h·ft² at {design_f:.1f} °F design")
+            tech_parts.append(
+                f"Peak load ≈ {load_per_sqft:.1f} BTU/h·ft² at {design_f:.1f} °F design"
+                + (f" ({DESIGN_WIND_MPH:.0f} mph wind)" if ua_inf > 0 else "")
+            )
         return {
             "id": "envelope",
             "title": "House insulation & tightness",
@@ -359,17 +448,19 @@ def scorecard(conn: sqlite3.Connection) -> dict:
     design_val = normals.get("design_temp_99")
     design_f = float(design_val) if _fin(design_val) else None
     housing_type = (config.get_setting(conn, "housing_type") or "site_built").strip().lower()
-    _, env_standard = _climate_zone_labels(normals, housing_type)
+    staging = config.get_setting(conn, "compressor_staging") or ""
+    _, env_standard = _climate_zone_labels(normals, housing_type, conn)
     eq = engine.latest(conn, "equipment")
     cp_heat = engine.latest(conn, "cp_heat")
+    cyc_std = "Variable-speed inverter" if "variable" in staging.lower() else "ACCA Manual S"
     return {
         "equipment": [
             _efficiency_rating(conn),
-            _cycling_rating(eq),
+            _cycling_rating(eq, staging=staging),
             _design_margin_rating(conn, design_f),
         ],
         "house": [
             _envelope_rating(conn, design_f, cp_heat),
         ],
-        "standards": ["ENERGY STAR Cold Climate", "ACCA Manual S", env_standard],
+        "standards": ["ENERGY STAR Cold Climate", cyc_std, env_standard],
     }

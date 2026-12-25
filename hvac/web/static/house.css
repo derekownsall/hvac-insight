@@ -1,4 +1,4 @@
-/* Your house page: the plan of the buildings and the skyline. Colours come from the app's tokens
+/* Your house page: the plan of the buildings and the skyline. Colors come from the app's tokens
    (fallbacks for when they are not defined). */
 #main [hidden], main [hidden] { display: none !important; }
 .house-form label { display: block; margin: 8px 0 4px; color: var(--ink-2, #5B6878); }
@@ -26,8 +26,14 @@
 .plan-way { fill: none; stroke: var(--ink-2, #5B6878); stroke-width: .6; stroke-dasharray: 1.5 1.5; opacity: .6; }
 .plan-street-name { font-size: 3.6px; fill: var(--ink-2, #5B6878); }
 .plan-building { fill: var(--rule, #CBD3DC); stroke: var(--ink-2, #5B6878); stroke-width: .35; cursor: pointer; }
-.plan-building:hover { fill: color-mix(in srgb, var(--action, #2F6FA6) 25%, var(--rule, #CBD3DC)); }
-.plan-building:focus { outline: none; stroke: var(--action, #2F6FA6); stroke-width: .9; }
+.plan-building:hover { fill: color-mix(in srgb, var(--action, #0071E3) 25%, var(--rule, #CBD3DC)); }
+.plan-building:focus { outline: none; }
+.plan-building:focus-visible {
+  outline: none;
+  stroke: var(--action, #0071E3);
+  stroke-width: 1.4;
+  filter: drop-shadow(0 0 2.5px var(--action, #0071E3));
+}
 .plan-building.picked { fill: color-mix(in srgb, var(--action, #2F6FA6) 55%, transparent); stroke: var(--action, #2F6FA6); stroke-width: .7; }
 .plan-front { stroke: var(--action, #2F6FA6); stroke-width: .9; }
 .plan-front-tip { fill: var(--action, #2F6FA6); }
@@ -48,4 +54,8 @@
   .house-candidates li { flex-direction: column; gap: 4px; }
   .sky-tick, .sky-label { font-size: 17px; }
 }
-.house-fronts [aria-pressed="true"] { background: var(--action, #2F6FA6); color: var(--ground, #EEF1F4); border-color: var(--action, #2F6FA6); }
+.house-fronts [aria-pressed="true"] {
+  background: var(--action-fill, var(--action, #0071E3));
+  color: #FFFFFF;
+  border-color: var(--action-fill, var(--action, #0071E3));
+}

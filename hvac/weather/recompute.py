@@ -49,12 +49,16 @@ def _hourly_snow(conn: sqlite3.Connection) -> pd.Series:
 
 
 def has_stored_rows(conn: sqlite3.Connection) -> bool:
-    return any(conn.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in ("weather", "typical_year"))
+    return bool(
+        conn.execute("SELECT 1 FROM weather WHERE source <> 'station' LIMIT 1").fetchone()
+        or conn.execute("SELECT 1 FROM typical_year LIMIT 1").fetchone()
+    )
 
 
 def recompute_sun(conn: sqlite3.Connection) -> dict[str, int]:
     """Recompute the sun and wall columns of every stored weather and typical-year row from the current settings.
 
+    Leaves ``source = 'station'`` rows untouched so their NULL ``sun_elevation``/``sun_azimuth`` match live ingestion.
     Returns the number of rows rewritten per table/resolution. Raises LookupError when no location is set."""
     lat, lon = config.get_float(conn, "lat"), config.get_float(conn, "lon")
     if lat is None or lon is None:
@@ -64,7 +68,13 @@ def recompute_sun(conn: sqlite3.Connection) -> dict[str, int]:
     counts: dict[str, int] = {}
     snow = _hourly_snow(conn)
     for resolution, minutes in _INTERVAL.items():
-        sources = [r[0] for r in conn.execute("SELECT DISTINCT source FROM weather WHERE resolution = ?", (resolution,))]
+        sources = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT source FROM weather WHERE resolution = ? AND source <> 'station'",
+                (resolution,),
+            )
+        ]
         total = 0
         for source in sources:
             rows = conn.execute(

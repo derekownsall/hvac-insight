@@ -89,6 +89,7 @@ DEFROST_TO_F = (17.0, 42.0)
 DEFROST_COIL_DELTA_F = 12.0    # rough outdoor-to-coil temperature drop during heating
 DEFROST_MIN_RH = 70.0          # kept for backward compat; coil-based gate uses dew_point
 DEFROST_MIN_DROP_F = 1.0
+DEFROST_MAX_REBOUND_MIN = 25.0 # max time from dip trough to +1 F rebound (prevents long door-open false positives)
 DEFROST_SAMPLE_TOL_S = 10.0    # tolerance around status_changed_ts for in-run indexing
 
 SHORT_MIN = 10.0               # heat-pump efficiency / oil-return threshold (when compressorMinimumOnTime unknown)
@@ -171,6 +172,25 @@ def _propagate(q0: float, q1: float, i0, i1, to: float) -> tuple[float, float, f
     return v, v - CI_Z * sd, v + CI_Z * sd
 
 
+def _delivery(res: AnalysisResult, to: float) -> tuple[float, float, float]:
+    """Heating delivered at ``to``, ``q0 + q1 (to - 32)``, with its 90% interval from the stored ``(q0, q1)``
+    covariance when present, falling back to independent intervals."""
+    d = to - 32.0
+    v = float(res.values["q0"] + res.values["q1"] * d)
+    details = res.details or {}
+    try:
+        names = list(details["param_names"])
+        idx = [names.index("q0"), names.index("q1")]
+        c = np.asarray(details["param_cov"], dtype="float64")[np.ix_(idx, idx)]
+        var = float(c[0, 0] + d * d * c[1, 1] + d * (c[0, 1] + c[1, 0]))
+    except (KeyError, ValueError, IndexError, TypeError):
+        var = math.nan
+    if math.isfinite(var) and var > 0:
+        half = CI_Z * math.sqrt(var)
+        return v, v - half, v + half
+    return _propagate(res.values["q0"], res.values["q1"], res.intervals.get("q0"), res.intervals.get("q1"), to)
+
+
 def _removal(res: AnalysisResult, to: float) -> tuple[float, float, float]:
     """Cooling delivered at ``to``, ``-(q0 + q1 (to - 32))``, with its 90% interval; NaN where the fit gives nothing
     positive. Summer temperatures are far from 32 degF, where the errors of q0 and q1 nearly cancel, so the stored
@@ -214,7 +234,7 @@ def capacity_index(history: list[tuple[pd.Timestamp, pd.Timestamp, AnalysisResul
         anchored = False
         for to in CAPACITY_TEMPS[mode]:
             if mode == "heat":
-                v, lo, hi = _propagate(q0, q1, res.intervals.get("q0"), res.intervals.get("q1"), float(to))
+                v, lo, hi = _delivery(res, float(to))
                 ab = res.values.get(f"q_hp_btuh_{to}")
                 anchored = anchored or _finite(ab)
             else:
@@ -324,13 +344,23 @@ def recovery_index(events: pd.DataFrame, weather: pd.DataFrame, *, tz: str = DEF
             interval_s = 3600.0
         wx_ghi = weather[["ghi"]].copy()
         wx_ghi.index = pd.DatetimeIndex(wx_ghi.index) - pd.Timedelta(seconds=interval_s / 2.0)
-    sun = _window_mean(wx_ghi, "ghi", a, b) * (b - a) / 3600.0 / 1000.0
+    # Regress recovery rate (degF/h) against mean irradiance (kW/m^2), NOT duration-integrated kWh/m^2
+    # (integrating by per-event duration b - a creates a spurious 1/rate tautology). Scale by the single
+    # median fit-period duration so units remain comparable across constant-duration series without leaking duration.
+    irr = _window_mean(wx_ghi, "ghi", a, b) / 1000.0
+    dur_h = (b - a) / 3600.0
     rate = ev["recovery_rate_f_per_h"].to_numpy(dtype="float64")
-    ok = np.isfinite(to) & np.isfinite(sun) & np.isfinite(rate)
+    ok = np.isfinite(to) & np.isfinite(irr) & np.isfinite(rate)
     if ok.sum() == 0:
         return _empty_recovery("the weather does not cover the " + ("cooling" if cool else "setback")
                                + " recoveries (outdoor temperature or sun missing)")
-    end, to, sun, rate = pd.DatetimeIndex(pd.to_datetime(ev["end"], utc=True))[ok], to[ok], sun[ok], rate[ok]
+    end, to, irr, dur_h, rate = (
+        pd.DatetimeIndex(pd.to_datetime(ev["end"], utc=True))[ok],
+        to[ok],
+        irr[ok],
+        dur_h[ok],
+        rate[ok],
+    )
 
     t0_candidates = [pd.Timestamp(events["start"].min())]
     if len(weather) and not cool:
@@ -342,7 +372,13 @@ def recovery_index(events: pd.DataFrame, weather: pd.DataFrame, *, tz: str = DEF
             f"only {int(in_fit.sum())} {'cooling' if cool else 'setback'} recovery(ies) with weather in the first {fit_days} days "
             f"of {'cooling data' if cool else 'data'}; "
             f"at least {MIN_FIT_EVENTS} are needed to separate the weather from the equipment")
+    fit_durs = dur_h[in_fit]
+    fit_durs = fit_durs[np.isfinite(fit_durs) & (fit_durs > 0)]
+    ref_h = float(np.median(fit_durs)) if len(fit_durs) else 1.0
+    sun = irr * ref_h
     fit = _fit_recovery({"b_to": to, "b_sun": sun}, rate, in_fit)
+    fit["b_sun_per_kwm2"] = float(fit["b_sun"] * ref_h)
+    fit["sun_ref_hours"] = ref_h
     # a line fitted on the first weeks must not be extrapolated far: recoveries in much warmer (or sunnier) weather than the fit saw
     # cannot be adjusted reliably and are left out
     to_lo, to_hi = to[in_fit].min() - EXTRAPOLATE_TO_F, to[in_fit].max() + EXTRAPOLATE_TO_F
@@ -557,32 +593,42 @@ def defrost_flags(cycles: pd.DataFrame, samples: pd.DataFrame, weather: pd.DataF
         if run_t[0] < start_s and len(run_t) > 1 and run_t[1] <= start_s + tol:
             run_v = run_v[1:]
             run_t = run_t[1:]
-        seq = list(run_v)
+        seq: list[tuple[float, float]] = list(zip(run_t.tolist(), run_v.tolist()))
         if has_in_start:
             sv = cycles["indoor_start"].iloc[idx]
-            if _finite(sv) and (len(seq) == 0 or abs(seq[0] - float(sv)) > 1e-6):
-                seq = [float(sv)] + seq
+            if _finite(sv) and (len(seq) == 0 or abs(seq[0][1] - float(sv)) > 1e-6):
+                seq = [(float(start_s), float(sv))] + seq
         if has_in_end:
             ev = cycles["indoor_end"].iloc[idx]
-            if _finite(ev) and (len(seq) == 0 or abs(seq[-1] - float(ev)) > 1e-6):
-                seq = seq + [float(ev)]
+            if _finite(ev) and (len(seq) == 0 or abs(seq[-1][1] - float(ev)) > 1e-6):
+                seq = seq + [(float(end_s), float(ev))]
         if len(seq) < 3:
             continue
-        # Detect a mid-run dip of >= DEFROST_MIN_DROP_F followed by a recovery of >= DEFROST_MIN_DROP_F
-        peak = seq[0]
+        # Detect a brief mid-run dip of >= DEFROST_MIN_DROP_F followed by a >= DEFROST_MIN_DROP_F rebound
+        # within DEFROST_MAX_REBOUND_MIN (caps prolonged door-open droops during long runs).
+        max_rebound_s = DEFROST_MAX_REBOUND_MIN * 60.0
+        peak = seq[0][1]
         dipped = False
-        dip_low = seq[0]
+        dip_low = seq[0][1]
+        dip_t = seq[0][0]
         recovered = False
-        for val in seq[1:]:
+        for ts_cur, val in seq[1:]:
             if not dipped:
                 if val > peak:
                     peak = val
                 elif peak - val >= DEFROST_MIN_DROP_F:
                     dipped = True
                     dip_low = val
+                    dip_t = ts_cur
             else:
+                if ts_cur - dip_t > max_rebound_s:
+                    dipped = False
+                    peak = val
+                    dip_low = val
+                    continue
                 if val < dip_low:
                     dip_low = val
+                    dip_t = ts_cur
                 elif val - dip_low >= DEFROST_MIN_DROP_F:
                     recovered = True
                     break

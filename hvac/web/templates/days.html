@@ -5,11 +5,21 @@
   <div id="days-answer" class="answer"><p>Loading the days.</p></div>
   <div class="controls"><span id="days-ranges" class="seg" role="group" aria-label="How far back"></span></div>
   <div id="days-chart" class="figure" role="img" aria-label="Daily heating and cooling runtime compared with expected runtime and outdoor temperature"></div>
-  <div class="details"><p id="days-expected"></p><p id="days-note"></p></div>
+  <div class="details">
+    <p id="days-expected"></p>
+    <p id="days-note"></p>
+    <div class="explain-pair">
+      <p class="explain-plain">Bars show how long the heat pump actually ran each day, while the expected line shows what your house normally needs in that weather. Big gaps above or below the line highlight unusual days.</p>
+      <p class="explain-tech explain-note">Expected daily runtime evaluates the fitted ASHRAE 3P/2P baseline on each day's outdoor mean temperature, wind, and south-wall irradiance. Residuals r<sub>d</sub> = y<sub>d</sub> − ŷ<sub>d</sub> drive automated anomaly-tag suggestions.</p>
+    </div>
+  </div>
 </section>
 <section>
   <h2 class="ask">Which days are left out, and why?</h2>
-  <p class="details">Tag a day (guests, away, windows open) to leave it out of the analyses, or accept or dismiss a suggested tag.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Tag unusual days (guests, away, windows open) to keep them out of your house's heat-loss averages, or accept or dismiss suggested tags.</p>
+    <p class="explain-tech explain-note">Days are excluded from regression fits when daily coverage &lt; 95%, a thermostat configuration change occurred, an accepted exclusion tag is present, or auxiliary heat exclusion criteria trigger.</p>
+  </div>
   <div class="scroll"><table id="days-table" class="table"></table></div>
   <p class="controls"><a class="btn" href="/api/export/days.csv" download>Download the days (CSV)</a> <a class="btn" href="/api/export/cycles.csv" download>Download cycles (CSV)</a> <a class="btn" href="/api/export/samples.csv" download>Download every reading (CSV)</a></p>
 </section>

@@ -4,10 +4,12 @@ thermostat runtime to estimate real heat-pump kW draw without dedicated CT clamp
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import csv
 import io
 import json
 import logging
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -28,6 +30,41 @@ _DAILY_DATE_COLS = ("date", "day", "read date", "start date", "bill date")
 _KWH_COLS = ("kwh", "usage", "usage (kwh)", "consumption", "energy", "value", "total usage")
 _STEP_S = 300  # 5-minute points across each hour (<= power.MAX_GAP_S = 600s) so power.integrate() has 100% coverage
 _MIN_PLAUSIBLE_UTC = pd.Timestamp("2000-01-01", tz="UTC")
+_INT_HOUR_RE = re.compile(r"^\d{1,2}$")
+_MAX_SKIPPED_IMPORTS = 512
+
+
+def _safe_zone(tz: str | None) -> ZoneInfo:
+    try:
+        return ZoneInfo((tz or "").strip() or "America/New_York")
+    except Exception:
+        return ZoneInfo("America/New_York")
+
+
+def _localize_naive(naive_list: list[pd.Timestamp], zone: ZoneInfo) -> list[pd.Timestamp | None]:
+    """Localize naive timestamps without dropping autumn DST fallback hours."""
+    if not naive_list:
+        return []
+    idx = pd.DatetimeIndex(naive_list)
+    try:
+        localized = idx.tz_localize(zone, ambiguous="infer", nonexistent="shift_forward")
+        return [ts.tz_convert("UTC").floor("h") if pd.notna(ts) else None for ts in localized]
+    except Exception:
+        out: list[pd.Timestamp | None] = []
+        prev_utc: int | None = None
+        for ts in naive_list:
+            try:
+                t0 = ts.tz_localize(zone, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC").floor("h")
+                if prev_utc is not None and int(t0.timestamp()) <= prev_utc:
+                    t1 = ts.tz_localize(zone, ambiguous=False, nonexistent="shift_forward").tz_convert("UTC").floor("h")
+                    chosen = t1 if int(t1.timestamp()) > prev_utc else t0
+                else:
+                    chosen = t0
+                prev_utc = int(chosen.timestamp())
+                out.append(chosen)
+            except (TypeError, ValueError):
+                out.append(None)
+        return out
 
 
 def _pick_col(headers: list[str], candidates: tuple[str, ...]) -> int | None:
@@ -72,10 +109,11 @@ def parse_hourly_csv(
     if kwh_i is None or (dt_i is None and date_i is None):
         raise ValueError("CSV must contain a timestamp (or Date/Time) column and a kWh/Usage column")
 
-    zone = ZoneInfo(tz)
+    zone = _safe_zone(tz)
     max_utc = _max_plausible_utc(now)
     saw_time_token = dt_i is not None or (time_i is not None and time_i != date_i)
-    rows: list[tuple[pd.Timestamp, float]] = []
+
+    raw_records: list[tuple[str, str, float]] = []
     for rec in reader:
         if len(rec) <= kwh_i:
             continue
@@ -87,34 +125,64 @@ def parse_hourly_csv(
         if not np.isfinite(val) or val < 0 or val > 100.0:
             continue
         if dt_i is not None and dt_i < len(rec):
-            raw_ts = rec[dt_i].strip()
+            raw_records.append((rec[dt_i].strip(), "", val))
         elif date_i is not None and date_i < len(rec):
-            raw_ts = rec[date_i].strip()
-            if time_i is not None and time_i != date_i and time_i < len(rec) and rec[time_i].strip():
-                raw_ts = f"{raw_ts} {rec[time_i].strip()}"
+            d_tok = rec[date_i].strip()
+            t_tok = rec[time_i].strip() if (time_i is not None and time_i != date_i and time_i < len(rec)) else ""
+            raw_records.append((d_tok, t_tok, val))
+
+    # Detect separate Date + integer Hour (0..23 vs 1..24) exports
+    int_hours = [int(t) for _, t, _ in raw_records if t and _INT_HOUR_RE.fullmatch(t)]
+    one_based_hours = bool(int_hours) and (24 in int_hours or 0 not in int_hours)
+
+    parsed_entries: list[tuple[pd.Timestamp, bool, float]] = []  # (ts, is_naive, kwh)
+    for primary, time_tok, val in raw_records:
+        if not primary:
+            continue
+        if time_tok:
+            if _INT_HOUR_RE.fullmatch(time_tok):
+                h = int(time_tok)
+                if one_based_hours:
+                    if not 1 <= h <= 24:
+                        continue
+                    h -= 1
+                elif not 0 <= h <= 23:
+                    continue
+                raw_ts = f"{primary} {h:02d}:00"
+                saw_time_token = True
+            else:
+                raw_ts = f"{primary} {time_tok}"
         else:
-            continue
-        if not raw_ts:
-            continue
+            raw_ts = primary
         if ":" in raw_ts or "am" in raw_ts.lower() or "pm" in raw_ts.lower():
             saw_time_token = True
         try:
             ts = pd.Timestamp(raw_ts)
-            if ts.tzinfo is None:
-                ts = ts.tz_localize(zone, ambiguous="NaT", nonexistent="shift_forward")
-            else:
-                ts = ts.tz_convert("UTC")
-            if pd.isna(ts):
-                continue
-            ts = ts.tz_convert("UTC").floor("h")
         except (TypeError, ValueError):
             continue
-        if ts < _MIN_PLAUSIBLE_UTC or ts > max_utc:
+        if pd.isna(ts):
             continue
-        rows.append((ts, val))
+        if ts.tzinfo is None:
+            parsed_entries.append((ts, True, val))
+        else:
+            parsed_entries.append((ts.tz_convert("UTC").floor("h"), False, val))
 
     if not saw_time_token:
         raise ValueError("CSV contains dates without hourly timestamps")
+
+    naive_positions = [idx for idx, (_, is_naive, _) in enumerate(parsed_entries) if is_naive]
+    localized_naive = _localize_naive([parsed_entries[idx][0] for idx in naive_positions], zone)
+    naive_map = dict(zip(naive_positions, localized_naive))
+
+    rows: list[tuple[pd.Timestamp, float]] = []
+    for idx, (ts, is_naive, val) in enumerate(parsed_entries):
+        utc_ts = naive_map[idx] if is_naive else ts
+        if utc_ts is None or pd.isna(utc_ts):
+            continue
+        if utc_ts < _MIN_PLAUSIBLE_UTC or utc_ts > max_utc:
+            continue
+        rows.append((utc_ts, val))
+
     if not rows:
         return pd.DataFrame(columns=["kwh"], index=pd.DatetimeIndex([], tz="UTC", name="ts"))
     df = pd.DataFrame(rows, columns=["ts", "kwh"]).set_index("ts").sort_index()
@@ -273,10 +341,25 @@ def import_hourly_csv(conn: sqlite3.Connection, text: str, tz: str | None = None
                 continue
             points.append((base_s + off, "whole_home", watts))
 
+    has_live_whole_home = (
+        config.get_setting(conn, "power_source") == "home_assistant"
+        and bool((config.get_setting(conn, "ha_power_whole_home") or "").strip())
+    )
     with conn:
         t0, t1 = int(df.index[0].timestamp()), int(df.index[-1].timestamp()) + 3599
-        conn.execute("DELETE FROM power WHERE circuit = 'whole_home' AND ts BETWEEN ? AND ?", (t0, t1))
-        conn.executemany("INSERT INTO power(ts, circuit, watts) VALUES (?, ?, ?)", points)
+        if has_live_whole_home:
+            # Never wipe live HA whole_home CT clamp readings; only backfill hours with no existing readings.
+            existing = conn.execute(
+                "SELECT DISTINCT (ts / 3600) * 3600 FROM power WHERE circuit = 'whole_home' AND ts BETWEEN ? AND ?",
+                (t0, t1),
+            ).fetchall()
+            covered = {int(r[0]) for r in existing}
+            fill_points = [p for p in points if (p[0] // 3600) * 3600 not in covered]
+            if fill_points:
+                conn.executemany("INSERT INTO power(ts, circuit, watts) VALUES (?, ?, ?)", fill_points)
+        else:
+            conn.execute("DELETE FROM power WHERE circuit = 'whole_home' AND ts BETWEEN ? AND ?", (t0, t1))
+            conn.executemany("INSERT INTO power(ts, circuit, watts) VALUES (?, ?, ?)", points)
 
     est = estimate_hp_draw(conn, df, zone)
     return {
@@ -392,7 +475,7 @@ def import_any_csv(conn: sqlite3.Connection, text: str, tz: str | None = None) -
         return import_daily_csv(conn, text)
 
 
-_SKIPPED_IMPORTS: set[tuple[str, int]] = set()
+_SKIPPED_IMPORTS: OrderedDict[tuple[str, int], None] = OrderedDict()
 
 
 def scan_import_folder(conn: sqlite3.Connection, folder: Path) -> list[dict]:
@@ -410,7 +493,14 @@ def scan_import_folder(conn: sqlite3.Connection, folder: Path) -> list[dict]:
             text = path.read_text(encoding="utf-8-sig", errors="replace")
             res = import_any_csv(conn, text)
             done_dir.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(path), str(done_dir / path.name))
+            dest = done_dir / path.name
+            if dest.exists():
+                stem, suffix = path.stem, path.suffix
+                n = 1
+                while dest.exists():
+                    n += 1
+                    dest = done_dir / f"{stem}-{n}{suffix}"
+            shutil.move(str(path), str(dest))
             res["file"] = path.name
             results.append(res)
             if "hours" in res:
@@ -419,6 +509,8 @@ def scan_import_folder(conn: sqlite3.Connection, folder: Path) -> list[dict]:
                 log.info("auto-imported utility CSV %s (%d days)", path.name, res.get("days", 0))
         except Exception as exc:
             if sig not in _SKIPPED_IMPORTS:
-                _SKIPPED_IMPORTS.add(sig)
+                _SKIPPED_IMPORTS[sig] = None
+                while len(_SKIPPED_IMPORTS) > _MAX_SKIPPED_IMPORTS:
+                    _SKIPPED_IMPORTS.popitem(last=False)
                 log.info("skipped non-utility CSV %s in imports folder: %s", path.name, exc)
     return results

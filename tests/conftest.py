@@ -45,6 +45,27 @@ def _ignore_the_owners_password(monkeypatch):
                         else Path("no-such-folder") / auth.FILE_NAME)
 
 
+@pytest.fixture(autouse=True)
+def _reset_module_caches():
+    """Clear in-process module caches before and after every test so temp DBs never leak state."""
+    from hvac import alerts, systems
+    from hvac.web import api_core, api_rail
+
+    def _clear():
+        with api_core._NOW_CACHE_LOCK:
+            api_core._BUILD_NOW_CACHE.clear()
+            api_core._YESTERDAY_CACHE.clear()
+        with api_rail._RAIL_CACHE_LOCK:
+            api_rail._RAIL_CACHE.clear()
+        systems._SYNC_CACHE.clear()
+        auth._invalidate_cache()
+        alerts._warned_no_topic = False
+
+    _clear()
+    yield
+    _clear()
+
+
 @pytest.fixture(autouse=True, scope="module")
 def _stub_slow_thermal_fits(request):
     """The grey-box fits (rc_heat / rc_cool) take minutes on 30-day windows; every module that runs the whole

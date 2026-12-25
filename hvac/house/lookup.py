@@ -12,6 +12,7 @@ most one request a second goes to each service. Failures become ``LookupFailed``
 """
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
@@ -34,7 +35,9 @@ PVGIS_URL = "https://re.jrc.ec.europa.eu/api/v5_2/printhorizon"
 BUILDING_RADIUS_M = 60
 STREET_RADIUS_M = 80
 MIN_INTERVAL_S = 1.0
+MAX_WAIT_S = 5.0
 TIMEOUT_S = 30.0
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 OSM_API_URL = "https://api.openstreetmap.org/api/0.6"   # last resort when every Overpass server is down
 OVERPASS_TIMEOUT_S = 12.0   # per server, so a stuck one hands over to the next quickly
 TRANSPORT: httpx.BaseTransport | None = None   # tests put a MockTransport here
@@ -60,6 +63,8 @@ def _wait_turn(host: str) -> None:
         last = _last.get(host)
         target = now if last is None else max(now, last + MIN_INTERVAL_S)
         wait = target - now
+        if wait > MAX_WAIT_S:
+            raise LookupBusy("Lookup service is busy right now. Try again in a moment.")
         _last[host] = target
     if wait > 0:
         _sleep(wait)
@@ -77,22 +82,30 @@ def _request(service: str, method: str, url: str, **kwargs):
     _wait_turn(urlparse(url).netloc)
     try:
         with _client() as client:
-            response = client.request(method, url, **kwargs)
+            with client.stream(method, url, **kwargs) as response:
+                status = response.status_code
+                if status == 429 or status >= 500:
+                    raise LookupBusy(f"{service} is busy right now. Try again in a minute.")
+                if 300 <= status < 400:
+                    raise LookupFailed(f"{service} answered with a redirect (HTTP {status}).")
+                buf = bytearray()
+                for chunk in response.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > MAX_RESPONSE_BYTES:
+                        raise LookupFailed(f"{service} sent an unexpectedly large answer. Try again later.")
+    except LookupFailed:
+        raise
     except httpx.TimeoutException:
         raise LookupBusy(f"{service} did not answer in time. Try again in a minute.") from None
     except httpx.HTTPError:
         raise LookupBusy(f"Could not reach {service}. Check the internet connection and try again.") from None
-    if response.status_code == 429 or response.status_code >= 500:
-        raise LookupBusy(f"{service} is busy right now. Try again in a minute.")
-    if 300 <= response.status_code < 400:
-        raise LookupFailed(f"{service} answered with a redirect (HTTP {response.status_code}).")
     try:
-        payload = response.json()
-    except ValueError:
+        payload = json.loads(buf.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
         payload = None
-    if response.status_code >= 400:
+    if status >= 400:
         detail = payload.get("message") if isinstance(payload, dict) else None
-        raise LookupFailed(f"{service} refused the request" + (f": {str(detail)[:160]}" if detail else f" (HTTP {response.status_code})."))
+        raise LookupFailed(f"{service} refused the request" + (f": {str(detail)[:160]}" if detail else f" (HTTP {status})."))
     if payload is None:
         # Overloaded Overpass servers answer 200 with an HTML error page: busy, so another server may answer.
         raise LookupBusy(f"{service} sent an answer this app cannot read. Try again later.")

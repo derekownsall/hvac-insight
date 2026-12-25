@@ -33,6 +33,8 @@ def upsert_weather(conn: sqlite3.Connection, df: pd.DataFrame, resolution: str, 
     if len(df) == 0:
         return 0
     columns = [c for c in WEATHER_COLUMNS if c in df.columns]
+    if not columns:
+        return 0
     fetched_at = int(time.time())
     if df.index.tz is None:
         raise ValueError("weather frame needs a tz-aware UTC index")
@@ -45,9 +47,11 @@ def upsert_weather(conn: sqlite3.Connection, df: pd.DataFrame, resolution: str, 
     names = ", ".join(columns)
     marks = ", ".join("?" * (len(columns) + 4))
     updates = ", ".join(f"{c} = COALESCE(excluded.{c}, weather.{c})" for c in columns)
+    changed = " OR ".join(f"COALESCE(excluded.{c}, weather.{c}) IS NOT weather.{c}" for c in columns)
     sql = (
         f"INSERT INTO weather (ts, resolution, source, {names}, fetched_at) VALUES ({marks}) "
-        f"ON CONFLICT(ts, resolution, source) DO UPDATE SET {updates}, fetched_at = excluded.fetched_at"
+        f"ON CONFLICT(ts, resolution, source) DO UPDATE SET {updates}, fetched_at = excluded.fetched_at "
+        f"WHERE {changed}"
     )
     with conn:
         conn.executemany(sql, rows)
@@ -92,12 +96,24 @@ def _read(conn: sqlite3.Connection, resolution: str, start_s: int, end_s: int) -
         f = frame.reindex(union_idx)
         take_owner = ~has_owner & f["temp"].notna()
         if take_owner.any():
-            temp.loc[take_owner] = f.loc[take_owner, "temp"]
-            dew.loc[take_owner] = f.loc[take_owner, "dew_point"]
-            rh.loc[take_owner] = f.loc[take_owner, "rh"]
+            t_own = f.loc[take_owner, "temp"]
+            d_own = f.loc[take_owner, "dew_point"]
+            r_own = f.loc[take_owner, "rh"]
+            # If the winning source has temp and rh but NULL dew_point, derive its own dew_point
+            # before borrowing dew_point from a lower-precedence source.
+            derive_dp = d_own.isna() & r_own.notna() & (r_own > 0)
+            if derive_dp.any():
+                d_own = d_own.copy()
+                d_own.loc[derive_dp] = np.asarray(
+                    psychro.dew_point_f(t_own.loc[derive_dp].to_numpy(), r_own.loc[derive_dp].to_numpy()),
+                    dtype="float64",
+                )
+            temp.loc[take_owner] = t_own
+            dew.loc[take_owner] = d_own
+            rh.loc[take_owner] = r_own
             has_owner.loc[take_owner] = True
-        # If an owner row has temp but lacked dew_point, borrow lower source's dew_point (absolute humidity
-        # is spatially smoother than RH) and mark RH for recomputation.
+        # If an owner row has temp but lacked dew_point (and rh), borrow lower source's dew_point
+        # (absolute humidity is spatially smoother than RH) and mark RH for recomputation.
         fill_dew = has_owner & dew.isna() & f["dew_point"].notna()
         if fill_dew.any():
             dew.loc[fill_dew] = f.loc[fill_dew, "dew_point"]
@@ -200,5 +216,15 @@ def load_weather(conn: sqlite3.Connection, start: datetime, end: datetime, freq:
         # 15m values win where they exist; the hourly series fills the rest.
         result = from_quarter.combine_first(from_hourly)
     result = result.reindex(columns=WEATHER_COLUMNS)
+    # Re-enforce physical invariant dew_point <= temp after merging 15m and 1h series.
+    both = result["temp"].notna() & result["dew_point"].notna()
+    if both.any():
+        exceeds = both & (result["dew_point"] > result["temp"])
+        if exceeds.any():
+            result.loc[exceeds, "dew_point"] = result.loc[exceeds, "temp"]
+            result.loc[exceeds, "rh"] = np.asarray(
+                psychro.rh_from_dew_point(result.loc[exceeds, "temp"].to_numpy(), result.loc[exceeds, "dew_point"].to_numpy()),
+                dtype="float64",
+            )
     result.index.name = "ts"
     return result.loc[start_ts:end_ts].dropna(how="all")

@@ -183,11 +183,30 @@ def grade(cv: float, nmbe_: float, resolution: str) -> str:
 MIN_BLOCKS = 4  # fewer blocks allow too few distinct resamples (3 blocks: 10) for a percentile interval
 
 
-def n_blocks(df: pd.DataFrame, block: str = "7D") -> int:
-    """Number of non-empty calendar blocks ``block_bootstrap`` cuts ``df`` into."""
+def _calendar_blocks(df: pd.DataFrame, block: str = "7D") -> list[pd.DataFrame]:
+    """Cut ``df`` into non-empty calendar blocks of length ``block``, merging a tiny trailing partial block
+    (< 3 calendar days when the previous block spans >= 3 days, ``block`` >= 3 days, and there are at least
+    ``MIN_BLOCKS`` blocks) into the previous block so e.g. 22 days does not masquerade as 4 full weeks."""
     if len(df) == 0:
-        return 0
-    return sum(1 for _, g in df.groupby(pd.Grouper(freq=block)) if len(g))
+        return []
+    blocks = [g for _, g in df.groupby(pd.Grouper(freq=block)) if len(g)]
+    if len(blocks) >= MIN_BLOCKS:
+        try:
+            span_s = pd.Timedelta(block).total_seconds()
+        except ValueError:
+            span_s = 0.0
+        if span_s >= 3 * 86400:
+            prev_days = blocks[-2].index.normalize().nunique()
+            tail_days = blocks[-1].index.normalize().nunique()
+            if tail_days < 3 and prev_days >= 3:
+                blocks[-2] = pd.concat([blocks[-2], blocks[-1]])
+                blocks.pop()
+    return blocks
+
+
+def n_blocks(df: pd.DataFrame, block: str = "7D") -> int:
+    """Number of calendar blocks ``block_bootstrap`` cuts ``df`` into."""
+    return len(_calendar_blocks(df, block))
 
 
 def block_bootstrap(
@@ -208,7 +227,7 @@ def block_bootstrap(
     the default (1) keeps the old behaviour for callers that have not opted in."""
     if len(df) == 0:
         raise ValueError("block_bootstrap needs a non-empty DataFrame")
-    blocks = [g for _, g in df.groupby(pd.Grouper(freq=block)) if len(g)]
+    blocks = _calendar_blocks(df, block)
     k = len(blocks)
     if k < min_blocks:
         probe = stat(df)
@@ -288,29 +307,34 @@ def lag1_autocorr(resid, dates=None) -> float:
     """Lag-1 autocorrelation of mean-removed residuals (0.0 if undefined).
 
     When ``dates`` is given (a date/timestamp sequence aligned with ``resid``), only consecutive
-    calendar days (gap == 1 day) contribute to the lag-1 numerator so missing days do not alias
-    multi-day lags into lag 1."""
+    calendar days (gap == 1 day) contribute, normalized by Cauchy-Schwarz over those consecutive
+    pairs so the estimate is guaranteed to lie in ``[-1.0, 1.0]`` even with date gaps."""
     e = np.asarray(resid, dtype=float).ravel()
     if len(e) < 3:
         return 0.0
     e = e - e.mean()
-    denom = float(np.sum(e * e))
-    if denom <= 0:
-        return 0.0
     if dates is None:
-        return float(np.sum(e[1:] * e[:-1]) / denom)
+        denom = float(np.sum(e * e))
+        if denom <= 0:
+            return 0.0
+        return float(np.clip(np.sum(e[1:] * e[:-1]) / denom, -1.0, 1.0))
     idx = pd.DatetimeIndex(dates).normalize()
     if len(idx) != len(e):
         raise ValueError("dates must have the same length as resid")
     consecutive = np.asarray((idx[1:] - idx[:-1]) == pd.Timedelta(days=1), dtype=bool)
     if not consecutive.any():
         return 0.0
-    # scale numerator to match variance estimate of the full series when gaps exist
-    return float(np.sum(e[1:][consecutive] * e[:-1][consecutive]) / (denom * (consecutive.sum() / (len(e) - 1))))
+    e1 = e[1:][consecutive]
+    e0 = e[:-1][consecutive]
+    denom = math.sqrt(float(np.sum(e1 * e1) * np.sum(e0 * e0)))
+    if denom <= 0:
+        return 0.0
+    return float(np.clip(np.sum(e1 * e0) / denom, -1.0, 1.0))
 
 
 def fractional_savings_uncertainty(
-    cv: float, n_base: int, m_post: int, rho: float, savings_frac: float, level: float = 0.90
+    cv: float, n_base: int, m_post: int, rho: float, savings_frac: float, level: float = 0.90,
+    n_params: int = 2,
 ) -> float:
     """ASHRAE Guideline 14 fractional savings uncertainty: the half-width of the interval,
     relative to the savings, i.e. savings are savings * (1 +- result).
@@ -319,7 +343,7 @@ def fractional_savings_uncertainty(
 
     ``cv`` is the baseline model's CV(RMSE) in percent (as returned by cv_rmse; converted to
     a fraction here), n = ``n_base``, m = ``m_post``, F = ``savings_frac`` (fractional
-    savings, e.g. 0.2). t is Student-t at the two-sided ``level`` with n' - 2 dof.
+    savings, e.g. 0.2). t is Student-t at the two-sided ``level`` with ``max(1, n' - n_params)`` dof.
     rho (residual lag-1 autocorrelation) is clamped to [0, 0.99]. Returns NaN when the
     inputs cannot support it (F == 0, n' <= 2, m < 1)."""
     if not all(math.isfinite(v) for v in (cv, rho, savings_frac)):
@@ -328,9 +352,9 @@ def fractional_savings_uncertainty(
         return float("nan")
     rho = min(max(rho, 0.0), 0.99)
     n_eff = n_base * (1 - rho) / (1 + rho)
-    dof = n_eff - 2
-    if dof <= 0:
+    if n_eff <= 2.0:
         return float("nan")
+    dof = max(1.0, n_eff - max(int(n_params), 1))
     t = float(sps.t.ppf(0.5 + level / 2, dof))
     root = math.sqrt((n_base / n_eff) * (1 + 2 / n_eff) * (1 / m_post))  # Guideline 14 uses n' in (1 + 2/n')
     return float(abs(t * 1.26 * (cv / 100.0) * root / savings_frac))

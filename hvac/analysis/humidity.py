@@ -33,14 +33,18 @@ from scipy import optimize as spo
 from scipy import stats as sps
 
 from hvac import config
-from hvac.analysis.frames import as_utc_ts, state_on_grid
+from hvac.analysis.frames import as_utc_ts, load_gaps, state_on_grid
 from hvac.analysis.stats import AnalysisResult, cv_rmse, grade, nmbe
 from hvac.weather.psychro import (
+    _A,
+    _B,
+    _C,
+    _D,
+    _EPS,
     STANDARD_PRESSURE_HPA,
     dew_point_f,
     humidity_ratio,
     pressure_for_elevation,
-    sat_vapor_pressure_pa,
 )
 
 AIR_EXCHANGE = "air_exchange"
@@ -78,15 +82,27 @@ def moisture_gkg(temp_f, rh_pct, pressure_hpa=None, fallback_pressure_hpa: float
 
 
 def dew_point_of_moisture(w_gkg: float, pressure_hpa: float = STANDARD_PRESSURE_HPA) -> float:
-    """Dew point (F) of air holding ``w_gkg`` g/kg at ``pressure_hpa``: the temperature at which that is 100% RH."""
-    w = float(w_gkg) / 1000.0
-    p = float(pressure_hpa) if pressure_hpa is not None and np.isfinite(pressure_hpa) else STANDARD_PRESSURE_HPA
-    vapour_pa = 100.0 * p * w / (0.62198 + w)
-    lo, hi = -80.0, 120.0
-    for _ in range(50):
-        mid = (lo + hi) / 2
-        lo, hi = (mid, hi) if float(sat_vapor_pressure_pa(mid)) < vapour_pa else (lo, mid)
-    return (lo + hi) / 2
+    """Dew point (F) of air holding ``w_gkg`` g/kg at ``pressure_hpa``: exact Buck (1981) quadratic inverse.
+    Returns NaN when ``w_gkg <= 0`` or non-finite."""
+    try:
+        w = float(w_gkg) / 1000.0
+    except (TypeError, ValueError):
+        return float("nan")
+    if not (math.isfinite(w) and w > 0.0):
+        return float("nan")
+    p = float(pressure_hpa) if pressure_hpa is not None and np.isfinite(pressure_hpa) and float(pressure_hpa) > 0.0 else STANDARD_PRESSURE_HPA
+    e_hpa = p * w / (_EPS + w)
+    if not (math.isfinite(e_hpa) and e_hpa > 0.0):
+        return float("nan")
+    lnr = math.log(e_hpa / _A)
+    disc = (_B - lnr) ** 2 - 4.0 * lnr * _C / _D
+    if not (math.isfinite(disc) and disc >= 0.0):
+        return float("nan")
+    denom = (_B - lnr) + math.sqrt(disc)
+    if not (math.isfinite(denom) and denom > 0.0):
+        return float("nan")
+    td_c = 2.0 * lnr * _C / denom
+    return float(td_c * 1.8 + 32.0)
 
 
 def _col(df: pd.DataFrame, name: str) -> pd.Series:
@@ -137,24 +153,53 @@ def _iso(index) -> tuple[str | None, str | None]:
     return pd.Timestamp(index[0]).date().isoformat(), pd.Timestamp(index[-1]).date().isoformat()
 
 
-def _hac_cov(J: np.ndarray, resid: np.ndarray, dof: int, maxlags: int = 3) -> np.ndarray:
-    """Newey-West HAC sandwich covariance ``(J'J)^-1 (J' Omega J) (J'J)^-1`` with Bartlett weights."""
+def _hac_cov(
+    J: np.ndarray,
+    resid: np.ndarray,
+    dof: int,
+    maxlags: int = 3,
+    *,
+    dates=None,
+    active: np.ndarray | None = None,
+) -> np.ndarray:
+    """Newey-West HAC sandwich covariance ``(J'J)^-1 (J' Omega J) (J'J)^-1`` with Bartlett weights.
+    Respects calendar date gaps when ``dates`` is given, and excludes bound-active parameters
+    (``active[j] == False``) from ``(J'J)^-1`` so active bounds do not distort free-parameter SEs."""
     n, p = J.shape
-    bread = np.linalg.pinv(J.T @ J)
+    act = np.ones(p, dtype=bool) if active is None else np.asarray(active, dtype=bool)
+    if not act.any():
+        return np.zeros((p, p), dtype="float64")
+    Ja = J[:, act]
+    pa = int(Ja.shape[1])
+    bread = np.linalg.pinv(Ja.T @ Ja)
     s2 = float(np.sum(resid ** 2)) / max(dof, 1)
-    if n <= p:
-        return s2 * bread
-    scores = J * resid[:, None]
-    meat = scores.T @ scores
-    L_max = min(int(maxlags), n - 1)
-    for lag in range(1, L_max + 1):
-        w = 1.0 - lag / (L_max + 1.0)
-        gamma = scores[lag:].T @ scores[:-lag]
-        meat = meat + w * (gamma + gamma.T)
-    cov = (float(n) / max(dof, 1)) * (bread @ meat @ bread)
-    cov = 0.5 * (cov + cov.T)
-    if not np.isfinite(cov).all() or float(np.min(np.diag(cov))) < 0.0:
-        return s2 * bread
+    if n <= pa:
+        cov_a = s2 * bread
+    else:
+        scores = Ja * resid[:, None]
+        meat = scores.T @ scores
+        L_max = min(int(maxlags), n - 1)
+        if dates is not None:
+            day_num = pd.DatetimeIndex(pd.to_datetime(dates)).normalize().asi8 // (86400 * 10**9)
+            for k in range(1, min(L_max, n - 1) + 1):
+                gaps = day_num[k:] - day_num[:-k]
+                ok = (gaps >= 1) & (gaps <= L_max)
+                if ok.any():
+                    w = 1.0 - gaps[ok] / (L_max + 1.0)
+                    gamma = (scores[k:][ok] * w[:, None]).T @ scores[:-k][ok]
+                    meat = meat + (gamma + gamma.T)
+        else:
+            for lag in range(1, L_max + 1):
+                w = 1.0 - lag / (L_max + 1.0)
+                gamma = scores[lag:].T @ scores[:-lag]
+                meat = meat + w * (gamma + gamma.T)
+        cov_a = (float(n) / max(dof, 1)) * (bread @ meat @ bread)
+        cov_a = 0.5 * (cov_a + cov_a.T)
+        if not np.isfinite(cov_a).all() or float(np.min(np.diag(cov_a))) < 0.0:
+            cov_a = s2 * bread
+    cov = np.zeros((p, p), dtype="float64")
+    idx = np.nonzero(act)[0]
+    cov[np.ix_(idx, idx)] = cov_a
     return cov
 
 
@@ -178,6 +223,16 @@ def air_exchange_index(
     need = f"the air-exchange index needs at least {MIN_DAYS} heating days colder than {OUT_MEAN_MAX_F:.0f} F with a clear indoor-outdoor moisture difference"
     if len(days) == 0 or "season" not in days.columns:
         return AnalysisResult.refuse(kind, f"no daily summaries yet; {need}")
+    # Compute 3-day rolling driving regressors (wind^2, dT) BEFORE filtering out >= 45 F days so
+    # warm days preceding a cold snap still inform hygroscopic moisture buffering.
+    all_sorted = days.sort_index()
+    all_dt_idx = pd.DatetimeIndex(pd.to_datetime(all_sorted.index))
+    all_wind = _col(all_sorted, "wind_mean").to_numpy(dtype="float64")
+    all_dt_raw = _col(all_sorted, "dT").to_numpy(dtype="float64")
+    all_dt_pos = np.where(np.isfinite(all_dt_raw), np.maximum(all_dt_raw, 0.0), np.nan)
+    all_roll = pd.DataFrame({"u2": all_wind ** 2, "dt": all_dt_pos}, index=all_dt_idx).rolling("3D", min_periods=1).mean()
+    all_roll = all_roll[~all_roll.index.duplicated(keep="last")]
+
     keep = (days["season"] == "heating") & (days["excluded_reason"].isna() if "excluded_reason" in days.columns else True)
     df = days[keep & (_col(days, "out_mean") < OUT_MEAN_MAX_F)].sort_index()
     n_cold = len(df)
@@ -210,13 +265,10 @@ def air_exchange_index(
             f"only {n} of {n_cold} cold heating days have the humidity and wind readings the index needs{detail}; {need}",
             n=n,
         )
-    # Apply 3-day rolling lag to driving regressors (wind^2, dT) for hygroscopic moisture buffering,
-    # while fitting unsmoothed daily dW with Newey-West HAC (lags=3) covariance so SE and CV(RMSE) stay honest.
+    # Use pre-filtered 3-day rolling driving regressors for hygroscopic moisture buffering,
+    # while fitting unsmoothed daily dW with gap-aware Newey-West HAC (lags=3) covariance.
     dt_idx = pd.DatetimeIndex(pd.to_datetime(df.index))
-    roll_df = pd.DataFrame(
-        {"u2": (wind.to_numpy() ** 2), "dt": dt.to_numpy()},
-        index=dt_idx,
-    ).rolling("3D", min_periods=1).mean()
+    roll_df = all_roll.reindex(dt_idx)
     y_dw = dw.to_numpy(dtype="float64")
     u2 = roll_df["u2"].to_numpy(dtype="float64")
     dt_arr = roll_df["dt"].to_numpy(dtype="float64")
@@ -256,12 +308,16 @@ def air_exchange_index(
     yhat_kg = yhat_gkg / 1000.0
     cv, bias = cv_rmse(y_kg, yhat_kg, 3), nmbe(y_kg, yhat_kg, 3)
 
-    dof = max(n - 3, 1)
+    active = params > 1e-12
+    dof = max(n - max(int(active.sum()), 1), 1)
     resid_gkg = yhat_gkg - y_gkg
-    cov = _hac_cov(lsq.jac, resid_gkg, dof, maxlags=3)
+    cov = _hac_cov(lsq.jac, resid_gkg, dof, maxlags=3, dates=df.index, active=active)
     param_se = np.sqrt(np.maximum(np.diag(cov), 0.0))
     t = float(sps.t.ppf(0.5 + CI_LEVEL / 2, dof))
-    intervals = {nm: (float(params[i] - t * param_se[i]), float(params[i] + t * param_se[i])) for i, nm in enumerate(names)}
+    intervals = {
+        nm: (max(0.0, float(params[i] - t * param_se[i])), float(params[i] + t * param_se[i]))
+        for i, nm in enumerate(names)
+    }
     grad_raw = x0 / (2.0 * raw)
     raw_se = float(math.sqrt(max(float(grad_raw @ cov @ grad_raw), 0.0)))
 
@@ -274,7 +330,7 @@ def air_exchange_index(
         rel = None
         interval_note = "the reference window's uncertainty was not saved with it, so no interval can be given for the index"
     if rel is not None and math.isfinite(rel):
-        intervals["index"] = (index * (1 - t * rel), index * (1 + t * rel))
+        intervals["index"] = (max(0.0, index * (1 - t * rel)), index * (1 + t * rel))
     first, last = _iso(df.index)
     sst = float(np.sum((y_kg - y_kg.mean()) ** 2))
     r2 = 1.0 - float(np.sum((y_kg - yhat_kg) ** 2)) / sst if sst > 0 else float("nan")
@@ -293,13 +349,13 @@ def air_exchange_index(
 
 
 # ---------------------------------------------------------------------------------- summer
-def _cooling_hours(samples: pd.DataFrame, dates: pd.DatetimeIndex, tz: str) -> tuple[float, float]:
+def _cooling_hours(samples: pd.DataFrame, dates: pd.DatetimeIndex, tz: str, gaps: pd.DataFrame | None = None) -> tuple[float, float]:
     """(cooling runtime hours, those with indoor RH above 60 percent) on the local ``dates`` only."""
     if len(samples) == 0:
         return 0.0, 0.0
     known = samples.attrs.get("known_until")
     end = max(samples.index[-1], as_utc_ts(known)) if known is not None else samples.index[-1]
-    grid = state_on_grid(samples, "1h", samples.index[0], end + pd.Timedelta(hours=1), known_until=known)
+    grid = state_on_grid(samples, "1h", samples.index[0], end + pd.Timedelta(hours=1), gaps=gaps, known_until=known)
     local = grid.index.tz_convert(tz).tz_localize(None).normalize()
     run = grid["run_frac"].where(grid["mode_name"] == "cool", 0.0).fillna(0.0)[local.isin(dates)]
     rh = pd.to_numeric(grid["indoor_rh"], errors="coerce")[local.isin(dates)]
@@ -313,6 +369,7 @@ def summer_moisture(
     weather_1h: pd.DataFrame | None = None,
     tz: str = DEFAULT_TZ,
     fallback_pressure_hpa: float = STANDARD_PRESSURE_HPA,
+    gaps: pd.DataFrame | None = None,
 ) -> AnalysisResult:
     """Summer moisture picture (kind ``moisture_summer``): indoor vs outdoor humidity ratio on cooling
     days and the fraction of cooling runtime hours with indoor RH above 60 percent. ``weather_1h``
@@ -330,7 +387,7 @@ def summer_moisture(
     w = _daily_w(df, _outdoor_daily(weather_1h, tz, fallback_pressure_hpa), fallback_pressure_hpa)
     w_in, w_out = w["w_in"], w["w_out"]
     both = w_in.notna() & w_out.notna()
-    run_h, wet_h = _cooling_hours(samples, _day_index(df.index), tz)
+    run_h, wet_h = _cooling_hours(samples, _day_index(df.index), tz, gaps=gaps)
     values: dict[str, float | None] = {
         "indoor_w": float(w_in.mean()) if w_in.notna().any() else None,
         "outdoor_w": float(w_out[both].mean()) if both.any() else None,
@@ -348,7 +405,7 @@ def summer_moisture(
 
 
 # ---------------------------------------------------------------------------------- comfort
-def comfort_hours(samples: pd.DataFrame, start, end) -> dict:
+def comfort_hours(samples: pd.DataFrame, start, end, gaps: pd.DataFrame | None = None) -> dict:
     """Indoor humidity comfort over [start, end): ``mould_risk_h`` (hours with RH above 60),
     ``dry_h`` (hours below 25) and ``indoor_dew_point_mean`` (F). Only time the thermostat's state is
     known counts (gaps, time before the first sample and after the last report are left out); the dew
@@ -356,7 +413,8 @@ def comfort_hours(samples: pd.DataFrame, start, end) -> dict:
     out = {"mould_risk_h": 0.0, "dry_h": 0.0, "indoor_dew_point_mean": None, "known_h": 0.0}
     if len(samples) == 0:
         return out
-    grid = state_on_grid(samples, "1h", start, end)
+    known = samples.attrs.get("known_until")
+    grid = state_on_grid(samples, "1h", start, end, gaps=gaps, known_until=known)
     cov = grid["coverage"].fillna(0.0)
     rh = pd.to_numeric(grid["indoor_rh"], errors="coerce")
     temp = pd.to_numeric(grid["indoor_temp"], errors="coerce")
@@ -443,4 +501,12 @@ def run_air_exchange(inp) -> AnalysisResult:
 
 def run_moisture_summer(inp) -> AnalysisResult:
     p0 = _site_pressure_hpa(inp.settings, inp.conn)
-    return summer_moisture(inp.days, inp.samples, inp.weather_1h, tz=inp.settings.get("tz") or DEFAULT_TZ, fallback_pressure_hpa=p0)
+    gaps = (
+        load_gaps(inp.conn, inp.start, inp.end)
+        if getattr(inp, "conn", None) is not None and getattr(inp, "start", None) is not None and getattr(inp, "end", None) is not None
+        else None
+    )
+    return summer_moisture(
+        inp.days, inp.samples, inp.weather_1h,
+        tz=inp.settings.get("tz") or DEFAULT_TZ, fallback_pressure_hpa=p0, gaps=gaps,
+    )

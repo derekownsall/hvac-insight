@@ -66,7 +66,8 @@ def test_hills_take_away_sky_light_as_well_as_the_beam():
         high = sun.add_sun_columns(row, LAT, LON, 60, horizon=HILLS30)
         assert 25 < high["sun_elevation"].iloc[0] < 35
         sun_up = high["sun_elevation"].iloc[0] > 30
-        want = view * (iso + hor) + ground + (circ + beam if sun_up else 0)
+        # 30° terrain blocks the 0° Perez horizon-brightening band (`hor`) completely.
+        want = view * iso + ground + (circ + beam if sun_up else 0)
         assert high["wall_s"].iloc[0] == pytest.approx(want[0])
         assert high["wall_s"].iloc[0] < flat
 

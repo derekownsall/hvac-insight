@@ -34,6 +34,7 @@ def _find_browser() -> str | None:
         shutil.which("msedge"),
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        shutil.which("google-chrome"),
         shutil.which("chrome"),
         shutil.which("chromium"),
     ]
@@ -187,16 +188,64 @@ def test_mobile_and_desktop_browser_ux_and_csp(tmp_path):
                         if route != "/report":
                             assert val.get("dockMinH", 0) >= 43.5, f"Bottom dock < 44px on {route}: {val}"
                         if route in ("/bills", "/settings"):
-                            assert val.get("hasToggle") is False, f"Inert Plain/Tech toggle still visible on {route}"
+                            assert val.get("hasToggle") is True, f"Plain/Tech toggle missing on {route}"
                         if route == "/":
                             assert val.get("hasToggle") is True, "Plain/Tech toggle missing on Now"
 
-                    # Desktop viewport (1280x900)
+                    # Desktop viewport (1280x900) + theme cycle check (auto -> dark -> light)
                     await cdp("Emulation.setDeviceMetricsOverride", {
                         "width": 1280, "height": 900, "deviceScaleFactor": 1, "mobile": False,
                     })
                     await cdp("Page.navigate", {"url": f"http://127.0.0.1:{app_port}/"})
                     await asyncio.sleep(0.7)
+                    theme_res = await cdp("Runtime.evaluate", {
+                        "expression": """(() => {
+                            const btn = document.getElementById('theme-btn');
+                            if (!btn) return { ok: false, reason: 'missing #theme-btn' };
+                            localStorage.removeItem('hvac_theme');
+                            if (window.HVACCore && window.HVACCore.setTheme) window.HVACCore.setTheme('auto');
+                            const m0 = btn.dataset.themeMode || '';
+                            btn.click();
+                            const m1 = btn.dataset.themeMode || '';
+                            const t1 = document.documentElement.dataset.theme || '';
+                            btn.click();
+                            const m2 = btn.dataset.themeMode || '';
+                            const t2 = document.documentElement.dataset.theme || '';
+                            btn.click();
+                            const m3 = btn.dataset.themeMode || '';
+                            const t3 = document.documentElement.dataset.theme || '';
+                            return { ok: true, seq: [m0, m1, m2, m3], domThemes: [t1, t2, t3] };
+                        })()""",
+                        "returnByValue": True,
+                    })
+                    tval = (theme_res.get("result") or {}).get("value") or {}
+                    assert tval.get("ok") is True, f"Theme button check failed: {tval}"
+                    assert tval.get("seq") == ["auto", "dark", "light", "auto"], f"Unexpected theme cycle: {tval}"
+                    assert tval.get("domThemes") == ["dark", "light", ""], f"Unexpected documentElement theme attrs: {tval}"
+
+                    # 11" Wall / Kiosk Mode (/?wall=1 at 1194x834)
+                    await cdp("Emulation.setDeviceMetricsOverride", {
+                        "width": 1194, "height": 834, "deviceScaleFactor": 1, "mobile": False,
+                    })
+                    await cdp("Page.navigate", {"url": f"http://127.0.0.1:{app_port}/?wall=1"})
+                    await asyncio.sleep(0.8)
+                    wall_res = await cdp("Runtime.evaluate", {
+                        "expression": """(() => {
+                            const bar = document.getElementById('wall-bar');
+                            const cs = bar ? getComputedStyle(bar) : null;
+                            const rect = bar ? bar.getBoundingClientRect() : null;
+                            return {
+                                wallMode: document.body.classList.contains('wall-mode'),
+                                wallBarVisible: !!bar && !bar.hidden && !!cs && cs.display !== 'none' && cs.visibility !== 'hidden' && !!rect && rect.height > 0,
+                                overflow: document.documentElement.scrollWidth - window.innerWidth,
+                            };
+                        })()""",
+                        "returnByValue": True,
+                    })
+                    wval = (wall_res.get("result") or {}).get("value") or {}
+                    assert wval.get("wallMode") is True, f"body.wall-mode not active on /?wall=1: {wval}"
+                    assert wval.get("wallBarVisible") is True, f"#wall-bar not visible on /?wall=1: {wval}"
+                    assert wval.get("overflow", 99) <= 2, f"Horizontal overflow on /?wall=1: {wval}"
 
             assert not errors, "Browser console / CSP errors:\n" + "\n".join(errors)
 
@@ -208,3 +257,4 @@ def test_mobile_and_desktop_browser_ux_and_csp(tmp_path):
         except Exception:
             proc.kill()
         srv.should_exit = True
+        t.join(timeout=5)

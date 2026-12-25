@@ -318,18 +318,26 @@ def _fit_line(kind: str, result: AnalysisResult | None, days: pd.DataFrame) -> d
     terms = result.details.get("terms") or []
     mean = lambda c: float(_col(df, c).mean())  # noqa: E731
     if "wind" in terms and v.get("wind_coef") is not None:
-        ys = ys + v["wind_coef"] * (mean("wind_mean") - float(result.details.get("wind_ref", 0.0))) * dd / 24.0
+        m_wind = mean("wind_mean")
+        if math.isfinite(m_wind):
+            ys = ys + v["wind_coef"] * (m_wind - float(result.details.get("wind_ref", 0.0))) * dd / 24.0
     if "sun" in terms and v.get("sun_coef") is not None:
         sun_col = str(result.details.get("sun_col") or "sun_kwh")
         sun_ref = float(result.details.get("sun_ref", 0.0))
-        ys = ys + v["sun_coef"] * (mean(sun_col) - sun_ref)
+        m_sun = mean(sun_col)
+        if math.isfinite(m_sun):
+            ys = ys + v["sun_coef"] * (m_sun - sun_ref)
     if "snow" in terms and v.get("snow_coef") is not None:
         snow = _col(df, "snow_depth_mean").dropna()
         ys = ys + v["snow_coef"] * (float((snow > _SNOW_DEPTH_M).mean()) if len(snow) else 0.0)
     if "setpoint" in terms and v.get("setpoint_coef") is not None:
-        ys = ys + v["setpoint_coef"] * (mean("setpoint_mean") - float(result.details.get("setpoint_ref", 0.0)))
-    if "humidity" in terms and v.get("humidity_coef") is not None and math.isfinite(mean("out_w")):
-        ys = ys + v["humidity_coef"] * (mean("out_w") - float(result.details.get("humidity_ref", 0.0)))
+        m_sp = mean("setpoint_mean")
+        if math.isfinite(m_sp):
+            ys = ys + v["setpoint_coef"] * (m_sp - float(result.details.get("setpoint_ref", 0.0)))
+    if "humidity" in terms and v.get("humidity_coef") is not None:
+        m_w = mean("out_w")
+        if math.isfinite(m_w):
+            ys = ys + v["humidity_coef"] * (m_w - float(result.details.get("humidity_ref", 0.0)))
     points = [[round(float(x), 1), round(float(y), 1)] for x, y in zip(xs, ys) if math.isfinite(y)]
     return {"kind": kind, "season": season, "label": title(kind), "points": points}
 

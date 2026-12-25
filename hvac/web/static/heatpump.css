@@ -5,7 +5,16 @@
 .hp-table, .hp-picker { border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .hp-table th[scope="row"], .hp-left { text-align: left; white-space: normal; }
 .hp-table td.hp-meaning { text-align: left; white-space: normal; max-width: 52ch; color: var(--ink-2, var(--muted, #5B6878)); }
-.hp-table td.num, .hp-picker td.num { text-align: right; white-space: nowrap; }
+.hp-table td.tnum, .hp-picker td.tnum,
+.hp-table td.num, .hp-picker td.num {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
 .hp-table thead th, .hp-picker thead th { text-align: left; font-weight: 600; }
 .hp-form label { display: block; margin-bottom: .3rem; }
 .hp-row { display: flex; gap: .5rem; flex-wrap: wrap; }
@@ -21,5 +30,5 @@
   .hp-table, .hp-table tbody, .hp-table tr, .hp-table th, .hp-table td { display: block; }
   .hp-table thead { display: none; }
   .hp-table tr { padding: .4rem 0; border-bottom: 1px solid var(--rule, var(--line, #CBD3DC)); }
-  .hp-table td, .hp-table th[scope="row"] { border: 0; padding: .1rem 0; text-align: left; }
+  .hp-table td, .hp-table th[scope="row"], .hp-table td.tnum, .hp-table td.num { border: 0; padding: .15rem 0; text-align: left; }
 }

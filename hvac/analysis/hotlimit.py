@@ -31,7 +31,7 @@ from hvac import config
 from hvac.analysis import coldlimit, rc_model, towt
 from hvac.analysis.frames import as_utc_ts
 from hvac.analysis.humidity import moisture_gkg
-from hvac.analysis.stats import AnalysisResult
+from hvac.analysis.stats import AnalysisResult, bootstrap_interval
 from hvac.analysis.direction import AUTO, MARKS, effective_mode_name
 
 EMPIRICAL = "hot_limit_emp"
@@ -153,7 +153,8 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
         return AnalysisResult.refuse(
             EMPIRICAL, f"{n} daytime cooling hours above {bp:.0f} °F at the usual setting so far (hours set higher, and catching up, do not count), "
                        f"{hot} of them above {HOT_F:.0f} °F; need " + " and ".join(needs), n=n)
-    q_fit = q[(q["run_frac"] > coldlimit.QUANTILE_MIN_DUTY) | (q["temp"] > bp + coldlimit.QUANTILE_COLD_OFFSET_F)]
+    # Filter strictly on predictor temperature above balance point (no dependent-variable run_frac truncation bias)
+    q_fit = q[q["temp"] > bp + coldlimit.QUANTILE_TEMP_MARGIN_F]
     if len(q_fit) < 20:
         q_fit = q
     temp, run = q_fit["temp"].to_numpy(), q_fit["run_frac"].to_numpy()
@@ -176,7 +177,10 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
             draws.append(got[0])
     intervals: dict[str, tuple[float, float]] = {}
     if len(draws) >= 0.8 * n_boot:
-        lo, hi = np.percentile(draws, coldlimit.INTERVAL)
+        if len(rows_by_block) >= 2:
+            lo, hi = bootstrap_interval(draws, cont_limit, len(rows_by_block), level=0.95, robust=True)
+        else:
+            lo, hi = np.percentile(draws, coldlimit.INTERVAL)
         intervals["continuous_run_f"] = (float(lo), float(hi))
 
     ch_flags_all = coldlimit._cannot_hold_flags(hours, mode="cool")
@@ -204,7 +208,10 @@ def empirical(hours: pd.DataFrame, balance_point: float | None = None, tz: str =
             if got[0] is not None:
                 ch_draws.append(got[0])
         if len(ch_draws) >= 0.5 * n_boot:
-            lo, hi = np.percentile(ch_draws, coldlimit.INTERVAL)
+            if len(ch_rows) >= 2:
+                lo, hi = bootstrap_interval(ch_draws, ch_limit, len(ch_rows), level=0.95, robust=True)
+            else:
+                lo, hi = np.percentile(ch_draws, coldlimit.INTERVAL)
             intervals["cannot_hold_f"] = (float(lo), float(hi))
             intervals["limit_f"] = (float(lo), float(hi))
     else:
@@ -291,13 +298,13 @@ def sunny_afternoon(hours: pd.DataFrame, tz: str = DEFAULT_TZ) -> tuple[np.ndarr
     return bright.mean().to_numpy(dtype="float64"), float(wet.mean()) if len(wet) else float("nan")
 
 
-def _limit_from(theta: np.ndarray, setpoint: float, sun: np.ndarray, excess: float = 0.0) -> np.ndarray:
+def _limit_from(theta: np.ndarray, setpoint: float, sun: np.ndarray, excess: float = 0.0, wind: float = 0.0) -> np.ndarray:
     """Outdoor temperature where heat getting in equals heat removed, for one parameter vector or a matrix of them
     (rows); NaN where that never happens as it gets hotter, or where the fit would remove no heat there.
-    ``excess``: outdoor moisture above the fit's reference (g/kg)."""
+    ``excess``: outdoor moisture above the fit's reference (g/kg); ``wind``: wind speed (mph)."""
     th = np.atleast_2d(theta)
     P = rc_model.P
-    k = th[:, P["k_ua"]]
+    k = th[:, P["k_ua"]] + th[:, P["k_inf"]] * float(wind)
     gain = th[:, P["g_day"]] + th[:, [P[n] for n in rc_model.SUN_PARAMS]] @ np.asarray(sun, dtype="float64")
     denom = k + th[:, P["q1"]]
     q0 = th[:, P["q0"]] + th[:, P["q_w"]] * excess
@@ -308,20 +315,20 @@ def _limit_from(theta: np.ndarray, setpoint: float, sun: np.ndarray, excess: flo
 
 
 def physical(fit: rc_model.RCFit, setpoint: float, sun: np.ndarray, n_draws: int = coldlimit.N_DRAWS, seed: int = 0,
-             out_w: float | None = None) -> AnalysisResult:
-    """Hot limit from the fitted cooling model at ``setpoint`` with ``sun`` on the house and outdoor moisture ``out_w``
-    (g/kg; None: the fit's typical moisture) (kind ``hot_limit_phys``)."""
+             out_w: float | None = None, wind: float = 0.0) -> AnalysisResult:
+    """Hot limit from the fitted cooling model at ``setpoint`` with ``sun`` on the house, wind ``wind`` mph, and
+    outdoor moisture ``out_w`` (g/kg; None: the fit's typical moisture) (kind ``hot_limit_phys``)."""
     theta = fit.theta()
     none = np.zeros(5)
     excess = float(rc_model._excess(out_w, fit.w_ref))
-    base = float(_limit_from(theta, setpoint, sun, excess)[0])
-    dull = float(_limit_from(theta, setpoint, none, excess)[0])
+    base = float(_limit_from(theta, setpoint, sun, excess, wind)[0])
+    dull = float(_limit_from(theta, setpoint, none, excess, wind)[0])
     if not math.isfinite(base):
         return AnalysisResult.refuse(PHYSICAL, "the fitted cooling never falls behind the heat getting in as it gets hotter, so the model gives no limit")
     sample = coldlimit._sample_theta(fit, n_draws, seed)
     intervals: dict[str, tuple[float, float]] = {}
     for key, s, centre in (("limit_f", sun, base), ("limit_nosun_f", none, dull)):
-        d = _limit_from(sample, setpoint, s, excess)
+        d = _limit_from(sample, setpoint, s, excess, wind)
         d = d[np.isfinite(d)]
         if len(d) >= 0.8 * n_draws and math.isfinite(centre):
             lo, hi = np.percentile(d, coldlimit.INTERVAL)
@@ -331,7 +338,7 @@ def physical(fit: rc_model.RCFit, setpoint: float, sun: np.ndarray, n_draws: int
         grade=coldlimit._grade_by_width(*intervals["limit_f"]) if "limit_f" in intervals else "insufficient",
         values={"limit_f": base, "limit_nosun_f": dull if math.isfinite(dull) else None, "setpoint_f": float(setpoint)},
         intervals=intervals,
-        details={"structure": fit.structure, "draws": n_draws, "note": _NOTE_PHYS},
+        details={"structure": fit.structure, "draws": n_draws, "wind_mph": float(wind), "note": _NOTE_PHYS},
     )
 
 
@@ -456,8 +463,14 @@ def build_forecast(conn, now, tz: str = DEFAULT_TZ, hours: pd.DataFrame | None =
     ti = float(row["indoor_temp"]) - fit.params["c_off"]
     x0 = coldlimit._initial_rc_state(conn, fit, now, tz, "cool", ti)
     frame = forecast(fit, model, fh, x0, schedule, start=now, tz=tz)
-    ceil_t = max(ti, float(fh["temp"].max())) + 1.5
-    if (frame["sim_indoor_f"] > ceil_t).any():
+    sim_ti = frame["sim_indoor_f"] - fit.params["c_off"]
+    a_sun = np.array([fit.params[n] for n in rc_model.SUN_PARAMS], dtype="float64")
+    sun_arr = fh[list(_SUN)].to_numpy(dtype="float64")
+    max_solar = float(np.nanmax(sun_arr @ a_sun)) if len(sun_arr) else 0.0
+    max_gain = max(float(fit.params[n]) for n in rc_model.GAIN_PARAMS)
+    sol_air_excess = max(0.0, (max_solar + max_gain) / max(float(fit.params["k_ua"]), 1e-4))
+    ceil_t = max(ti, float(fh["temp"].max()) + min(sol_air_excess, 40.0)) + 1.5
+    if not np.isfinite(sim_ti).all() or (sim_ti > ceil_t).any():
         return None, "the cooling thermal model forecast failed a physical sanity check"
     return frame, None
 
@@ -485,17 +498,18 @@ def keep_up_outlook(conn, now, tz: str = DEFAULT_TZ) -> dict | None:
 
 
 def outlook_cached(conn, now, tz: str = DEFAULT_TZ) -> dict | None:
-    """``keep_up_outlook``, computed at most once per clock hour."""
+    """``keep_up_outlook``, cached per clock hour and invalidated immediately if setpoint/mode or forecast changes."""
     now = as_utc_ts(now)
     key, hour = "hot_outlook", int(now.timestamp()) // 3600
+    sig = coldlimit._outlook_signature(conn, now, "cool_sp")
     try:
         cached = json.loads(config.get_setting(conn, key) or "null")
     except ValueError:
         cached = None
-    if isinstance(cached, dict) and cached.get("hour") == hour:
+    if isinstance(cached, dict) and cached.get("hour") == hour and cached.get("sig") == sig:
         return cached.get("outlook")
     outlook = keep_up_outlook(conn, now, tz)
-    config.set_setting(conn, key, json.dumps({"hour": hour, "outlook": outlook}))
+    config.set_setting(conn, key, json.dumps({"hour": hour, "sig": sig, "outlook": outlook}))
     return outlook
 
 
@@ -521,10 +535,17 @@ def run_physical(inp) -> AnalysisResult:
     sp = comfort_setpoint(inp.hours)
     if sp is None:
         return AnalysisResult.refuse(PHYSICAL, "no cooling setpoint has been recorded in the window")
-    afternoon = sunny_afternoon(inp.hours, inp.settings.get("tz") or DEFAULT_TZ)
+    tz_s = inp.settings.get("tz") or DEFAULT_TZ
+    afternoon = sunny_afternoon(inp.hours, tz_s)
     if afternoon is None:
         return AnalysisResult.refuse(PHYSICAL, "not enough afternoon weather is stored to know how much sun the house gets")
-    return physical(fit, sp, afternoon[0], out_w=afternoon[1])
+    wind_aft = 0.0
+    if "wind" in inp.hours.columns and len(inp.hours):
+        local = pd.DatetimeIndex(inp.hours.index).tz_convert(tz_s)
+        w_vals = pd.to_numeric(inp.hours.loc[(local.hour >= 12) & (local.hour < 18), "wind"], errors="coerce").dropna()
+        if len(w_vals):
+            wind_aft = float(w_vals.mean())
+    return physical(fit, sp, afternoon[0], out_w=afternoon[1], wind=wind_aft)
 
 
 # ---------------------------------------------------------------------------------- today or tomorrow

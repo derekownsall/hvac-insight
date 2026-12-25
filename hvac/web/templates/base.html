@@ -5,7 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#F2F5F9" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#06090F" media="(prefers-color-scheme: dark)">
-<meta name="apple-mobile-web-app-title" content="Heat pump">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="HVAC Insight">
 <link rel="manifest" href="/static/manifest.json">
 <link rel="icon" href="/static/icon-192.png">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
@@ -13,18 +16,23 @@
 <title>{{ title }} - HVAC Insight</title>
 <link rel="stylesheet" href="/static/app.css">
 {% block head %}{% endblock %}
-<script src="/static/rail.js"></script>
-<script src="/static/echarts.min.js" defer></script>
-<script src="/static/theme.js" defer></script>
+<script defer src="/static/core.js"></script>
+<script defer src="/static/rail.js"></script>
+<script defer src="/static/echarts.min.js"></script>
+<script defer src="/static/theme.js"></script>
 </head>
-<body data-page="{{ page }}" data-tz="{{ tz }}">
+<body data-page="{{ page }}" data-tz="{{ tz }}"{% if page in ('settings','setup','bills','log','health','systems','heatpump','rooms','house') %} class="no-mobile-rail"{% endif %}>
 <a class="skip" href="#main">Skip to the page</a>
 <header class="top">
   <a class="brand" href="/">HVAC Insight</a>
   <a id="nav-status" class="status-pill" href="/health" aria-label="Connection status" hidden><i class="dot" aria-hidden="true"></i><span id="nav-status-text"></span></a>
-  <div class="explain-toggle" role="group" aria-label="Explanation detail">
-    <button type="button" data-explain-set="plain" aria-pressed="true">Plain</button>
-    <button type="button" data-explain-set="tech" aria-pressed="false">Technical</button>
+  <div class="top-actions">
+    <div id="explain-toggle" class="explain-toggle" role="group" aria-label="Explanation detail">
+      <button type="button" data-explain-set="plain" aria-pressed="true">Plain</button>
+      <button type="button" data-explain-set="tech" aria-pressed="false">Technical</button>
+    </div>
+    <button type="button" id="theme-btn" class="icon-btn" aria-label="Theme: Auto" title="Switch theme (Auto / Light / Dark)">Auto</button>
+    <button type="button" id="wall-btn" class="icon-btn" aria-pressed="false" title="Kitchen / Wall Tablet Kiosk Mode">Wall</button>
   </div>
   <nav aria-label="Sections">{% for g in nav %}<a href="{{ g.pages[0][0] }}"{% if g.active and g.pages|length == 1 %} aria-current="page"{% elif g.active %} aria-current="true"{% endif %}{% if g.active %} class="active"{% endif %}>{% if g.label == "Now" %}<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg>{% elif g.label == "History" %}<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>{% elif g.label == "House" %}<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1v-9.5z"/></svg>{% elif g.label == "Equipment" %}<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="10" cy="12" r="4"/><path d="M17 9h2M17 12h2M17 15h2"/></svg>{% else %}<svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.4 1z"/></svg>{% endif %}{{ g.label }}</a>{% endfor %}</nav>
   {% if systems and systems|length > 1 %}<label class="pick">Heat pump <select id="system-pick">{% for s in systems %}<option value="{{ s.id }}"{% if s.id == picked %} selected{% endif %}>{{ s.name }}</option>{% endfor %}</select></label>{% endif %}
@@ -41,6 +49,8 @@
 <noscript><p class="waiting">This page needs JavaScript to draw its numbers.</p></noscript>
 </main>
 </div>
+<div id="hvac-toast" class="toast" role="status" aria-live="polite" hidden></div>
+<dialog id="hvac-confirm" class="confirm-dialog"><form method="dialog"><h3 id="hc-title"></h3><p id="hc-body" class="more"></p><div class="confirm-actions"><button type="button" id="hc-cancel" class="btn">Cancel</button><button type="submit" id="hc-ok" class="btn btn-primary">Confirm</button></div></form></dialog>
 <script src="/static/pick.js" defer></script>
 <script src="/static/app.js" defer></script>
 </body>

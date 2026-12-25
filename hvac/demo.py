@@ -70,16 +70,21 @@ def _analyse(conn, now: pd.Timestamp, changed_on: str) -> None:
         "rc_heat": lambda inp: _known_model(NEW if pd.Timestamp(inp.start) >= changed else OLD),
         "rc_cool": lambda inp: AnalysisResult.refuse("rc_cool", "the example home has no cooling"),
     }
-    real = {kind: engine.ANALYSES[kind] for kind in stand_ins}
-    engine.ANALYSES.update(stand_ins)
+    missing = object()
+    real = {kind: engine.ANALYSES.get(kind, missing) for kind in stand_ins}
     simulated = setbacks.simulated
-    setbacks.simulated = functools.partial(simulated, n_draws=SETBACK_DRAWS)
     try:
+        engine.ANALYSES.update(stand_ins)
+        setbacks.simulated = functools.partial(simulated, n_draws=SETBACK_DRAWS)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             engine.run_nightly(conn, now.to_pydatetime(), rebuild=True)
     finally:
-        engine.ANALYSES.update(real)
+        for kind, orig in real.items():
+            if orig is missing:
+                engine.ANALYSES.pop(kind, None)
+            else:
+                engine.ANALYSES[kind] = orig
         setbacks.simulated = simulated
 
 

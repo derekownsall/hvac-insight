@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 
 from hvac import collector, config
 from hvac.analysis.direction import mark
-from hvac.cloud.parse import Sample, parse_record, same_state
+from hvac.cloud.parse import Sample, is_offline, mac_matches, parse_record, same_state
 from hvac.sources import base
 
 log = logging.getLogger("hvac.sources.csv")
@@ -538,7 +538,11 @@ def _record_gaps(conn: sqlite3.Connection, added: set[int], gap_after_s: int) ->
         for a, b in zip(times, times[1:]):
             if a not in added and b not in added:
                 continue
-            conn.execute("DELETE FROM gap WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ?)", (b, a))
+            conn.execute(
+                "DELETE FROM gap WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ?) "
+                "AND NOT (end_ts IS NULL AND cause = ?)",
+                (b, a, collector.OFFLINE_CAUSE),
+            )
             if b - a > gap_after_s:
                 conn.execute("INSERT INTO gap(start_ts, end_ts, cause) VALUES (?,?,?)", (a, b, "not in the imported file"))
 
@@ -618,7 +622,7 @@ def _store(conn: sqlite3.Connection, rows: list[_Row], replace: bool, result: di
     batched = _Batched(conn)
     pending = 0
     try:
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
         for row, samples in zip(rows, _events(rows, interval)):
             if _near(live, row.ts, LIVE_MARGIN_S):
                 result["overlap"] += 1
@@ -634,7 +638,7 @@ def _store(conn: sqlite3.Connection, rows: list[_Row], replace: bool, result: di
             result["added"] += 1
             if pending >= 500:
                 conn.commit()
-                conn.execute("BEGIN")
+                conn.execute("BEGIN IMMEDIATE")
                 pending = 0
         conn.commit()
     except BaseException:
@@ -690,6 +694,12 @@ def _restore_live(conn: sqlite3.Connection, times: list[int]) -> None:
             if row["source"] == "live":
                 collector.ingest(conn, row["id"], "live", payload, reached, mac)   # adds nothing if nothing changed
             elif row["source"] == "record":   # not through ingest: that would log its configuration again
+                if not isinstance(payload, dict) or not payload or payload.get("heartbeat") is True:
+                    continue
+                if payload.get("macAddress") and mac and not mac_matches(payload["macAddress"], mac):
+                    continue
+                if is_offline("record", payload, mac):
+                    continue
                 sample, before = parse_record(payload, reached), collector._latest_sample(conn, reached)
                 if sample is not None and (before is None or not same_state(sample, before)):
                     with conn:
@@ -718,7 +728,11 @@ def _restore_gaps(conn: sqlite3.Connection, removed: list[int]) -> None:
         for a, b in zip(times, times[1:]):
             if bisect.bisect_right(removed, a) >= bisect.bisect_left(removed, b):
                 continue
-            conn.execute("DELETE FROM gap WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ?)", (b, a))
+            conn.execute(
+                "DELETE FROM gap WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ?) "
+                "AND NOT (end_ts IS NULL AND cause = ?)",
+                (b, a, collector.OFFLINE_CAUSE),
+            )
             if b - a > GAP_AFTER_S:
                 conn.execute("INSERT INTO gap(start_ts, end_ts, cause) VALUES (?,?,?)", (a, b, "not recorded"))
 

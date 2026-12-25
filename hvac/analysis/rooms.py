@@ -10,7 +10,7 @@ from datetime import timedelta
 
 import pandas as pd
 
-from hvac.analysis.frames import _local_tz, as_utc_ts, hourly_frame, load_gaps, load_samples
+from hvac.analysis.frames import _local_tz, as_utc_ts, hourly_frame, load_gaps, load_samples, state_on_grid
 from hvac.analysis.house_temp import hourly
 from hvac.sources import rooms as sensors_store
 from hvac.weather.store import load_weather
@@ -127,8 +127,17 @@ def report(conn: sqlite3.Connection, now: int, readings: sqlite3.Connection | No
         result["waiting"] = [s["name"] for s in inside]
         return result
     weather = load_weather(conn, start, end, "1h")
-    main = hourly_frame(samples, weather, start, end, gaps=load_gaps(readings, start, end),
-                        known_until=samples.attrs.get("known_until"))
+    gaps = load_gaps(readings, start, end)
+    known_until = samples.attrs.get("known_until")
+    main = hourly_frame(samples, weather, start, end, gaps=gaps, known_until=known_until)
+    # Align thermostat indoor_temp / indoor_rh to the same [H, H+1h) hourly-mean basis as house_temp.hourly
+    g5 = state_on_grid(samples, "5min", start, end, gaps=gaps, known_until=known_until)
+    if len(g5):
+        g5_hour = pd.DatetimeIndex(g5.index).floor("1h").as_unit("ns")
+        for col in ("indoor_temp", "indoor_rh"):
+            if col in g5.columns:
+                hm = pd.to_numeric(g5[col], errors="coerce").groupby(g5_hour).mean().reindex(main.index)
+                main[col] = hm.fillna(main[col])
     if "temp" not in main:
         main["temp"] = float("nan")
     mode = str(samples["mode_name"].iloc[-1]) if "mode_name" in samples else ""

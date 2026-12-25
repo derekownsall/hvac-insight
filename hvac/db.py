@@ -1,7 +1,9 @@
 """SQLite connection and schema (spec section 9). Timestamps are UTC Unix seconds."""
 from __future__ import annotations
 
+import os
 import sqlite3
+import threading
 from pathlib import Path
 
 from hvac import config
@@ -26,6 +28,7 @@ CREATE TABLE IF NOT EXISTS raw_event (
 );
 -- created on every open, so databases made before these indexes (and every heat pump's) get them
 CREATE INDEX IF NOT EXISTS idx_raw_event_received ON raw_event(received_at);
+CREATE INDEX IF NOT EXISTS idx_raw_event_live_rec ON raw_event(received_at DESC, id DESC) WHERE source IN ('live', 'record');
 CREATE INDEX IF NOT EXISTS idx_raw_event_device ON raw_event(id) WHERE source IN ('record', 'import');
 
 -- websocket messages that are not thermostat updates: kept, but apart, so nothing counts them as news from it
@@ -33,6 +36,7 @@ CREATE TABLE IF NOT EXISTS unrecognized_message (
     received_at INTEGER NOT NULL,
     payload_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_unrec_rec ON unrecognized_message(received_at);
 
 CREATE TABLE IF NOT EXISTS sample (
     ts INTEGER NOT NULL,
@@ -235,6 +239,7 @@ CREATE INDEX IF NOT EXISTS idx_gap_start ON gap(start_ts);
 CREATE INDEX IF NOT EXISTS idx_gap_open ON gap(cause, start_ts) WHERE end_ts IS NULL;
 CREATE INDEX IF NOT EXISTS idx_model_fit_kind_id ON model_fit(kind, id);
 CREATE INDEX IF NOT EXISTS idx_weather_src_res_ts ON weather(source, resolution, ts);
+CREATE INDEX IF NOT EXISTS idx_weather_src_ts ON weather(source, ts);
 CREATE INDEX IF NOT EXISTS idx_alert_kind_ts ON alert(kind, ts);
 CREATE INDEX IF NOT EXISTS idx_alert_ts_id ON alert(ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_config_change_ts ON config_change(ts);
@@ -249,8 +254,16 @@ _ADDED_SENSOR_COLUMNS = (("zone", "TEXT NOT NULL DEFAULT ''"), ("target_heat", "
 
 
 def migrate(conn: sqlite3.Connection) -> None:
-    """Create all tables if missing. Idempotent."""
-    with conn:
+    """Create all tables and indexes if missing, and enable WAL mode. Idempotent."""
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_raw_event_src_rec_id'"
+        ).fetchone() is not None:
+            conn.execute("DROP INDEX idx_raw_event_src_rec_id")
         for statement in _split(_SCHEMA):
             conn.execute(statement)
         have = {r[1] for r in conn.execute("PRAGMA table_info(room_sensor)")}
@@ -270,6 +283,8 @@ def migrate(conn: sqlite3.Connection) -> None:
             conn.execute(f"INSERT INTO weather_new({cols}) SELECT {cols} FROM weather")
             conn.execute("DROP TABLE weather")
             conn.execute("ALTER TABLE weather_new RENAME TO weather")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_weather_src_res_ts ON weather(source, resolution, ts)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_weather_src_ts ON weather(source, ts)")
         if conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 0:
             conn.execute("INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
         # One-time migration (C1): clear wind/gust/wind_dir from existing station rows so Open-Meteo
@@ -283,36 +298,43 @@ def migrate(conn: sqlite3.Connection) -> None:
                 "INSERT INTO setting(key, value) VALUES ('station_wind_cleared', '1') "
                 "ON CONFLICT(key) DO UPDATE SET value = '1'"
             )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def _split(script: str) -> list[str]:
     return [s.strip() for s in script.split(";") if s.strip()]
 
 
-import os
-_MIGRATED_PATHS: set[tuple[str, int, int, int]] = set()
+_MIGRATED_LOCK = threading.Lock()
+_MIGRATED_PATHS: set[tuple[str, int, int, int, int, int]] = set()
 
 
 def connect(path: Path | None = None) -> sqlite3.Connection:
-    """Open the database (WAL, foreign keys on, Row factory) and migrate it."""
+    """Open the database (WAL via migrate, foreign keys on, Row factory) and migrate it."""
     if path is None:
         path = config.data_dir() / "hvac.sqlite3"
     is_mem = str(path) == ":memory:"
     resolved = ":memory:" if is_mem else str(Path(path).resolve())
     conn = sqlite3.connect(str(path), timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA cache_size=-16000")
+    conn.execute("PRAGMA cache_size=-4000")
     conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA journal_size_limit=67108864")
     conn.execute("PRAGMA foreign_keys=ON")
     if is_mem:
         migrate(conn)
     else:
-        st = os.stat(resolved)
-        key = (resolved, SCHEMA_VERSION, st.st_dev, st.st_ino, st.st_ctime_ns)
-        if key not in _MIGRATED_PATHS or st.st_size < 4096:
-            migrate(conn)
-            st2 = os.stat(resolved)
-            _MIGRATED_PATHS.add((resolved, SCHEMA_VERSION, st2.st_dev, st2.st_ino, st2.st_ctime_ns))
+        with _MIGRATED_LOCK:
+            st = os.stat(resolved)
+            schema_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+            key = (resolved, SCHEMA_VERSION, st.st_dev, st.st_ino, st.st_ctime_ns, schema_ver)
+            if key not in _MIGRATED_PATHS or st.st_size < 4096:
+                migrate(conn)
+                st2 = os.stat(resolved)
+                schema_ver2 = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                _MIGRATED_PATHS.add((resolved, SCHEMA_VERSION, st2.st_dev, st2.st_ino, st2.st_ctime_ns, schema_ver2))
     return conn

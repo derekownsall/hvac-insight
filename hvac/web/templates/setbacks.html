@@ -6,7 +6,7 @@
   <h1 class="ask" id="sb-ask">Does turning the heat down save runtime?</h1>
   <div id="sb-answer" aria-live="polite"><p class="waiting">Loading the setback results…</p></div>
   <ul id="sb-advice" class="tool-list"></ul>
-  <p class="lede">A heating setback is lowering the heating setpoint for a while, for example overnight. This is advice only: the app never changes a setpoint. Dates are in {{ tz }}.</p>
+  <p class="lede">A heating setback is lowering the heating setpoint for a while, for example overnight. Connections read live data automatically; optional Manual Control &amp; Thermal Autopilot (Dry-Run by default) only send commands when you choose. Dates are in {{ tz }}.</p>
 </section>
 <section aria-labelledby="sb-cool-ask" id="sb-cool">
   <h2 class="ask" id="sb-cool-ask">Does raising the cooling setpoint save runtime?</h2>
@@ -29,7 +29,10 @@
   <h2 class="ask" id="sb-table-cool-ask">How much cooling at each outdoor temperature?</h2>
   <div id="sb-table-cool"></div>
   <div class="details">
-    <p>The same two comparisons for the cooling runtime: <b>measured</b> against the cooling baseline model, and <b>simulated</b> with the cooling thermal model, pulling the temperature back down included. Negative percentages mean raising the setpoint used less runtime; ranges are 90% intervals.</p>
+    <div class="explain-pair">
+      <p class="explain-plain"><b>Measured</b> compares days you raised the cooling setpoint against your usual pattern. <b>Simulated</b> models letting the house warm up and cooling it back down using your house's thermal model. Negative numbers mean less cooling runtime.</p>
+      <p class="explain-tech explain-note">Measured cooling setbacks compare cooling-baseline residuals (block-bootstrap 90% CIs). Simulated setbacks propagate the cooling 2R2C model through each event with terminal stored-energy correction converted to runtime via q<sub>cool</sub>(T<sub>out,end</sub>). Latent moisture removal during pull-down is not modeled separately.</p>
+    </div>
     <div id="sb-status-cool"></div>
   </div>
 </section>

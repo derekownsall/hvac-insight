@@ -8,11 +8,11 @@ extension); everything else downloads.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import sqlite3
 import threading
-import time
 import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse
 
 from hvac import config
 from hvac.analysis import engine
-from hvac.web.app import MAX_UPLOAD_BYTES, db_session, get_tz, register_router, time_range, valid_date
+from hvac.web.app import MAX_UPLOAD_BYTES, db_session, get_tz, now_utc, register_router, time_range, valid_date
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -147,11 +147,12 @@ def edit_log(entry_id: int, request: Request, payload: dict = Body(...)):
 
 @router.delete("/api/log/{entry_id}")
 def delete_log(entry_id: int, request: Request):
-    with db_session(request) as conn:
-        _entry(conn, entry_id)
-        with conn:
-            conn.execute("DELETE FROM log_entry WHERE id = ?", (entry_id,))  # attachment rows cascade
-    shutil.rmtree(attachments_dir() / str(entry_id), ignore_errors=True)
+    with _ATTACHMENT_LOCK:
+        with db_session(request) as conn:
+            _entry(conn, entry_id)
+            with conn:
+                conn.execute("DELETE FROM log_entry WHERE id = ?", (entry_id,))  # attachment rows cascade
+        shutil.rmtree(attachments_dir() / str(entry_id), ignore_errors=True)
     return {"deleted": entry_id}
 
 
@@ -186,49 +187,58 @@ def _matches_magic(ext: str, head: bytes) -> bool:
 
 @router.post("/api/log/{entry_id}/attachments", status_code=201)
 def upload_attachment(entry_id: int, request: Request, file: UploadFile):
-    with _ATTACHMENT_LOCK, db_session(request) as conn:
+    # Quick pre-check so invalid entry ids fail fast before streaming up to 25 MB to disk
+    with db_session(request) as conn:
         _entry(conn, entry_id)
-        cnt = int(conn.execute("SELECT COUNT(*) FROM attachment WHERE log_entry_id = ?", (entry_id,)).fetchone()[0])
-        if cnt >= MAX_ATTACHMENTS_PER_ENTRY:
-            raise HTTPException(400, f"this entry already has {MAX_ATTACHMENTS_PER_ENTRY} attachments")
-        total = int(conn.execute("SELECT COALESCE(SUM(size), 0) FROM attachment").fetchone()[0])
-        if total >= MAX_TOTAL_ATTACHMENT_BYTES:
-            raise HTTPException(507, "attachment storage quota reached (500 MB)")
-        display = _safe_name(file.filename)
-        ext = PurePosixPath(display).suffix.lower()
-        ext = ext if ext in ALLOWED_EXTENSIONS else ".bin"
-        folder = attachments_dir() / str(entry_id)
-        folder.mkdir(parents=True, exist_ok=True)
-        stored = folder / f"{uuid.uuid4()}{ext}"
-        size = 0
-        head = b""
-        try:
-            with stored.open("xb") as out:
-                while chunk := file.file.read(_CHUNK):
-                    if len(head) < 16:
-                        head += chunk[: 16 - len(head)]
-                    size += len(chunk)
-                    if size > MAX_UPLOAD_BYTES:
-                        raise HTTPException(413, f"file is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
-                    if total + size > MAX_TOTAL_ATTACHMENT_BYTES:
-                        raise HTTPException(507, "attachment storage quota reached (500 MB)")
-                    out.write(chunk)
-            if not _matches_magic(ext, head):
-                # Downgrade mismatched extension to generic binary rather than serving misleading type
-                new_stored = stored.with_suffix(".bin")
-                stored.rename(new_stored)
-                stored = new_stored
-                ext = ".bin"
-            kind = _TYPES.get(ext, "application/octet-stream")
+    display = _safe_name(file.filename)
+    ext = PurePosixPath(display).suffix.lower()
+    ext = ext if ext in ALLOWED_EXTENSIONS else ".bin"
+    root = attachments_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    tmp_path = root / f".upload-{uuid.uuid4()}.tmp"
+    size = 0
+    head = b""
+    stored: Path | None = None
+    try:
+        # Stream upload to a staging file OUTSIDE _ATTACHMENT_LOCK so slow uploads never stall other log ops
+        with tmp_path.open("xb") as out:
+            while chunk := file.file.read(_CHUNK):
+                if len(head) < 16:
+                    head += chunk[: 16 - len(head)]
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, f"file is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+                out.write(chunk)
+        if not _matches_magic(ext, head):
+            # Downgrade mismatched extension to generic binary rather than serving misleading type
+            ext = ".bin"
+        kind = _TYPES.get(ext, "application/octet-stream")
+        uploaded_ts = int(now_utc(request).timestamp())
+        with _ATTACHMENT_LOCK, db_session(request) as conn:
+            _entry(conn, entry_id)  # re-verify entry wasn't concurrently deleted during upload
+            cnt = int(conn.execute("SELECT COUNT(*) FROM attachment WHERE log_entry_id = ?", (entry_id,)).fetchone()[0])
+            if cnt >= MAX_ATTACHMENTS_PER_ENTRY:
+                raise HTTPException(400, f"this entry already has {MAX_ATTACHMENTS_PER_ENTRY} attachments")
+            total = int(conn.execute("SELECT COALESCE(SUM(size), 0) FROM attachment").fetchone()[0])
+            if total + size > MAX_TOTAL_ATTACHMENT_BYTES:
+                raise HTTPException(507, "attachment storage quota reached (500 MB)")
+            folder = root / str(entry_id)
+            folder.mkdir(parents=True, exist_ok=True)
+            stored = folder / f"{uuid.uuid4()}{ext}"
+            os.replace(tmp_path, stored)
+            tmp_path = None
             with conn:
                 cur = conn.execute(
                     "INSERT INTO attachment(log_entry_id, filename, path, content_type, size, uploaded_at) VALUES (?,?,?,?,?,?)",
-                    (entry_id, display, f"attachments/{entry_id}/{stored.name}", kind, size, int(time.time())),
+                    (entry_id, display, f"attachments/{entry_id}/{stored.name}", kind, size, uploaded_ts),
                 )
-        except BaseException:
-            stored.unlink(missing_ok=True)
-            raise
         return {"id": cur.lastrowid, "filename": display, "content_type": kind, "size": size, "url": f"/api/attachments/{cur.lastrowid}"}
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        if stored is not None:
+            stored.unlink(missing_ok=True)
+        raise
 
 
 def _attachment(conn: sqlite3.Connection, attachment_id: int) -> tuple[sqlite3.Row, Path]:
@@ -258,11 +268,12 @@ def get_attachment(attachment_id: int, request: Request):
 
 @router.delete("/api/attachments/{attachment_id}")
 def delete_attachment(attachment_id: int, request: Request):
-    with db_session(request) as conn:
-        _, path = _attachment(conn, attachment_id)
-        with conn:
-            conn.execute("DELETE FROM attachment WHERE id = ?", (attachment_id,))
-    path.unlink(missing_ok=True)
+    with _ATTACHMENT_LOCK:
+        with db_session(request) as conn:
+            _, path = _attachment(conn, attachment_id)
+            with conn:
+                conn.execute("DELETE FROM attachment WHERE id = ?", (attachment_id,))
+        path.unlink(missing_ok=True)
     return {"deleted": attachment_id}
 
 

@@ -20,7 +20,7 @@ import traceback
 import warnings
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -45,6 +45,7 @@ _monotonic = time.monotonic
 
 _IMDS_V4 = ipaddress.ip_network("169.254.0.0/16")
 _IMDS_V6 = ipaddress.ip_address("fd00:ec2::254")
+_BENIGN_WINERRORS = frozenset({10054, 10053, 64, 995})
 
 
 def _is_imds_address(host: str) -> bool:
@@ -113,6 +114,7 @@ class AppContext:
     collector: "Collector | None"  # noqa: F821  (imported lazily; see run_all)
     stop: asyncio.Event
     connections: dict[str, str] | None = None  # the connection settings the running jobs were built from
+    job_heartbeats: dict[str, float] = field(default_factory=dict)
 
 
 JobFactory = Callable[[AppContext], Awaitable[None]]
@@ -151,13 +153,29 @@ class _LogHandler(RotatingFileHandler):
         probe = self.baseFilename + ".rotating"
         try:
             os.replace(self.baseFilename, probe)   # try before the backups are shuffled
-            os.replace(probe, self.baseFilename)
         except OSError:
             self._next_rollover_try = _monotonic() + ROLLOVER_COOLDOWN_S
             self.stream = self._open()
             return
+        restored = False
+        for attempt in range(5):
+            try:
+                os.replace(probe, self.baseFilename)
+                restored = True
+                break
+            except OSError:
+                time.sleep(0.05 * (attempt + 1))
+        if not restored:
+            self._next_rollover_try = _monotonic() + ROLLOVER_COOLDOWN_S
+            self.stream = self._open()
+            return
         self._next_rollover_try = 0.0
-        super().doRollover()
+        try:
+            super().doRollover()
+        except OSError:
+            self._next_rollover_try = _monotonic() + ROLLOVER_COOLDOWN_S
+            if self.stream is None:
+                self.stream = self._open()
 
 
 def setup_logging(log_dir: Path | None = None) -> RotatingFileHandler:
@@ -239,9 +257,12 @@ def _builtin_jobs() -> dict[str, JobFactory]:
             conn.close()
 
     async def weather_job(ctx: AppContext) -> None:
+        ctx.job_heartbeats["weather"] = time.time()
         conn = ctx.conn_factory()
         try:
-            await WeatherJobs(conn, ctx.http).run(ctx.stop)
+            await WeatherJobs(
+                conn, ctx.http, on_tick=lambda: ctx.job_heartbeats.__setitem__("weather", time.time())
+            ).run(ctx.stop)
         finally:
             conn.close()
 
@@ -264,6 +285,7 @@ def _builtin_jobs() -> dict[str, JobFactory]:
 
         while not ctx.stop.is_set():
             await asyncio.to_thread(refresh)
+            ctx.job_heartbeats["cycles"] = time.time()
             try:
                 await asyncio.wait_for(ctx.stop.wait(), CYCLES_EVERY_S)
             except TimeoutError:
@@ -292,15 +314,36 @@ def _builtin_jobs() -> dict[str, JobFactory]:
             finally:
                 conn.close()
 
-        def auto_backup() -> None:
+        def auto_backup_and_housekeeping() -> None:
+            folder = config.data_dir()
             try:
-                made = backup.maybe_auto_backup(config.data_dir())
+                backup.remove_stale(folder)
+            except Exception:
+                log.warning("could not remove stale backup work folders", exc_info=True)
+            try:
+                made = backup.maybe_auto_backup(folder)
                 if made is not None:
                     log.info("wrote weekly local backup %s", made.name)
             except Exception:
                 log.warning("could not write weekly local backup", exc_info=True)
+            conn = ctx.conn_factory()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                for s in systems.all_systems(conn)[1:]:
+                    sys_path = systems.path_of(conn, s["id"])
+                    if sys_path.exists():
+                        other = db.connect(sys_path)
+                        try:
+                            other.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                        finally:
+                            other.close()
+            except Exception:
+                log.warning("could not run hourly WAL checkpoint", exc_info=True)
+            finally:
+                conn.close()
 
         await asyncio.to_thread(scan_imports)
+        ctx.job_heartbeats["maintenance"] = time.time()
         try:
             await asyncio.wait_for(ctx.stop.wait(), 60.0)
             return
@@ -308,7 +351,8 @@ def _builtin_jobs() -> dict[str, JobFactory]:
             pass
         while not ctx.stop.is_set():
             await asyncio.to_thread(scan_imports)
-            await asyncio.to_thread(auto_backup)
+            await asyncio.to_thread(auto_backup_and_housekeeping)
+            ctx.job_heartbeats["maintenance"] = time.time()
             try:
                 await asyncio.wait_for(ctx.stop.wait(), MAINTENANCE_EVERY_S)
             except TimeoutError:
@@ -316,20 +360,61 @@ def _builtin_jobs() -> dict[str, JobFactory]:
 
     async def autopilot_job(ctx: AppContext) -> None:
         from hvac.analysis import autopilot
+        from hvac.cloud import control
 
+        def _decide_work():
+            worker = ctx.conn_factory()
+            try:
+                d = autopilot.decide(worker, persist=True)
+                if d.autopilot_mode == "off" or d.action != "adjust":
+                    return d, False, True
+                is_dry = d.autopilot_mode != "live"
+                if is_dry:
+                    last = worker.execute(
+                        "SELECT mode, heat_sp, cool_sp, reason, dry_run FROM control_log "
+                        "WHERE source = 'autopilot' ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    if (
+                        last is not None and last["dry_run"] == 1
+                        and last["mode"] == d.target_mode
+                        and last["heat_sp"] == d.target_heat_sp
+                        and last["cool_sp"] == d.target_cool_sp
+                        and last["reason"] == d.headline
+                    ):
+                        return d, False, is_dry
+                elif autopilot._live_error_backoff_active(worker, d.ts):
+                    return d, False, is_dry
+                return d, True, is_dry
+            finally:
+                worker.close()
+
+        ctx.job_heartbeats["autopilot"] = time.time()
         try:
             await asyncio.wait_for(ctx.stop.wait(), 45.0)
             return
         except TimeoutError:
             pass
         while not ctx.stop.is_set():
-            conn = ctx.conn_factory()
             try:
-                await autopilot.step(conn, ctx.http, collector=ctx.collector)
+                d, should_send, is_dry = await asyncio.to_thread(_decide_work)
+                if should_send:
+                    conn = ctx.conn_factory()
+                    try:
+                        await control.send_thermostat_command(
+                            conn, ctx.http,
+                            mode=d.target_mode,
+                            heat_sp=d.target_heat_sp,
+                            cool_sp=d.target_cool_sp,
+                            source="autopilot",
+                            reason=d.headline,
+                            dry_run=is_dry,
+                            collector=ctx.collector,
+                        )
+                    finally:
+                        conn.close()
+                ctx.job_heartbeats["autopilot"] = time.time()
             except Exception:
                 log.warning("autopilot step failed", exc_info=True)
-            finally:
-                conn.close()
             try:
                 await asyncio.wait_for(ctx.stop.wait(), 60.0)
             except TimeoutError:
@@ -406,7 +491,7 @@ def release_instance_lock(f) -> None:
     f.close()
 
 
-def request_stop(folder: Path, timeout_s: float = 8.0) -> str:
+def request_stop(folder: Path, timeout_s: float = 15.0) -> str:
     """Touch ``<folder>/hvac.stop`` and wait up to ``timeout_s`` for ``hvac.lock`` to be released.
 
     Returns ``"not_running"``, ``"stopped"``, or ``"timeout"``.
@@ -455,10 +540,12 @@ def _upgrade_stored_figures(conn) -> None:
         conn.rollback()
 
 
-async def run_all(with_web: bool = True, install_signals: bool = True) -> int:
+async def run_all(with_web: bool = True, install_signals: bool = True, watchdog: bool = False) -> int:
     """Start the collector, the weather jobs and every registered job; return after a stop.
 
-    Returns 0 after a normal stop, 1 if another instance already runs on this data folder.
+    Returns 0 after a normal stop, or 1 if another instance already runs on this data folder
+    (unless ``watchdog=True``, in which case 0 is returned so Windows Task Scheduler does not enter
+    a 1-minute RestartOnFailure loop).
     `with_web` adds the dashboard job (uvicorn on the `web_host`:`web_port` settings).
     """
     from hvac.sources import factory
@@ -468,12 +555,15 @@ async def run_all(with_web: bool = True, install_signals: bool = True) -> int:
     lock = acquire_instance_lock(folder)
     if lock is None:
         msg = f"HVAC Insight is already running for {folder}"
-        log.error(msg)
-        if sys.stdout is not None:
-            print(msg)
+        if watchdog:
+            log.info("%s (watchdog exiting cleanly)", msg)
+        else:
+            log.error(msg)
+            if sys.stdout is not None:
+                print(msg)
         logging.getLogger().removeHandler(handler)
         handler.close()
-        return 1
+        return 0 if watchdog else 1
     (folder / STOP_FILE).unlink(missing_ok=True)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -481,12 +571,14 @@ async def run_all(with_web: bool = True, install_signals: bool = True) -> int:
 
     def _loop_exc_handler(lp, context):
         exc = context.get("exception")
+        winerr = getattr(exc, "winerror", None)
+        ctx_text = str(context.get("handle") or context.get("message") or context.get("transport") or "")
         if (
-            isinstance(exc, ConnectionResetError)
-            and getattr(exc, "winerror", None) == 10054
-            and "_ProactorBasePipeTransport" in str(context.get("handle") or context.get("message") or "")
+            isinstance(exc, OSError)
+            and winerr in _BENIGN_WINERRORS
+            and ("_Proactor" in ctx_text or isinstance(exc, (ConnectionResetError, ConnectionAbortedError)))
         ):
-            log.debug("suppressed benign Windows Proactor socket reset (WinError 10054)")
+            log.debug("suppressed benign Windows Proactor teardown error (WinError %s)", winerr)
             return
         if _orig_exc_handler is not None:
             _orig_exc_handler(lp, context)
@@ -512,6 +604,7 @@ async def run_all(with_web: bool = True, install_signals: bool = True) -> int:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
             log.info("HVAC Insight stopped")
+        await asyncio.sleep(0.15)  # allow Windows Proactor SSL/TCP transports to finish closing cleanly
     finally:
         (folder / STOP_FILE).unlink(missing_ok=True)
         for sig, old in previous:
@@ -547,10 +640,10 @@ def _log_startup_failure() -> None:
                 continue
 
 
-def run_main(with_web: bool = True) -> int:
+def run_main(with_web: bool = True, watchdog: bool = False) -> int:
     """CLI entry for `run`: never lets a start-up exception vanish."""
     try:
-        return asyncio.run(run_all(with_web=with_web)) or 0
+        return asyncio.run(run_all(with_web=with_web, watchdog=watchdog)) or 0
     except KeyboardInterrupt:
         return 0
     except Exception:

@@ -34,7 +34,7 @@
     <label>Size in tons (optional)<input type="number" name="tons" min="0.5" max="20" step="0.5"></label>
     <label>Units running together<input type="number" name="units" min="1" max="4" value="1"></label>
     <label>Backup heat<select name="backup"><option value="none">None</option><option value="strips">Electric strips</option><option value="furnace">A furnace</option></select></label>
-    <div class="form-actions full"><button type="submit" class="btn-primary">Add heat pump</button><span id="sy-add-note" class="details"></span></div>
+    <div class="form-actions full"><button type="submit" class="btn-primary">Add heat pump</button><span id="sy-add-note" class="details" role="status" aria-live="polite"></span></div>
   </form>
 </section>
 
@@ -43,7 +43,7 @@
   <p class="details">A wood stove, a boiler or a mini-split with only a remote. While one is listed, heat-loss figures are turned off instead of being shown wrong. Leave empty if there is none.</p>
   <form id="sy-unseen" class="controls">
     <label>What is it<input type="text" name="text" maxlength="60" placeholder="wood stove"></label>
-    <button type="submit">Save</button><span id="sy-unseen-note" class="details"></span>
+    <button type="submit" class="btn btn-primary">Save</button><span id="sy-unseen-note" class="details" role="status" aria-live="polite"></span>
   </form>
 </section>
 <script src="/static/systems.js" defer></script>

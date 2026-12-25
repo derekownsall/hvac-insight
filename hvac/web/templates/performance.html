@@ -7,7 +7,7 @@
   <div class="details">
     <p id="perf-scatter-note"></p>
     <div class="explain-pair">
-      <p class="explain-plain">Tap any dot to inspect that day on the timeline. Grey hollow dots are excluded days (gaps, config changes, or tags).</p>
+      <p class="explain-plain">Tap any dot to inspect that day on the timeline. Gray hollow dots are excluded days (gaps, config changes, or tags).</p>
       <p class="explain-tech explain-note">OLS with HAC (Newey-West bandwidth ⌊4(n/100)<sup>2/9</sup>⌋) and calendar-gap-aware lag-1 ρ. Balance point T<sub>b</sub> is selected on a 0.5 °F grid requiring ≥ 3 days on both the load and flat sides; otherwise the model falls back to a 2P linear fit. Uncertainty uses block-bootstrap draws re-running the grid search, with outlier-guarded MAD SD. VIF &gt; 10 drops collinear optional terms.</p>
     </div>
     <p>Days with data gaps, a configuration change or an accepted tag are left out of the fits. Days and months are in {{ tz }}.</p>
@@ -18,19 +18,25 @@
   <div id="cool-answer" class="answer"></div>
   <div id="cool-chart" class="figure short" role="img" aria-label="Monthly cooling minutes per degree-day" hidden></div>
   <div id="cool-months"></div>
-  <p class="details">Minutes per degree-day is the cooling run time for each degree a day averaged above 65 °F: lower is better. Compare the same month one year to the next, because spring and late summer get different sun. Muggy weather makes an air conditioner run longer, because it has to dry the air as well: the outdoor air column shows how muggy each month was, and once the cooling baseline can tell what that costs this house, a second figure shows each month as if the outdoor dew point had been 60 °F every day. Days with data gaps or an accepted tag are left out.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Minutes of cooling for each degree a day averaged above 65&nbsp;°F: lower is better. Compare the same month year to year, since sun angle and summer mugginess change across the season.</p>
+    <p class="explain-tech explain-note">Monthly cooling intensity (min/CDD<sub>65</sub>) paired with mean outdoor dew point; once the cooling baseline identifies a latent dew-point slope, a second normalized figure adjusts each month to a 60&nbsp;°F outdoor dew point. Days with gaps or accepted tags are excluded.</p>
+  </div>
 </section>
 <section>
   <h2 class="ask">Is it getting better?</h2>
   <div id="perf-trend-answer" class="answer"></div>
-  <p class="details">To see whether insulation or air sealing helped, watch the thermal model's heat loss (first chart). The baseline indexes move with the season's sun, so compare the same months year to year.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">To see whether insulation or air sealing helped, watch the thermal model's heat-loss trend first. Monthly baseline figures shift with winter sun, so compare matching months year to year.</p>
+    <p class="explain-tech explain-note">Plots rolling 2R2C physical heat-loss estimates (less sensitive to seasonal solar-angle drift) alongside rolling baseline slopes and 90% confidence intervals across model windows.</p>
+  </div>
   <div id="perf-trends"></div>
 </section>
 <section>
   <h2 class="ask">What does each model say?</h2>
   <div class="explain-pair">
     <p class="explain-plain">Each card below is a separate check on your house and heat pump. Switch to <strong>Technical</strong> at the top anytime for equations and confidence ranges.</p>
-    <p class="explain-tech explain-note">The thermal model is a 2R2C grey-box state-space network discretized via exact zero-order hold and fit by Kalman-filter ML accounting for 1 °F rounding variance (1/12) and step-midpoint observations. Absolute UA/C<sub>a</sub> anchoring requires aux-free cold runs, enforces a monotone capacity curve, applies duct efficiency (default 0.85), and carries a ±25% systematic band. Typical-year hours cap covariates to their fitted range and apply month×hour station-bias correction when ≥ 200 overlap hours exist.</p>
+    <p class="explain-tech explain-note">The thermal model is a 2R2C gray-box state-space network discretized via exact zero-order hold and fit by Kalman-filter ML accounting for 1&nbsp;°F rounding variance (1/12) and step-midpoint observations. Absolute UA/C<sub>a</sub> anchoring requires aux-free cold runs, enforces a monotone capacity curve, applies duct efficiency (default 0.85), and carries a ±25% systematic band. Typical-year hours cap covariates to their fitted range and apply month×hour station-bias correction when ≥ 200 overlap hours exist.</p>
   </div>
   <div id="perf-cards"></div>
 </section>

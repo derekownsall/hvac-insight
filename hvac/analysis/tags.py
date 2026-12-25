@@ -55,12 +55,20 @@ def _days_of(day_rows: pd.DataFrame, season: str) -> set[date]:
     return {d.date() for d in day_rows.index[(day_rows["season"] == season).to_numpy()]}
 
 
-def _windows_open(samples: pd.DataFrame, cycles: pd.DataFrame, heating: set[date], tz: str) -> dict[date, str]:
+def _windows_open(
+    samples: pd.DataFrame,
+    cycles: pd.DataFrame,
+    heating: set[date],
+    tz: str,
+    weather_1h: pd.DataFrame | None = None,
+    cold_limit_f: float | None = None,
+) -> dict[date, str]:
     out: dict[date, str] = {}
     if len(samples) == 0 or len(cycles) == 0:
         return out
     t = secs(samples.index)
     temp = samples["indoor_temp"].to_numpy(dtype="float64")
+    wt, wv = _temps_at(weather_1h) if (cold_limit_f is not None and np.isfinite(cold_limit_f)) else (np.empty(0), np.empty(0))
     heat = cycles[(cycles["mode"] == "heat") & ~cycles["spans_gap"].astype(bool)]
     for start, end in zip(heat["start"], heat["end"]):
         a = secs([start])[0]
@@ -71,6 +79,8 @@ def _windows_open(samples: pd.DataFrame, cycles: pd.DataFrame, heating: set[date
             lo = int(np.searchsorted(tt, tt[k] - WINDOW_MIN * 60, side="left"))
             drop = float(tp[lo:k + 1].max() - tp[k])
             if drop >= WINDOW_DROP_F:
+                if len(wt) and wt[0] <= tt[k] <= wt[-1] and float(np.interp(tt[k], wt, wv)) < float(cold_limit_f):
+                    continue  # below heat pump's cold limit: indoor drop is capacity shortfall, not open windows
                 when = _local(tt[k], tz)
                 day = when.date()
                 if day in heating and day not in out:
@@ -171,13 +181,26 @@ def _mean_ghi(weather_1h: pd.DataFrame | None, day_rows: pd.DataFrame, a: float,
             return float("nan")
         w = weather_1h["ghi"]
         s = secs(w.index)
-        sel = (s > a) & (s <= b + 3600)
+        sel = (s > a) & (s <= b)
+        if not sel.any():
+            sel = (s >= a) & (s <= b)
         vals = w.to_numpy(dtype="float64")[sel]
         return float(np.nanmean(vals)) if np.isfinite(vals).any() else float("nan")
     ts = pd.Timestamp(day)
     if ts in day_rows.index and "sun_kwh" in day_rows.columns and pd.notna(day_rows.loc[ts, "sun_kwh"]):
         return float(day_rows.loc[ts, "sun_kwh"]) * 1000.0 / 24.0
     return float("nan")
+
+
+def _recent_setback(t: np.ndarray, sp: np.ndarray, idx: int, a: float, lookback_s: float = 7200.0) -> bool:
+    """True if ``heat_sp`` stepped downward by >= 2 F starting this idle run or within ``lookback_s`` before it."""
+    if idx <= 0:
+        return False
+    lo = int(np.searchsorted(t, a - lookback_s, side="left"))
+    for k in range(max(lo, 1), idx + 1):
+        if np.isfinite(sp[k]) and np.isfinite(sp[k - 1]) and (sp[k] <= sp[k - 1] - 2.0):
+            return True
+    return False
 
 
 def _fireplace(samples: pd.DataFrame, gaps: pd.DataFrame | None, day_rows: pd.DataFrame, weather_1h, heating: set[date], tz: str) -> dict[date, str]:
@@ -210,7 +233,11 @@ def _fireplace(samples: pd.DataFrame, gaps: pd.DataFrame | None, day_rows: pd.Da
             j += 1
         a, b = t[i], ends[j]
         day = _local(a, tz).date()
-        if b - a >= FIREPLACE_MIN_H * 3600 and day in heating and day not in out:
+        # Do not flag passive coasting after a bedtime setback (indoor cooling down or flat after a >= 2 F setback)
+        run_max = float(np.nanmax(temp[i:j + 1])) if np.isfinite(temp[i:j + 1]).any() else float("nan")
+        coasting_down = np.isfinite(temp[i]) and np.isfinite(temp[j]) and (temp[j] < temp[i]) and (run_max <= temp[i])
+        post_setback = _recent_setback(t, sp, i, a) and np.isfinite(temp[i]) and (run_max <= temp[i])
+        if b - a >= FIREPLACE_MIN_H * 3600 and day in heating and day not in out and not coasting_down and not post_setback:
             ghi = _mean_ghi(weather_1h, day_rows, a, b, day)
             if np.isfinite(ghi) and ghi < FIREPLACE_MAX_GHI:
                 above = float(np.max(temp[i:j + 1] - sp[i:j + 1]))
@@ -244,13 +271,14 @@ def suggest(
     expected: AnalysisResult | None,
     weather_1h: pd.DataFrame | None = None,
     tz: str = DEFAULT_TZ,
+    cold_limit_f: float | None = None,
 ) -> list[tuple[date, str, str]]:
     """Tag suggestions ``(local date, tag, note)`` for the days of ``day_rows`` (daily rows, naive date
     index; their ``season`` and ``excluded_reason`` are used). Sorted by date and tag."""
     days = {d.date() for d in day_rows.index}
     heating = _days_of(day_rows, "heating")
     found: dict[tuple[date, str], str] = {}
-    for day, note in _windows_open(samples, cycles, heating, tz).items():
+    for day, note in _windows_open(samples, cycles, heating, tz, weather_1h=weather_1h, cold_limit_f=cold_limit_f).items():
         found[(day, "windows_open")] = note
     for day, note in _fireplace(samples, gaps, day_rows, weather_1h, heating, tz).items():
         found[(day, "fireplace_or_heater")] = note

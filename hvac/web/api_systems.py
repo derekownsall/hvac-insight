@@ -4,13 +4,14 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
+import pandas as pd
 from fastapi import APIRouter, Body, Form, HTTPException, Request, UploadFile
 
 from hvac import config, systems
 from hvac.analysis import changepoint
 from hvac.analysis.frames import load_days
 from hvac.sources import csv_import, factory
-from hvac.web.app import main_session, now_utc, register_router, render_page
+from hvac.web.app import get_tz, main_session, now_utc, register_router, render_page
 
 router = APIRouter()
 
@@ -30,18 +31,23 @@ def list_systems(request: Request):
     now = now_utc(request)
     with main_session(request) as main:
         home = systems.home(main, now)
+        unseen = config.get_setting(main, "unseen_heat")
+        tz = get_tz(main)
+        week_start = pd.Timestamp((now - timedelta(days=7)).tz_convert(tz).date())
+        now_limit = int(now.timestamp()) + 300
         out = []
         for s in systems.all_systems(main):
-            conn = systems.open_system(main, s["id"])
+            own_conn = None if s["id"] == 1 else systems.open_system(main, s["id"])
+            conn = main if own_conn is None else own_conn
             try:
                 days = load_days(conn, now - timedelta(days=60), now)
-                week = load_days(conn, now - timedelta(days=7), now)
+                week = days[days.index >= week_start] if not days.empty else days
                 run = week["runtime_heat_min"].sum() + week["runtime_cool_min"].sum() if "runtime_heat_min" in week else None
                 heard = conn.execute("SELECT MAX(received_at) FROM raw_event WHERE received_at <= ?",
-                                     (int(now.timestamp()) + 300,)).fetchone()[0]
+                                     (now_limit,)).fetchone()[0]
             finally:
-                conn.close()
-            unseen = config.get_setting(main, "unseen_heat")
+                if own_conn is not None:
+                    own_conn.close()
             no_days = "No full day of readings yet." if days.empty else None
             waiting = no_days
             if unseen:
@@ -58,7 +64,7 @@ def list_systems(request: Request):
             thermostats = json.loads(config.get_setting(main, "mrcool_devices") or "[]")
         except ValueError:
             thermostats = []
-        return {"systems": out, "unseen_heat": config.get_setting(main, "unseen_heat"), "thermostats": thermostats,
+        return {"systems": out, "unseen_heat": unseen, "thermostats": thermostats,
                 "home": _fit_view(home["heat"], home["why"]) | {"basis": home["basis"],
                                                                   "equal_weights": home["equal_weights"]},
                 "home_cooling": _fit_view(home["cool"], home["cool_why"], "heat_gain") | {"basis": home["basis"]}

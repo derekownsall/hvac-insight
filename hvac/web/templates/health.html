@@ -18,10 +18,13 @@
   </div>
 </section>
 <section>
-  <h2 class="ask">Are the days complete enough to analyse?</h2>
+  <h2 class="ask">Are the days complete enough to analyze?</h2>
   <div id="h-coverage-answer" class="answer"></div>
   <div id="h-coverage" class="figure short" role="img" aria-label="Daily thermostat data coverage percentage over the last 90 days"></div>
-  <p class="details">Coverage is the share of each local day (23, 24 or 25 hours) with known thermostat state. Days below 95% are left out of the analyses.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Coverage is the share of each day with live thermostat readings. Days below 95% are automatically left out so partial days do not skew your heat-loss averages.</p>
+    <p class="explain-tech explain-note">Daily coverage = known-state duration / local calendar day length (23, 24, or 25&nbsp;h across DST transitions). The 95% threshold (≤ 72&nbsp;min missing) prevents censoring bias in daily runtime sums and ASHRAE regression fits.</p>
+  </div>
 </section>
 <section>
   <h2 class="ask">Where are the gaps?</h2>

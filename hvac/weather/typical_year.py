@@ -211,14 +211,32 @@ def _smooth_unobserved_months(bias_series: pd.Series, count_series: pd.Series) -
     return out
 
 
+def _solar_offset_hours(lon: float | None) -> float:
+    if lon is None:
+        return 0.0
+    try:
+        v = float(lon)
+    except (TypeError, ValueError):
+        return 0.0
+    return v / 15.0 if np.isfinite(v) else 0.0
+
+
+def _to_solar_index(idx: pd.DatetimeIndex, lon: float | None) -> pd.DatetimeIndex:
+    offset_h = _solar_offset_hours(lon)
+    return idx + pd.Timedelta(hours=offset_h) if offset_h != 0.0 else idx
+
+
 def compute_station_bias(
     station_hourly: pd.DataFrame,
     archive_hourly: pd.DataFrame,
     min_overlap: int = BIAS_MIN_OVERLAP_HOURS,
     shrinkage_n: float = BIAS_SHRINKAGE_N,
+    lon: float | None = None,
 ) -> tuple[pd.DataFrame | None, dict]:
-    """Compute month x hour-of-day mean bias (station minus archive) over overlap hours.
+    """Compute month x local-solar-hour mean bias (station minus archive) over overlap hours.
 
+    When ``lon`` is supplied, timestamps are shifted by ``lon / 15.0`` hours so diurnal bias
+    cells follow local solar time rather than raw UTC hours (and without DST discontinuities).
     When fewer than ``min_overlap`` UTC hours have finite temperature in both frames, returns
     ``(None, {"applied": False, "reason": "insufficient_overlap", ...})``.
     Cell means are shrunk toward 0 via ``n / (n + shrinkage_n)`` so sparse cells do not overfit.
@@ -244,6 +262,7 @@ def compute_station_bias(
         }
 
     idx = common[valid.to_numpy()]
+    solar_idx = _to_solar_index(idx, lon)
     diff_t = (t_st.loc[idx] - t_ar.loc[idx]).astype("float64")
     has_dew = "dew_point" in st.columns and "dew_point" in ar.columns
     if has_dew:
@@ -254,7 +273,7 @@ def compute_station_bias(
         diff_d = pd.Series(np.nan, index=idx, dtype="float64")
 
     work = pd.DataFrame(
-        {"month": idx.month, "hour": idx.hour, "dt": diff_t.to_numpy(), "dd": diff_d.to_numpy()}
+        {"month": solar_idx.month, "hour": solar_idx.hour, "dt": diff_t.to_numpy(), "dd": diff_d.to_numpy()}
     )
     grid = pd.MultiIndex.from_product([range(1, 13), range(24)], names=["month", "hour"])
     g = work.groupby(["month", "hour"])
@@ -275,11 +294,15 @@ def compute_station_bias(
         {"temp_bias": bias_t, "dew_point_bias": bias_d, "n": n_t, "n_dew": n_d},
         index=grid,
     )
+    offset_h = _solar_offset_hours(lon)
+    if lon is not None and np.isfinite(float(lon)):
+        bias_df.attrs["lon"] = float(lon)
     meta = {
         "applied": True,
         "overlap_hours": n_overlap,
         "min_overlap": min_overlap,
         "shrinkage_n": float(shrinkage_n),
+        "solar_offset_h": offset_h,
         "mean_temp_bias": float(diff_t.mean()),
         "mean_dew_point_bias": float(diff_d.mean()) if diff_d.notna().any() else None,
         "months_covered": sorted(int(m) for m in work["month"].unique()),
@@ -287,16 +310,17 @@ def compute_station_bias(
     return bias_df, meta
 
 
-def _interp_circular_bias(idx: pd.DatetimeIndex, bias_col: pd.Series) -> np.ndarray:
-    """Smoothly interpolate a (month, hour) bias table across circular day-of-year so month boundaries have no cliff."""
+def _interp_circular_bias(idx: pd.DatetimeIndex, bias_col: pd.Series, lon: float | None = None) -> np.ndarray:
+    """Smoothly interpolate a (month, solar_hour) bias table across circular day-of-year so month boundaries have no cliff."""
+    solar_idx = _to_solar_index(idx, lon)
     full_grid = pd.MultiIndex.from_product([range(1, 13), range(24)], names=["month", "hour"])
     table = bias_col.reindex(full_grid).fillna(0.0).to_numpy(dtype="float64").reshape(12, 24)
     xp = np.concatenate([[_MONTH_CENTER_DOY[-1] - 365.0], _MONTH_CENTER_DOY, [_MONTH_CENTER_DOY[0] + 365.0]])
     # Map leap-year DOY into [1, 365] smoothly
-    is_leap = idx.is_leap_year
-    doy = idx.day_of_year.to_numpy(dtype="float64")
+    is_leap = solar_idx.is_leap_year
+    doy = solar_idx.day_of_year.to_numpy(dtype="float64")
     doy = np.where(is_leap & (doy > 60.0), doy - 1.0, np.minimum(doy, 365.0))
-    hours = idx.hour.to_numpy(dtype="int64")
+    hours = solar_idx.hour.to_numpy(dtype="int64")
     res = np.zeros(len(idx), dtype="float64")
     for h in range(24):
         mask = hours == h
@@ -314,20 +338,25 @@ def _interp_circular_bias(idx: pd.DatetimeIndex, bias_col: pd.Series) -> np.ndar
     return res
 
 
-def apply_station_bias(tmy: pd.DataFrame, bias_df: pd.DataFrame | None) -> pd.DataFrame:
-    """Apply smooth circular day-of-year x hour-of-day station-minus-archive bias to an hourly weather frame.
+def apply_station_bias(
+    tmy: pd.DataFrame,
+    bias_df: pd.DataFrame | None,
+    lon: float | None = None,
+) -> pd.DataFrame:
+    """Apply smooth circular day-of-year x local-solar-hour station-minus-archive bias to an hourly weather frame.
 
     Adjusts ``temp`` (and ``dew_point`` where bias samples exist), clips ``dew_point <= temp``,
     and recomputes ``rh`` consistently when both ``temp`` and ``dew_point`` are finite.
     """
     if bias_df is None or tmy.empty:
         return tmy.copy()
+    eff_lon = lon if lon is not None else bias_df.attrs.get("lon")
     out = tmy.copy()
     idx = out.index.tz_convert("UTC") if out.index.tz is not None else out.index.tz_localize("UTC")
     if "temp" in out.columns and "temp_bias" in bias_df.columns:
-        out["temp"] = pd.to_numeric(out["temp"], errors="coerce") + _interp_circular_bias(idx, bias_df["temp_bias"])
+        out["temp"] = pd.to_numeric(out["temp"], errors="coerce") + _interp_circular_bias(idx, bias_df["temp_bias"], lon=eff_lon)
     if "dew_point" in out.columns and "dew_point_bias" in bias_df.columns:
-        out["dew_point"] = pd.to_numeric(out["dew_point"], errors="coerce") + _interp_circular_bias(idx, bias_df["dew_point_bias"])
+        out["dew_point"] = pd.to_numeric(out["dew_point"], errors="coerce") + _interp_circular_bias(idx, bias_df["dew_point_bias"], lon=eff_lon)
         both = out["temp"].notna() & out["dew_point"].notna()
         out.loc[both, "dew_point"] = np.minimum(out.loc[both, "dew_point"], out.loc[both, "temp"])
         if "rh" in out.columns:
@@ -374,9 +403,9 @@ async def refresh_normals(conn: sqlite3.Connection, http, first_year: int = 1991
     hourly = sun.add_sun_columns(hourly, lat, lon, 60, *sun.house_geometry(conn))
     tz = config.get_setting(conn, "tz") or DEFAULT_TZ
     st_ov, ar_ov = _load_overlap_frames(conn)
-    bias_df, bias_meta = compute_station_bias(st_ov, ar_ov)
+    bias_df, bias_meta = compute_station_bias(st_ov, ar_ov, lon=lon)
     if bias_df is not None:
-        hourly = apply_station_bias(hourly, bias_df)
+        hourly = apply_station_bias(hourly, bias_df, lon=lon)
     frame, chosen = build_typical_year(hourly, tz)
     result = normals(hourly, tz)
     result["station_bias"] = bias_meta

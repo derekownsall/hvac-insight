@@ -50,48 +50,65 @@ class Job:
     key: tuple
     status: str = "running"               # running | done | failed
     started: float = field(default_factory=time.time)
+    started_mono: float = field(default_factory=time.monotonic)
     finished: float | None = None
+    finished_mono: float | None = None
     result: Any = None
     message: str | None = None
+    _mono_clock: Callable[[], float] = field(default=time.monotonic, repr=False, compare=False)
 
     def info(self, now: float | None = None) -> dict:
-        now = time.time() if now is None else now
-        end = self.finished if self.finished is not None else now
+        now_mono = self._mono_clock() if now is None else now
+        end_mono = self.finished_mono if self.finished_mono is not None else now_mono
         return {
             "job": self.id, "status": self.status,
             "started": datetime.fromtimestamp(self.started, timezone.utc).isoformat(),
-            "elapsed_s": round(max(end - self.started, 0.0), 1),
+            "elapsed_s": round(max(end_mono - self.started_mono, 0.0), 1),
         }
 
 
 class Jobs:
     """The single-worker job queue of one app (``app.state.jobs``)."""
 
-    def __init__(self, max_jobs: int = MAX_JOBS, fresh_s: float = FRESH_S, clock: Callable[[], float] = time.time):
+    def __init__(self, max_jobs: int = MAX_JOBS, fresh_s: float = FRESH_S, clock: Callable[[], float] = time.monotonic):
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hvac-web-job")
         self._jobs: OrderedDict[str, Job] = OrderedDict()
         self._lock = threading.Lock()
         self._ids = itertools.count(1)
         self._max, self._fresh, self._clock = max_jobs, fresh_s, clock
+        self._shutdown = False
 
     def submit(self, key: tuple, fn: Callable[[], Any], *, reuse_done: bool = True) -> Job:
         """The job for ``key``: an existing one that is running (or finished less than ``FRESH_S`` ago when
         ``reuse_done`` is True), else a new one that runs ``fn()`` on the worker. A failed job is never reused."""
         with self._lock:
-            now = self._clock()
+            now_mono = self._clock()
             for job in reversed(self._jobs.values()):
                 if job.key != key:
                     continue
-                if job.status == "running" or (reuse_done and job.status == "done" and now - (job.finished or now) < self._fresh):
+                if job.status == "running" or (
+                    reuse_done and job.status == "done"
+                    and now_mono - (job.finished_mono if job.finished_mono is not None else now_mono) < self._fresh
+                ):
                     return job
+            if self._shutdown:
+                raise QueueFullError("background worker is shutting down; try again in a moment")
             pending = sum(1 for j in self._jobs.values() if j.status == "running")
             if pending >= MAX_PENDING:
                 raise QueueFullError("too many background jobs are already running; try again in a moment")
-            job = Job(id=f"{next(self._ids)}-{int(now * 1000) % 100000:05d}", key=key, started=now)
+            now_wall = time.time()
+            job = Job(
+                id=f"{next(self._ids)}-{int(now_mono * 1000) % 100000:05d}",
+                key=key, started=now_wall, started_mono=now_mono, _mono_clock=self._clock,
+            )
             self._jobs[job.id] = job
+            try:
+                self._executor.submit(self._run, job, fn)
+            except RuntimeError:
+                self._jobs.pop(job.id, None)
+                raise QueueFullError("background worker is shutting down; try again in a moment") from None
             self._evict()
-        self._executor.submit(self._run, job, fn)
-        return job
+            return job
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:
@@ -103,10 +120,12 @@ class Jobs:
         except Exception:
             log.exception("background job %s failed", job.id)
             with self._lock:
-                job.status, job.message, job.finished = "failed", FAILED_MESSAGE, self._clock()
+                job.status, job.message = "failed", FAILED_MESSAGE
+                job.finished, job.finished_mono = time.time(), self._clock()
             return
         with self._lock:
-            job.result, job.status, job.finished = result, "done", self._clock()
+            job.result, job.status = result, "done"
+            job.finished, job.finished_mono = time.time(), self._clock()
 
     def _evict(self) -> None:
         """Keep the newest ``max_jobs``; running jobs are dropped last (their thread still finishes)."""
@@ -117,11 +136,15 @@ class Jobs:
             del self._jobs[victim]
 
     def shutdown(self) -> None:
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        with self._lock:
+            self._shutdown = True
+            self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 _VERSION_SETTINGS = (
-    "tz", "rated_btuh_47", "rated_btuh_17", "rated_btuh_5", "rated_cooling_btuh",
+    "tz", "lat", "lon", "floor_area_sqft", "housing_type", "duct_efficiency",
+    "nws_station", "compressor_staging", "utility_hp_kw",
+    "rated_btuh_47", "rated_btuh_17", "rated_btuh_5", "rated_cooling_btuh",
     "seer2", "eer2", "hspf2", "cop_5f", "unseen_heat", "house_wall_azimuths",
     "house_horizon", "normals_json", "electricity_price", "backup_heat", "units",
     "last_analysis_run",
@@ -142,7 +165,7 @@ def data_version(conn: sqlite3.Connection) -> tuple:
         q("SELECT MAX(date), COUNT(*), COUNT(excluded_reason) FROM day"),
         q("SELECT MAX(id), MAX(created_at) FROM model_fit"),
         q("SELECT MAX(id), MAX(ts) FROM config_change"),
-        q("SELECT COUNT(*), SUM(accepted), GROUP_CONCAT(date || ':' || tag || ':' || COALESCE(note, '') || ':' || COALESCE(accepted, -1)) FROM day_tag"),
+        q("SELECT COUNT(*), SUM(accepted), GROUP_CONCAT(date || ':' || tag || ':' || COALESCE(note, '') || ':' || COALESCE(accepted, -1) ORDER BY date, tag) FROM day_tag"),
         q("SELECT MAX(id), COUNT(*) FROM log_entry"),
         q("SELECT COUNT(*), MAX(ts) FROM typical_year"),
         q("SELECT COUNT(*), MAX(added_at), COALESCE(SUM(confirmed), 0) FROM bill"),

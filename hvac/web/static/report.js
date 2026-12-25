@@ -1,5 +1,9 @@
 'use strict';
-try { if (localStorage.getItem('hvac-explain-mode') === 'tech') document.documentElement.dataset.explain = 'tech'; } catch (e) {}
+try {
+  if (localStorage.getItem('hvac-explain-mode') === 'tech') document.documentElement.dataset.explain = 'tech';
+  const savedTheme = localStorage.getItem('hvac_theme');
+  if (savedTheme === 'dark' || savedTheme === 'light') document.documentElement.dataset.theme = savedTheme;
+} catch (e) {}
 (function () {
   function applyMode(mode) {
     const tech = mode === 'tech';

@@ -29,7 +29,16 @@ HEARTBEAT_EVERY_S = 290  # keep <= 300 s between stored raw_event / power heartb
 def store_sample(conn: sqlite3.Connection, provider: str, sample: Sample, received_at: int) -> int:
     """Raw event first, then the sample row (only if the state changed). Returns the raw event id."""
     ts_i = int(received_at)
-    if provider != "csv" and collector.offline_since(conn) is None:
+    if provider == "csv":
+        # Historical CSV imports must never close or delete a live open "thermostat offline" gap.
+        payload = {"provider": provider, "sample": asdict(sample)}
+        raw_id = collector.store_raw(conn, "live", payload, ts_i)
+        prev = collector._latest_sample(conn, ts_i)
+        if prev is None or not same_state(sample, prev):
+            with conn:
+                collector._insert_sample(conn, sample, raw_id)
+        return raw_id
+    if collector.offline_since(conn) is None:
         prev = collector._latest_sample(conn, ts_i)
         if prev is not None and same_state(sample, prev):
             last_raw = conn.execute(
@@ -112,19 +121,53 @@ class SourceBase:
             "connected": False, "last_event_ts": None, "last_error": None, "auth_failed": False,
             "parse_error_ts": [],
         }
-        row = conn.execute("SELECT MAX(received_at) FROM raw_event WHERE source IN ('live', 'record')").fetchone()
-        self._last_event: int | None = row[0]
+        row = conn.execute(
+            "SELECT id, received_at FROM raw_event WHERE source IN ('live', 'record') ORDER BY received_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+        self._last_event: int | None = None if row is None else int(row["received_at"])
+        self._last_stored_ts: int | None = self._last_event
+        self._last_raw_id: int | None = None if row is None else int(row["id"])
+        self._last_sample: Sample | None = None
         self._cause = "unknown"
+
+    def _flush_suppressed(self) -> None:
+        """Persist the latest suppressed unchanged reading so an outage after a suppressed window never looks longer
+        than it was (and never turns a sub-gap outage into a false gap on replay or restart)."""
+        if (
+            self._last_sample is None
+            or self._last_event is None
+            or (self._last_stored_ts is not None and self._last_event <= self._last_stored_ts)
+        ):
+            return
+        payload = {"provider": self.provider, "sample": asdict(self._last_sample)}
+        raw_id = collector.store_raw(self.conn, "live", payload, self._last_event)
+        self._last_raw_id = raw_id
+        self._last_stored_ts = self._last_event
 
     def record(self, sample: Sample) -> None:
         ts = int(self.now())
+        if (
+            self._last_stored_ts is not None
+            and ts - self._last_stored_ts > self.gap_after_s
+            and self._last_event is not None
+            and self._last_event > self._last_stored_ts
+        ):
+            self._flush_suppressed()
         heard = collector.note_heard(self.conn, self._last_event, ts, self._cause, self.gap_after_s)
-        store_sample(self.conn, self.provider, sample, ts)
+        raw_id = store_sample(self.conn, self.provider, sample, ts)
+        if raw_id != self._last_raw_id:
+            self._last_raw_id = raw_id
+            self._last_stored_ts = ts
         self._last_event = heard
+        self._last_sample = sample
         self._cause = "unknown"
         self.status.update(connected=True, last_event_ts=ts, last_error=None, auth_failed=False)
 
     def note_error(self, message: str, *, auth: bool = False, network: bool = False) -> None:
+        try:
+            self._flush_suppressed()
+        except sqlite3.Error:
+            log.debug("could not flush suppressed heartbeat before error", exc_info=True)
         self._cause = "sign-in" if auth else "network" if network else "cloud"
         self.status.update(connected=False, last_error=message, auth_failed=auth or self.status["auth_failed"])
         log.warning("%s: %s", self.provider, message)

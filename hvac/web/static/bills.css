@@ -1,4 +1,4 @@
-/* "Electric bills" page only; the colours and type come from app.css. */
+/* "Electric bills" page only; the colors and type come from app.css. */
 .bl-section { max-width: 72rem; }
 .bl-upload { display: flex; flex-direction: column; gap: .3rem; margin-bottom: .5rem; }
 .bl-upload input { max-width: 100%; }

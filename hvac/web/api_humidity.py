@@ -40,13 +40,34 @@ def _scatter(result) -> dict:
     return {"dates": dw.get("dates", []), "dW": dw.get("dW", []), "dT": dw.get("dT", [])}
 
 
+def _slice_samples(samples: pd.DataFrame, start: pd.Timestamp) -> pd.DataFrame:
+    """Slice ``samples`` to ``[start, ...)`` while preserving the carry-forward row at ``start`` and ``attrs``."""
+    if len(samples) == 0:
+        return samples
+    in_win = samples[samples.index >= start]
+    if len(in_win) == 0 or in_win.index[0] > start:
+        prior = samples[samples.index < start]
+        if len(prior) > 0:
+            carry = prior.iloc[[-1]].copy()
+            carry.index = pd.DatetimeIndex([start], name=samples.index.name)
+            sliced = pd.concat([carry, in_win]) if len(in_win) > 0 else carry
+            sliced.attrs = dict(samples.attrs)
+            return sliced
+    sliced = in_win.copy()
+    sliced.attrs = dict(samples.attrs)
+    return sliced
+
+
 def build_humidity(conn: sqlite3.Connection, now: pd.Timestamp) -> dict:
     tz = get_tz(conn)
     air, summer = engine.latest(conn, humidity.AIR_EXCHANGE), engine.latest(conn, humidity.MOISTURE_SUMMER)
+    max_days = max(COMFORT_WINDOWS)
+    samples_all = load_samples(conn, now - pd.Timedelta(days=max_days), now)
     comfort = []
     for d in COMFORT_WINDOWS:
         start = now - pd.Timedelta(days=d)
-        c = humidity.comfort_hours(load_samples(conn, start, now), start, now)
+        sub = samples_all if d == max_days else _slice_samples(samples_all, start)
+        c = humidity.comfort_hours(sub, start, now)
         comfort.append({"days": d, **c})
     return {
         "tz": tz.key,

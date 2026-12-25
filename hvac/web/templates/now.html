@@ -2,6 +2,17 @@
 {% block content %}
 <div id="now-cards">
 
+<div id="wall-bar" class="wall-bar" role="region" aria-label="Wall display bar">
+  <div class="wall-bar-left">
+    <span id="wall-clock" class="wall-clock">--:--</span>
+    <span id="wall-out" class="wall-out"></span>
+  </div>
+  <div class="wall-bar-actions">
+    <button type="button" id="wall-lock-btn" class="btn" aria-pressed="false" title="Lock thermostat controls for guests">Guest Lock</button>
+    <button type="button" id="wall-exit-btn" class="btn" title="Exit Wall Mode">Exit Wall</button>
+  </div>
+</div>
+
 <section class="today">
   <div class="today-top">
     <div>
@@ -24,7 +35,7 @@
       </div>
     </div>
     <div id="day-chart" role="img" aria-label="Recent outside and inside temperature, and when the heat pump ran"></div>
-    <p class="day-key"><span class="k-out">Outside, coloured by temperature</span><span class="k-in">Inside</span><span class="k-set">Set to</span><span class="k-run">Running</span><span id="key-aux" class="k-aux" hidden>Backup heat</span><span id="key-cool" class="k-cool" hidden>Cooling</span><em id="key-rooms"></em></p>
+    <p class="day-key"><span class="k-out">Outside, colored by temperature</span><span class="k-in">Inside</span><span class="k-set">Set to</span><span class="k-run">Running</span><span id="key-aux" class="k-aux" hidden>Backup heat</span><span id="key-cool" class="k-cool" hidden>Cooling</span><em id="key-rooms"></em></p>
   </div>
 </section>
 
@@ -84,16 +95,31 @@
       <details class="ctrl-log-details ctrl-sched-details">
         <summary>Autopilot schedule &amp; targets</summary>
         <form id="ctrl-ap-form" class="ctrl-sched-grid">
+          <div id="ctrl-sched-bar" class="ctrl-sched-bar" aria-label="24-hour schedule preview"></div>
           <label>Home heat (°F)<input type="number" name="home_heat" min="55" max="80" step="1"></label>
           <label>Sleep heat (°F)<input type="number" name="sleep_heat" min="55" max="80" step="1"></label>
           <label>Home cool (°F)<input type="number" name="home_cool" min="62" max="88" step="1"></label>
           <label>Sleep cool (°F)<input type="number" name="sleep_cool" min="62" max="88" step="1"></label>
-          <label>Sleep start (0–23h)<input type="number" name="sleep_start" min="0" max="23" step="1"></label>
-          <label>Sleep end (0–23h)<input type="number" name="sleep_end" min="0" max="23" step="1"></label>
+          <label>Sleep start<select name="sleep_start">
+            <option value="0">12:00 AM</option><option value="1">1:00 AM</option><option value="2">2:00 AM</option><option value="3">3:00 AM</option>
+            <option value="4">4:00 AM</option><option value="5">5:00 AM</option><option value="6">6:00 AM</option><option value="7">7:00 AM</option>
+            <option value="8">8:00 AM</option><option value="9">9:00 AM</option><option value="10">10:00 AM</option><option value="11">11:00 AM</option>
+            <option value="12">12:00 PM</option><option value="13">1:00 PM</option><option value="14">2:00 PM</option><option value="15">3:00 PM</option>
+            <option value="16">4:00 PM</option><option value="17">5:00 PM</option><option value="18">6:00 PM</option><option value="19">7:00 PM</option>
+            <option value="20">8:00 PM</option><option value="21">9:00 PM</option><option value="22">10:00 PM</option><option value="23">11:00 PM</option>
+          </select></label>
+          <label>Sleep end<select name="sleep_end">
+            <option value="0">12:00 AM</option><option value="1">1:00 AM</option><option value="2">2:00 AM</option><option value="3">3:00 AM</option>
+            <option value="4">4:00 AM</option><option value="5">5:00 AM</option><option value="6">6:00 AM</option><option value="7">7:00 AM</option>
+            <option value="8">8:00 AM</option><option value="9">9:00 AM</option><option value="10">10:00 AM</option><option value="11">11:00 AM</option>
+            <option value="12">12:00 PM</option><option value="13">1:00 PM</option><option value="14">2:00 PM</option><option value="15">3:00 PM</option>
+            <option value="16">4:00 PM</option><option value="17">5:00 PM</option><option value="18">6:00 PM</option><option value="19">7:00 PM</option>
+            <option value="20">8:00 PM</option><option value="21">9:00 PM</option><option value="22">10:00 PM</option><option value="23">11:00 PM</option>
+          </select></label>
           <label>Manual yield (h)<input type="number" name="override_hours" min="0.5" max="24" step="0.5"></label>
           <label>Max pre-heat (+°F)<input type="number" name="max_boost_f" min="0" max="3" step="1"></label>
           <div class="ctrl-sched-actions">
-            <button type="submit" class="btn small">Save targets</button>
+            <button type="submit" class="btn btn-primary small">Save targets</button>
             <span id="ctrl-ap-save-msg" class="hint" role="status"></span>
           </div>
         </form>
@@ -109,7 +135,10 @@
 <section id="now-power" hidden>
   <h2 class="ask">How much electricity has it used today?</h2>
   <div class="answer"><p id="now-power-today"></p><p id="now-power-sub" class="more"></p></div>
-  <p class="details">Measured by the power monitor. More on the <a href="/power">Power and cost</a> page.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Measured directly by your power monitor on the heat pump's circuit. Daily totals, temperature draw curves, and costs are on the <a href="/power">Power and cost</a> page.</p>
+    <p class="explain-tech explain-note">Trapezoidal integration of live electrical watts over consecutive samples with gap censoring &gt; 10&nbsp;min (missing intervals are never filled or counted as zero). Full temperature-bin and standby breakdowns on <a href="/power">Power and cost</a>.</p>
+  </div>
 </section>
 
 <div class="cols">
@@ -133,7 +162,10 @@
         <div id="cool-meter-bar" class="meter-bar" role="progressbar" aria-label="Cooling days recorded" aria-valuemin="0"><i id="cool-meter-fill"></i><b id="cool-meter-mark"></b></div>
         <div class="meter-key"><span>0</span><span id="cool-meter-early"></span><span id="cool-meter-full"></span></div>
       </div>
-      <p class="details">Minutes of cooling it takes for each degree-day warmer than the point where cooling starts. Lower is better.</p>
+      <div class="explain-pair">
+        <p class="explain-plain">Minutes of cooling it takes for each degree warmer it gets outside. Lower means the house blocks summer heat well. More on the <a href="/performance">Performance</a> page.</p>
+        <p class="explain-tech explain-note">ASHRAE 3P/2P cooling baseline using hourly cooling degree-days CDD = Σ max(0, T<sub>eff</sub> − T<sub>b,cool</sub>)/24 with an outdoor dew-point latent term when collinearity (VIF ≤ 10) permits. <a href="/performance">Full cooling model</a>.</p>
+      </div>
       <p id="now-coolyear" class="details"></p>
     </div>
     <div id="now-year">
@@ -154,10 +186,18 @@
     <section id="now-sun-card" hidden>
       <h2 id="now-sun-ask" class="ask">How much did the sun help today?</h2>
       <div class="details"><p id="now-sun"></p><p id="now-sun-sub"></p></div>
+      <div class="explain-pair">
+        <p class="explain-plain">Shows how much less your heat pump ran today thanks to sunlight warming the house. Details on the <a href="/sun">Sun</a> page.</p>
+        <p class="explain-tech explain-note">Today's transposed south-wall solar gain (<code>wall_s_kwh</code>, Perez sky model) multiplied by the heating baseline solar coefficient β<sub>sun</sub> (min per kWh/m²). <a href="/sun">Solar gain details</a>.</p>
+      </div>
     </section>
     <section id="now-unlocking" hidden>
       <h2 class="ask">Unlocking soon</h2>
       <div id="now-unlock-list" class="unlock-list"></div>
+      <div class="explain-pair">
+        <p class="explain-plain">Some checks need enough varied weather before they become reliable. Each bar tracks how close the next check is to unlocking.</p>
+        <p class="explain-tech explain-note">Minimum usable-day gates (≥ 95% daily coverage, no accepted exclusion tags or config changes) ensure adequate statistical power and finite HAC standard errors before displaying estimates.</p>
+      </div>
     </section>
   </div>
 </div>
@@ -187,7 +227,7 @@
 <section class="linkline">
   <h2 class="ask">Is data coming in?</h2>
   <div class="answer"><p id="now-link"></p><p id="now-link-sub" class="more"></p></div>
-  <p class="details">This page refreshes every 15 seconds. <span id="now-updated"></span></p>
+  <p class="details"><span id="now-live-mode">Live updates active.</span> <span id="now-updated"></span></p>
 </section>
 </div>
 {% endblock %}

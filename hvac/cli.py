@@ -109,19 +109,38 @@ register("settings", "list settings, or `settings set KEY VALUE`", _settings_arg
 
 def _login(args: argparse.Namespace) -> int:
     import asyncio
+    from datetime import datetime, timezone
     import getpass
+    from zoneinfo import ZoneInfo
 
     import aiohttp
 
     from hvac.cloud.client import CieloClient, CloudError
+    from hvac.runner import build_connector
 
     email = input("SmartHVAC / MRCOOL account email: ").strip()
     print("Nothing will appear on screen while you type; press Enter when done.")
     password = getpass.getpass("Password: ")
 
+    tz_offset = "-05:00"
+    conn = db.connect()
+    try:
+        tz_name = config.get_setting(conn, "tz") or "America/New_York"
+        try:
+            zone = ZoneInfo(tz_name)
+        except Exception:
+            zone = ZoneInfo("America/New_York")
+        off = datetime.now(timezone.utc).astimezone(zone).strftime("%z")
+        if len(off) == 5:
+            tz_offset = f"{off[:3]}:{off[3:]}"
+    finally:
+        conn.close()
+
     async def go() -> None:
-        async with aiohttp.ClientSession() as http:
-            await CieloClient(http, config.data_dir() / "session.json").login(email, password)
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=30), connector=build_connector()
+        ) as http:
+            await CieloClient(http, config.data_dir() / "session.json").login(email, password, tz=tz_offset)
 
     try:
         asyncio.run(go())
@@ -184,9 +203,16 @@ def _collect(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     async def go() -> None:
+        from hvac.runner import build_connector
+
         conn = db.connect()
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as http:
-            await factory.build_thermostat(conn, http).run(asyncio.Event())
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=30), connector=build_connector()
+            ) as http:
+                await factory.build_thermostat(conn, http).run(asyncio.Event())
+        finally:
+            conn.close()
 
     try:
         asyncio.run(go())
@@ -338,7 +364,11 @@ def _weather(args: argparse.Namespace) -> int:
             return 2
 
     async def go(conn) -> None:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as http:
+        from hvac.runner import build_connector
+
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=60), connector=build_connector()
+        ) as http:
             jobs = WeatherJobs(conn, http)
             if args.action == "fetch":
                 print(f"stored: {await jobs.refresh_recent()}")
@@ -353,12 +383,19 @@ def _weather(args: argparse.Namespace) -> int:
                 from datetime import datetime, timezone
                 from zoneinfo import ZoneInfo
 
-                tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
-                if args.start and args.end:
-                    s_start, s_end = date.fromisoformat(args.start), date.fromisoformat(args.end)
+                try:
+                    tz = ZoneInfo(config.get_setting(conn, "tz") or "America/New_York")
+                except Exception:
+                    tz = ZoneInfo("America/New_York")
+                today = datetime.now(timezone.utc).astimezone(tz).date()
+                if args.start:
+                    s_start = date.fromisoformat(args.start)
+                    s_end = date.fromisoformat(args.end) if args.end else today
+                    if s_start > s_end:
+                        raise ValueError("START must not be after END")
                 else:
                     first = conn.execute("SELECT MIN(ts) FROM sample").fetchone()[0]
-                    s_end = datetime.now(timezone.utc).astimezone(tz).date()
+                    s_end = today
                     s_start = datetime.fromtimestamp(first, tz).date() if first is not None else s_end
                 hist_counts = await jobs.backfill_station(s_start, s_end)
                 rec_counts = await jobs.refresh_station()
@@ -402,25 +439,32 @@ register("house", 'the house: `locate "ADDRESS"`, `pick WAY`, `front DEGREES`, `
 
 def _run_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-web", action="store_true", help="collector and jobs only, no dashboard")
+    p.add_argument("--watchdog", action="store_true",
+                   help="exit 0 cleanly if another instance already holds hvac.lock (used by Task Scheduler)")
+    p.add_argument("--data-dir", default=None, help="override HVAC_DATA data folder for this run")
 
 
 def _run(args: argparse.Namespace) -> int:
+    import os
+
     from hvac.runner import run_main
 
-    return run_main(with_web=not args.no_web)
+    if args.data_dir:
+        os.environ["HVAC_DATA"] = args.data_dir
+    return run_main(with_web=not args.no_web, watchdog=args.watchdog)
 
 
 def _stop(args: argparse.Namespace) -> int:
     from hvac.runner import request_stop
 
-    state = request_stop(config.data_dir(), timeout_s=8.0)
+    state = request_stop(config.data_dir(), timeout_s=15.0)
     if state == "not_running":
         print("HVAC Insight is not running.")
         return 0
     if state == "stopped":
         print("HVAC Insight stopped cleanly.")
         return 0
-    print('HVAC Insight did not stop within 8 seconds (you can also run: schtasks /End /TN "HVAC Insight").')
+    print('HVAC Insight did not stop within 15 seconds (you can also run: schtasks /End /TN "HVAC Insight").')
     return 1
 
 

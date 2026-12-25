@@ -8,12 +8,13 @@ and stores the chosen pairing's ratings. Nothing here talks to the thermostat.
 """
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 
 from fastapi import APIRouter, Body, HTTPException, Request
 
 from hvac import equipment_specs as specs
-from hvac.web.app import db_session, register_router, render_page
+from hvac.web.app import connection_factory, db_session, register_router, render_page
 
 router = APIRouter()
 
@@ -40,13 +41,13 @@ def _text(payload: dict, key: str, required: bool = True) -> str:
     return value.strip()
 
 
-async def _lookup(model: str) -> tuple[str, list[dict]]:
+async def _lookup(model: str, http=None) -> tuple[str, list[dict]]:
     try:
         clean = specs.clean_model(model)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     try:
-        return clean, await specs.lookup(clean)
+        return clean, await specs.lookup(clean, http=http)
     except specs.SpecsError as exc:
         raise HTTPException(502, str(exc)) from None
 
@@ -58,27 +59,39 @@ def api_heatpump(request: Request):
 
 
 @router.post("/api/heatpump/lookup")
-async def api_heatpump_lookup(payload: dict = Body(...)):
-    model, rows = await _lookup(_text(payload, "model"))
+async def api_heatpump_lookup(request: Request, payload: dict = Body(...)):
+    ctx = request.app.state.ctx
+    http = ctx.http if ctx is not None else None
+    model, rows = await _lookup(_text(payload, "model"), http=http)
     return {"model": model, "rows": rows}
 
 
 @router.post("/api/heatpump/apply")
 async def api_heatpump_apply(request: Request, payload: dict = Body(...)):
     model_text, indoor, ahri = _text(payload, "model"), _text(payload, "indoor"), _text(payload, "ahri", required=False)
-    model, rows = await _lookup(model_text)
+    ctx = request.app.state.ctx
+    http = ctx.http if ctx is not None else None
+    model, rows = await _lookup(model_text, http=http)
     hits = specs.matches(rows, indoor, ahri)
     if not hits:
         raise HTTPException(404, f"ENERGY STAR has no certified pairing of {model} with indoor unit {indoor}"
                                  + (f" and AHRI number {ahri}" if ahri else ""))
     if len(hits) > 1:
         raise HTTPException(404, f"{model} with {indoor} has {len(hits)} certified pairings; choose one by its AHRI number")
-    with db_session(request) as conn:
-        stored = specs.apply(conn, hits[0])
-        out = build_heatpump(conn)
-    out["stored"] = {k: v for k, v in stored.items() if not k.startswith("_")}
-    out["kept"], out["recompute"] = stored["_kept"], stored["_recompute"]
-    return out
+    factory = connection_factory(request)
+
+    def _store():
+        conn = factory()
+        try:
+            stored = specs.apply(conn, hits[0])
+            out = build_heatpump(conn)
+            out["stored"] = {k: v for k, v in stored.items() if not k.startswith("_")}
+            out["kept"], out["recompute"] = stored["_kept"], stored["_recompute"]
+            return out
+        finally:
+            conn.close()
+
+    return await asyncio.to_thread(_store)
 
 
 @router.get("/heatpump", include_in_schema=False, name="page_heatpump")

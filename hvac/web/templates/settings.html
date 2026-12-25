@@ -2,7 +2,10 @@
 {% block content %}
 <section>
   <h1 class="ask">What should the app know about the house?</h1>
-  <p class="details">Location and time zone drive the weather and the sun; the rated outputs turn the thermal model into BTU/h.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Location and time zone drive local weather and sun angles; optional details like elevation, nearby airport weather station, and duct efficiency fine-tune your heat-loss and BTU/h figures.</p>
+    <p class="explain-tech explain-note"><code>duct_efficiency</code> (default 0.85) scales rated heat-pump output into net delivered indoor heat when anchoring 2R2C UA/C<sub>a</sub>; <code>elevation_m</code> computes barometric pressure for humidity ratios when surface pressure is absent; an active airport METAR station provides observed outdoor temperature and calibrates Open-Meteo TMY month×hour bias.</p>
+  </div>
   <form id="settings-form" class="form form-grid" autocomplete="off"></form>
   <p id="settings-msg" role="status"></p>
 </section>

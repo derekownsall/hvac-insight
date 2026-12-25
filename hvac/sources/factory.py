@@ -54,7 +54,9 @@ async def http_session(shared=None):
     if shared is not None:
         yield shared
         return
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+    from hvac.runner import build_connector
+
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), connector=build_connector()) as session:
         yield session
 
 

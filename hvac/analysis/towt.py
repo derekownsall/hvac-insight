@@ -79,6 +79,8 @@ SUGGEST_LOOKBACK_DAYS = 14
 _FEATURES = ("temp", "ghi", "wind")
 EWM_TAU_H = 8.0                 # thermal-mass lag time constant (hours) for exponentially weighted outdoor temp
 _EWM_ALPHA = 1.0 - math.exp(-1.0 / EWM_TAU_H)
+RIDGE_BIN_LAMBDA = 0.5          # mild L2 shrinkage on hour-of-week dummy deviations from their mean
+AUX_MAX_FRAC = 0.05             # exclude auxiliary-heat hours above this fraction from training
 
 
 @dataclass
@@ -209,10 +211,10 @@ def _features_ok(hours: pd.DataFrame) -> np.ndarray:
     return np.isfinite(t) & np.isfinite(g) & np.isfinite(w)
 
 
-def _valid_mask(hours: pd.DataFrame, mode: str) -> np.ndarray:
+def _valid_mask(hours: pd.DataFrame, mode: str, tz: str = DEFAULT_TZ) -> np.ndarray:
     """Hours the model may learn from or be judged on: in this mode, runtime known, weather complete.
-    Idle hours (run_frac == 0) with ``auto`` / ``unknown`` mode are accepted on days that have no opposite-season
-    running hours (never ``off``, which would bias heating/cooling demand downward)."""
+    Idle hours (run_frac == 0) with ``auto`` / ``unknown`` mode are accepted on local days that have no
+    opposite-season running hours (never ``off``, which would bias heating/cooling demand downward)."""
     ok = _features_ok(hours)
     if "run_frac" not in hours.columns:
         return np.zeros(len(hours), dtype=bool)
@@ -225,22 +227,33 @@ def _valid_mask(hours: pd.DataFrame, mode: str) -> np.ndarray:
         if idle_ambig.any():
             opp = "cool" if mode == "heat" else "heat"
             has_opp = pd.Series((mn == opp) & np.isfinite(rf) & (rf > 0.0), index=hours.index)
-            opp_by_day = has_opp.groupby(hours.index.date).transform("any").to_numpy()
+            local_d = _local_dates(hours.index, tz)
+            opp_by_day = has_opp.groupby(local_d).transform("any").to_numpy()
             idle_ambig &= ~opp_by_day
         ok &= (same | idle_ambig)
     return ok
 
 
 # ---------------------------------------------------------------------------------- fit and predict
+def _causal_ewm(hours: pd.DataFrame, mode: str, sp_ref: float, sp_source: str | None, tau_h: float = EWM_TAU_H) -> pd.Series:
+    """Causal thermal-mass EWM series on ``hours`` using a training-only ``(sp_ref, sp_source)``."""
+    if len(hours) == 0:
+        return pd.Series(dtype="float64")
+    teff, _, _ = _effective_temp(hours, mode, sp_ref=sp_ref, sp_source=sp_source)
+    return pd.Series(_ewm_temp(teff, index=hours.index, tau_h=tau_h), index=hours.index)
+
+
 def _solve(
     hours: pd.DataFrame,
     tz: str,
     knots: np.ndarray | None,
     mode: str = "heat",
     precomputed_ewm: pd.Series | None = None,
+    sp_ref: float | None = None,
+    sp_source: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int, np.ndarray, float, str | None, dict]:
     temp_raw, ghi, wind = _arrays(hours)
-    temp_eff, sp_ref, sp_source = _effective_temp(hours, mode)
+    temp_eff, sp_ref_out, sp_source_out = _effective_temp(hours, mode, sp_ref=sp_ref, sp_source=sp_source)
     if precomputed_ewm is not None:
         temp_ewm = precomputed_ewm.reindex(hours.index).to_numpy(dtype="float64")
     else:
@@ -249,14 +262,24 @@ def _solve(
         knots = np.quantile(temp_eff, np.arange(1, N_SEGMENTS) / N_SEGMENTS)
     X = _design(hours.index, temp_eff, ghi, wind, knots, tz, temp_ewm=temp_ewm, mode=mode)
     y = hours["run_frac"].to_numpy(dtype="float64") * 60.0
-    coef, _, rank, _ = np.linalg.lstsq(X, y, rcond=None)
+    rank = int(np.linalg.matrix_rank(X))
+    if RIDGE_BIN_LAMBDA > 0.0:
+        # Shrink hour-of-week dummy deviations toward their mean without penalizing overall intercept
+        p_bins = np.eye(N_BINS) - np.full((N_BINS, N_BINS), 1.0 / N_BINS)
+        pen = np.zeros((N_BINS, X.shape[1]), dtype="float64")
+        pen[:, :N_BINS] = math.sqrt(RIDGE_BIN_LAMBDA) * p_bins
+        X_aug = np.vstack([X, pen])
+        y_aug = np.concatenate([y, np.zeros(N_BINS, dtype="float64")])
+        coef, *_ = np.linalg.lstsq(X_aug, y_aug, rcond=None)
+    else:
+        coef, *_ = np.linalg.lstsq(X, y, rcond=None)
     ranges = {
         "temp": [float(np.nanmin(temp_eff)), float(np.nanmax(temp_eff))],
         "ghi": [float(np.nanmin(ghi)), float(np.nanmax(ghi))],
         "wind": [float(np.nanmin(wind)), float(np.nanmax(wind))],
         "temp_ewm": [float(np.nanmin(temp_ewm)), float(np.nanmax(temp_ewm))],
     }
-    return coef, knots, int(rank), y - X @ coef, sp_ref, sp_source, ranges
+    return coef, knots, rank, y - X @ coef, sp_ref_out, sp_source_out, ranges
 
 
 def fit(hours: pd.DataFrame, mode: str, tz: str = DEFAULT_TZ, only_days=None, robust: bool = True) -> TowtModel:
@@ -264,16 +287,21 @@ def fit(hours: pd.DataFrame, mode: str, tz: str = DEFAULT_TZ, only_days=None, ro
 
     ``only_days`` (naive local dates) restricts the training days; ``robust`` repeats the fit without
     days whose total is a clear outlier. Raises ValueError with fewer than a week of usable hours."""
-    # Precompute EWM outdoor temperature on the full hourly grid BEFORE masking to ``use`` / ``only_days``
-    full_teff, _, _ = _effective_temp(hours, mode)
-    pre_ewm = pd.Series(_ewm_temp(full_teff, index=hours.index), index=hours.index) if len(hours) else None
-    use = _valid_mask(hours, mode)
+    use = _valid_mask(hours, mode, tz)
+    if "aux_frac" in hours.columns:
+        aux = pd.to_numeric(hours["aux_frac"], errors="coerce").fillna(0.0).to_numpy(dtype="float64")
+        use &= aux <= AUX_MAX_FRAC
     if only_days is not None:
         use &= _local_dates(hours.index, tz).isin(list(only_days))
     train = hours[use]
     if len(train) < MIN_FIT_HOURS:
         raise ValueError(f"only {len(train)} usable hours; need at least {MIN_FIT_HOURS}")
-    coef, knots, rank, resid, sp_ref, sp_source, ranges = _solve(train, tz, None, mode=mode, precomputed_ewm=pre_ewm)
+    # Compute sp_ref strictly on training rows (no future leak), then causal EWM on the full hourly grid
+    _, sp_ref_tr, sp_source_tr = _effective_temp(train, mode)
+    pre_ewm = _causal_ewm(hours, mode, sp_ref_tr, sp_source_tr) if len(hours) else None
+    coef, knots, rank, resid, sp_ref, sp_source, ranges = _solve(
+        train, tz, None, mode=mode, precomputed_ewm=pre_ewm, sp_ref=sp_ref_tr, sp_source=sp_source_tr,
+    )
     dropped: list = []
     if robust:
         dates = _local_dates(train.index, tz)
@@ -282,11 +310,13 @@ def fit(hours: pd.DataFrame, mode: str, tz: str = DEFAULT_TZ, only_days=None, ro
         bad = daily.index[np.abs(z) > OUTLIER_Z]
         keep = ~dates.isin(bad)
         if len(bad) and keep.sum() >= max(MIN_FIT_HOURS, 0.75 * len(train)):
+            train = train[keep]
+            _, sp_ref_tr2, sp_source_tr2 = _effective_temp(train, mode)
+            pre_ewm2 = _causal_ewm(hours, mode, sp_ref_tr2, sp_source_tr2) if len(hours) else None
             coef, knots, rank, _, sp_ref, sp_source, ranges = _solve(
-                train[keep], tz, None, mode=mode, precomputed_ewm=pre_ewm
+                train, tz, None, mode=mode, precomputed_ewm=pre_ewm2, sp_ref=sp_ref_tr2, sp_source=sp_source_tr2,
             )
             dropped = [d.date().isoformat() for d in bad]
-            train = train[keep]
     n_days = int(_local_dates(train.index, tz).nunique())
     return TowtModel(
         mode=mode, tz=tz, knots=knots, coef=coef, rank=rank, n_hours=len(train), n_days=n_days,
@@ -354,13 +384,19 @@ def _band(resid) -> tuple[float, float]:
     return float(lo), float(hi)
 
 
-def expected_days(model: TowtModel, hours: pd.DataFrame, resid_daily: np.ndarray) -> pd.DataFrame:
+def expected_days(
+    model: TowtModel,
+    hours: pd.DataFrame,
+    resid_daily: np.ndarray,
+    *,
+    precomputed_ewm: pd.Series | None = None,
+) -> pd.DataFrame:
     """Per local day (naive date index): ``expected_min``, ``actual_min``, ``hours`` (judged hours),
     ``lo95``, ``hi95``. Only hours in the model's mode with known runtime and weather count, on both
     sides; days with fewer than 22 of them are left out. The band is the empirical 2.5 / 97.5 percent
     of ``resid_daily`` (training-day actual - expected) added to the expectation."""
-    pred = predict_hours(model, hours)
-    ok = _valid_mask(hours, model.mode) & pred.notna().to_numpy()
+    pred = predict_hours(model, hours, precomputed_ewm=precomputed_ewm)
+    ok = _valid_mask(hours, model.mode, model.tz) & pred.notna().to_numpy()
     sel = hours[ok]
     dates = _local_dates(sel.index, model.tz)
     work = pd.DataFrame(
@@ -383,7 +419,7 @@ def forecast_runtime(model: TowtModel, forecast_hours: pd.DataFrame) -> pd.DataF
 
 
 # ---------------------------------------------------------------------------------- analysis
-def _oof_residuals(valid: pd.DataFrame, mode: str, tz: str, days: list) -> pd.Series:
+def _oof_residuals(hours: pd.DataFrame, valid: pd.DataFrame, mode: str, tz: str, days: list) -> pd.Series:
     """Daily residuals (actual - expected) of ``days`` with each 7-day block predicted by a model fitted
     on the other days."""
     dates = _local_dates(valid.index, tz)
@@ -394,30 +430,37 @@ def _oof_residuals(valid: pd.DataFrame, mode: str, tz: str, days: list) -> pd.Se
         if len(rest) < MIN_PRIOR_DAYS:
             continue
         try:
-            model = fit(valid, mode, tz, only_days=rest)
+            model = fit(hours, mode, tz, only_days=rest)
         except ValueError:
             continue
-        table = expected_days(model, valid[dates.isin(block)], np.zeros(0))
+        ewm = _causal_ewm(hours, mode, model.sp_ref, model.sp_source, model.ewm_tau_h)
+        table = expected_days(model, valid[dates.isin(block)], np.zeros(0), precomputed_ewm=ewm)
         out.append(table["actual_min"] - table["expected_min"])
     return pd.concat(out) if out else pd.Series(dtype="float64")
 
 
-def drift_alarms(resid, expect) -> list[int]:
+def drift_alarms(resid, expect, *, dates=None) -> list[int]:
     """Indices of CUSUM drift alarms on daily residuals ``resid`` (actual - expected minutes, in time order) with
-    the expected minutes ``expect`` (see the module note); none before ``MIN_DRIFT_REFERENCE`` residuals."""
+    the expected minutes ``expect`` (see the module note); none before ``MIN_DRIFT_REFERENCE`` residuals.
+    CUSUM runs strictly after the calibration reference window ``[:DRIFT_REFERENCE_DAYS]``."""
     r = np.asarray(resid, dtype="float64")
     if len(r) < MIN_DRIFT_REFERENCE:
         return []
     ref = r[:DRIFT_REFERENCE_DAYS]
+    exp_ref = np.asarray(expect, dtype="float64")[:DRIFT_REFERENCE_DAYS]
     centre = float(np.median(ref))
     sigma = 1.4826 * float(np.median(np.abs(ref - centre)))
-    sigma = max(sigma, 5.0, 0.04 * float(np.median(np.asarray(expect, dtype="float64"))))
-    rho = min(max(lag1_autocorr(ref - centre), 0.0), 0.9)
+    sigma = max(sigma, 5.0, 0.04 * float(np.median(exp_ref)))
+    ref_dates = None if dates is None else dates[:DRIFT_REFERENCE_DAYS]
+    rho = min(max(lag1_autocorr(ref - centre, dates=ref_dates), 0.0), 0.9)
     sigma *= float(np.sqrt((1 + rho) / (1 - rho)))
-    return cusum((r - centre) / sigma, k=CUSUM_K, h=CUSUM_H)
+    z = (r - centre) / sigma
+    if len(z) <= DRIFT_REFERENCE_DAYS:
+        return []
+    return [DRIFT_REFERENCE_DAYS + i for i in cusum(z[DRIFT_REFERENCE_DAYS:], k=CUSUM_K, h=CUSUM_H)]
 
 
-def _drift(valid: pd.DataFrame, mode: str, tz: str, days: list) -> list[str]:
+def _drift(hours: pd.DataFrame, valid: pd.DataFrame, mode: str, tz: str, days: list) -> list[str]:
     """Dates of CUSUM alarms on rolling-origin daily residuals (see the module note)."""
     if len(days) < MIN_PRIOR_DAYS + MIN_DRIFT_REFERENCE:
         return []
@@ -431,16 +474,17 @@ def _drift(valid: pd.DataFrame, mode: str, tz: str, days: list) -> list[str]:
         if not (seen.min() - DRIFT_TEMP_MARGIN_F <= t <= seen.max() + DRIFT_TEMP_MARGIN_F):
             continue  # outside the weather the model was trained on: an extrapolation, not evidence of drift
         try:
-            model = fit(valid, mode, tz, only_days=train)
+            model = fit(hours, mode, tz, only_days=train)
         except ValueError:
             continue
-        table = expected_days(model, valid[dates == days[i]], np.zeros(0))
+        ewm = _causal_ewm(hours, mode, model.sp_ref, model.sp_source, model.ewm_tau_h)
+        table = expected_days(model, valid[dates == days[i]], np.zeros(0), precomputed_ewm=ewm)
         if len(table) == 0:
             continue
         resid.append(float(table["actual_min"].iloc[0] - table["expected_min"].iloc[0]))
         expect.append(float(table["expected_min"].iloc[0]))
         when.append(days[i])
-    return [when[i].date().isoformat() for i in drift_alarms(resid, expect)]
+    return [when[i].date().isoformat() for i in drift_alarms(resid, expect, dates=when)]
 
 
 def _modes_run(hours: pd.DataFrame) -> list[str]:
@@ -462,10 +506,7 @@ def _reason(days: pd.DataFrame, date: pd.Timestamp):
 
 def _evaluate_mode(hours: pd.DataFrame, days: pd.DataFrame, tz: str, mode: str) -> AnalysisResult:
     """``evaluate`` for one mode."""
-    # Precompute thermal-mass EWM on the full hourly grid before masking to valid/fold subsets
-    full_teff, _, _ = _effective_temp(hours, mode)
-    hours_ewm = hours.assign(_pre_ewm=_ewm_temp(full_teff, index=hours.index))
-    valid = hours_ewm[_valid_mask(hours_ewm, mode)]
+    valid = hours[_valid_mask(hours, mode, tz)]
     dates = _local_dates(valid.index, tz)
     per_day = pd.Series(1, index=dates).groupby(level=0).sum()
     usable = list(per_day.index[per_day >= MIN_HOURS_PER_DAY])
@@ -480,18 +521,20 @@ def _evaluate_mode(hours: pd.DataFrame, days: pd.DataFrame, tz: str, mode: str) 
     final_days = train[-TRAIN_DAYS:]
     holdout = train[-HOLDOUT_DAYS:]
     before = train[:-HOLDOUT_DAYS][-TRAIN_DAYS:]
-    held = fit(valid, mode, tz, only_days=before)
+    held = fit(hours, mode, tz, only_days=before)
+    held_ewm = _causal_ewm(hours, mode, held.sp_ref, held.sp_source, held.ewm_tau_h)
     hold_rows = valid[dates.isin(holdout)]
-    pred = predict_hours(held, hold_rows)
+    pred = predict_hours(held, hold_rows, precomputed_ewm=held_ewm)
     y = hold_rows["run_frac"].to_numpy(dtype="float64") * 60.0
     cv, bias = cv_rmse(y, pred.to_numpy(), 0), nmbe(y, pred.to_numpy(), 0)
     quality = grade(cv, bias, "hourly")
 
-    model = fit(valid, mode, tz, only_days=final_days)
-    oof = _oof_residuals(valid, mode, tz, final_days)
+    model = fit(hours, mode, tz, only_days=final_days)
+    model_ewm = _causal_ewm(hours, mode, model.sp_ref, model.sp_source, model.ewm_tau_h)
+    oof = _oof_residuals(hours, valid, mode, tz, final_days)
     q_lo, q_hi = _band(oof)
     shown_days = usable[-SHOWN_DAYS:]
-    table = expected_days(model, valid[dates.isin(shown_days)], oof.to_numpy())
+    table = expected_days(model, valid[dates.isin(shown_days)], oof.to_numpy(), precomputed_ewm=model_ewm)
     entries = []
     for date, row in table.iterrows():
         reason = _reason(days, date)
@@ -506,7 +549,7 @@ def _evaluate_mode(hours: pd.DataFrame, days: pd.DataFrame, tz: str, mode: str) 
             "date": date.date().isoformat(), "mode": mode, "actual": round(actual, 1), "expected": round(expected, 1),
             "lo": round(float(row["lo95"]), 1), "hi": round(float(row["hi95"]), 1), "flag": flag, "excluded": reason,
         })
-    alarms = _drift(valid, mode, tz, train)
+    alarms = _drift(hours, valid, mode, tz, train)
     return AnalysisResult(
         kind=KIND, ok=True, n=len(final_days), grade=quality,
         values={"train_days": float(len(final_days)), "band_lo_min": q_lo, "band_hi_min": q_hi},
@@ -562,11 +605,24 @@ def run_expected(inp) -> AnalysisResult:
     stored as a side effect (a failure there never costs the result)."""
     result = expected_vs_actual(inp)
     try:
+        from hvac.analysis import engine
+
         tz = inp.settings.get("tz") or DEFAULT_TZ
         today = pd.Timestamp(inp.end).tz_convert(tz).tz_localize(None).normalize() if pd.Timestamp(inp.end).tzinfo else pd.Timestamp(inp.end).normalize()
         days = inp.days[(inp.days.index < today) & (inp.days.index >= today - pd.Timedelta(days=SUGGEST_LOOKBACK_DAYS))]
         gaps = load_gaps(inp.conn, inp.start, inp.end)
-        found = tagging.suggest(days, inp.samples, inp.cycles, gaps, result, weather_1h=inp.weather_1h, tz=tz)
+        cold_limit_f = None
+        for lim_kind in ("cold_limit_phys", "cold_limit_emp"):
+            lim_res = engine.latest(inp.conn, lim_kind)
+            if lim_res is not None and lim_res.ok and lim_res.values.get("limit_f") is not None:
+                val = float(lim_res.values["limit_f"])
+                if math.isfinite(val):
+                    cold_limit_f = val
+                    break
+        found = tagging.suggest(
+            days, inp.samples, inp.cycles, gaps, result,
+            weather_1h=inp.weather_1h, tz=tz, cold_limit_f=cold_limit_f,
+        )
         tagging.store_suggestions(inp.conn, found)
     except Exception:
         log.exception("tag suggestions failed")

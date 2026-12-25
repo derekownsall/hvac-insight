@@ -11,14 +11,14 @@
 <section id="rm-rank-box" hidden>
   <h2 class="ask">Which rooms do best?</h2>
   <p class="details">The last 14 days. The room that holds heat best is first.</p>
-  <div class="rm-table"><table id="rm-table"><thead><tr><th>Room</th><th>Average</th><th>Next to the thermostat</th><th>Lost per hour on a 30 °F night</th><th>Daily swing</th><th></th></tr></thead><tbody id="rm-rank"></tbody></table></div>
+  <div class="rm-table"><table id="rm-table"><thead><tr><th scope="col">Room</th><th scope="col">Average</th><th scope="col">Next to the thermostat</th><th scope="col">Lost per hour on a 30&nbsp;°F night</th><th scope="col">Daily swing</th><th scope="col">Actions</th></tr></thead><tbody id="rm-rank"></tbody></table></div>
   <p id="rm-waiting" class="details"></p>
 </section>
 
 <section id="rm-zone-box" hidden>
   <h2 class="ask">What should you set?</h2>
   <div id="rm-zones"></div>
-  <p class="details">These are suggestions. HVAC Insight never changes anything on your thermostat.</p>
+  <p class="details">These are room-balancing suggestions. Connections read live data automatically; optional Manual Control &amp; Thermal Autopilot (Dry-Run by default) only send commands when you choose.</p>
 </section>
 
 <section id="rm-chart-box" hidden>
@@ -39,7 +39,7 @@
     </select></label>
     <label id="rm-ha-temp" hidden>Temperature sensor<select name="entity"></select></label>
     <label id="rm-ha-rh" hidden>Humidity sensor (optional)<select name="humidity_entity"></select></label>
-    <div class="form-actions full"><button type="submit" class="btn-primary">Add thermometer</button><span id="rm-add-note" class="details"></span></div>
+    <div class="form-actions full"><button type="submit" class="btn-primary">Add thermometer</button><span id="rm-add-note" class="details" role="status" aria-live="polite"></span></div>
   </form>
 </section>
 
@@ -50,9 +50,9 @@
     <label>For<select name="sensor"></select></label>
     <label>File<input type="file" name="file" accept=".csv,text/csv" required></label>
     <label><input type="checkbox" name="celsius" value="true"> the file is in °C</label>
-    <button type="submit">Upload</button>
+    <button type="submit" class="btn btn-primary">Upload</button>
   </form>
-  <p id="rm-import-note" class="details"></p>
+  <p id="rm-import-note" class="details" role="status" aria-live="polite"></p>
 </section>
 
 <section id="rm-push-box" hidden>

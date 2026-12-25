@@ -64,6 +64,7 @@ BIN_MIN_HOURS = 3
 MIN_BASELINE_DAYS = 14
 BASELINE_COVERAGE = 0.95       # a day's energy counts only when the monitor covered this much of it
 MIN_COOLING_RUN_DAYS = 5       # ... and cooling must have run on this many of the cooling baseline's days
+ENERGY_UNOBSERVED_B0_MAX = 1.5 # max standby kWh/day when no flat-side days were observed (avoids 20 kWh/day intercept)
 
 RECENT_DAYS = 14               # running days compared ...
 BASE_MIN_DAYS = 30             # ... against at least this many earlier ones
@@ -395,6 +396,7 @@ def _energy_baseline(
         use[columns].assign(**{y: use["kwh"].astype("float64")}),
         hours=hours,
         tz=tz,
+        b0_max=ENERGY_UNOBSERVED_B0_MAX,
     )
     if not fit.ok:
         return refuse(str(fit.refusal).replace("runtime", "energy use"))
@@ -464,7 +466,7 @@ def rising_draw(hours: pd.DataFrame, tz: str) -> dict:
         return {"ok": False, "message": f"only {len(recent)} of the latest {RECENT_DAYS} running days were at outdoor temperatures "
                                         f"the earlier days had seen; {MIN_RECENT_MATCHED} are needed to compare like with like"}
     diff = float(recent.mean() - earlier.mean())
-    rho = min(max(lag1_autocorr(earlier.to_numpy()), 0.0), 0.8)
+    rho = min(max(lag1_autocorr(earlier.to_numpy(), dates=earlier.index), 0.0), 0.8)
     var = max(float(earlier.std()), SD_FLOOR) ** 2 / len(earlier) + max(float(recent.std()), SD_FLOOR) ** 2 / len(recent)
     se = float(np.sqrt(var * (1 + rho) / (1 - rho)))
     dof = len(recent) - 1

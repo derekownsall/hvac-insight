@@ -1,4 +1,4 @@
-/* Setbacks page. Self-contained (the shared app.js is not touched); text goes in with textContent only. */
+/* Setbacks page. Text goes in with textContent only. */
 'use strict';
 (function () {
   const TZ = document.body.dataset.tz || 'UTC';
@@ -16,7 +16,7 @@
   const stamp = ms => ms == null ? '–' : stampFmt.format(ms);
   let names = {};   // preset number -> name, where the thermostat gives names
   const label = p => p === 'all' ? 'All presets' : (p === 'none' || names[p] === 'none' ? 'No preset' : names[p] ? cap(names[p].replace(/_/g, ' ')) : 'Preset ' + p);
-  const bandLabel = b => b === 'all' ? 'all temperatures' : b + ' °F';
+  const bandLabel = b => b === 'all' ? 'all temperatures' : b + '\u00A0°F';
   // the words and element ids that differ between heating and cooling setbacks
   const MODES = {
     heat: { word: 'heating', step: 'drop of the heating setpoint', suffix: '' },
@@ -38,7 +38,7 @@
     const m = all.measured, s = all.simulated;
     const main = (m && m.ok && ok(m.pct)) ? ['measured', m] : (s && s.ok && ok(s.pct)) ? ['simulated', s] : null;
     if (!main) {
-      const why = j.measured.message || j.simulated.message || 'not enough data yet: no setbacks have been analysed';
+      const why = j.measured.message || j.simulated.message || 'not enough data yet: no setbacks have been analyzed';
       return [h('p', { class: 'waiting' }, cap(why) + '. The answer appears once enough setback days and ordinary days have been recorded; the nightly run checks again.')];
     }
     const [how, c] = main;
@@ -75,21 +75,22 @@
     const adv = id('sb-advice');
     // nothing at all for this mode (most homes in the off season): one line, no table. Heating alone keeps its full message.
     if (!seen && (mode === 'cool' || other)) {
-      id('sb-answer').replaceChildren(h('p', { class: 'waiting' }, 'No ' + m.word + ' setbacks to report: no ' + m.step + ' of 2 °F or more lasting an hour has been recorded in the last 120 days.'));
+      id('sb-answer').replaceChildren(h('p', { class: 'waiting' }, 'No ' + m.word + ' setbacks to report: no ' + m.step + ' of 2\u00A0°F or more lasting an hour has been recorded in the last 120 days.'));
       adv.hidden = true;
       document.getElementById('sb-table' + m.suffix + '-section').hidden = true;
       return;
     }
     id('sb-answer').replaceChildren(...answer(j, mode));
     const sameRefusal = !j.measured.ok && !j.simulated.ok && j.measured.message === j.simulated.message;   // already said in the answer
-    if (!sameRefusal) id('sb-status').append(status('Measured', j.measured, m.word + ' days'), status('Simulated', j.simulated, 'setback events'));
+    if (!sameRefusal) id('sb-status').replaceChildren(status('Measured', j.measured, m.word + ' days'), status('Simulated', j.simulated, 'setback events'));
 
-    adv.append(...advice(j.table, mode).map(l => h('li', {}, l)));
+    adv.replaceChildren(...advice(j.table, mode).map(l => h('li', {}, l)));
     adv.hidden = !adv.children.length;
 
     const tbl = id('sb-table');
+    tbl.replaceChildren();
     if (!j.table.length) {
-      tbl.append(h('p', { class: 'waiting' }, 'No rows yet: the table fills in once setbacks have been recorded and analysed.'));
+      tbl.append(h('p', { class: 'waiting' }, 'No rows yet: the table fills in once setbacks have been recorded and analyzed.'));
     } else {
       tbl.append(h('div', { class: 'table-scroll' }, h('table', { class: 'table' },
         h('caption', {}, 'Change in ' + m.word + ' runtime on setback days (90% range and number of days or events)'),
@@ -105,19 +106,21 @@
     if (r.status === 401) { location.assign('/login?next=' + encodeURIComponent(location.pathname + location.search)); return; }
     if (!r.ok) throw new Error('the setback results could not be read (HTTP ' + r.status + ')');
     const j = await r.json();
+    names = j.preset_names || {};
     show(j, 'heat', j.seen.heat, j.seen.cool);
     show(j.cooling, 'cool', j.seen.cool, j.seen.heat);
 
     const ev = document.getElementById('sb-events');
+    ev.replaceChildren();
     if (!j.events.length) {
-      ev.append(h('p', { class: 'waiting' }, 'None yet: no heating setpoint drop or cooling setpoint rise of 2 °F or more lasting an hour has been recorded in the last 120 days. Setbacks show here the day after one happens.'));
+      ev.append(h('p', { class: 'waiting' }, 'None yet: no heating setpoint drop or cooling setpoint rise of 2\u00A0°F or more lasting an hour has been recorded in the last 120 days. Setbacks show here the day after one happens.'));
     } else {
       ev.append(h('div', { class: 'table-scroll' }, h('table', { class: 'table' },
         h('caption', {}, 'The most recent setbacks, newest first'),
         h('thead', {}, h('tr', {}, ['Start', 'End', 'Hours', 'For', 'From °F', 'To °F', 'Preset', 'Back at setpoint after', 'Recovery °F/h'].map(x => h('th', { scope: 'col' }, x)))),
         h('tbody', {}, j.events.map(e => h('tr', {}, h('th', { scope: 'row' }, stamp(e.start)), h('td', {}, stamp(e.end)), h('td', {}, num(e.hours, 1)),
           h('td', { class: 'l' }, cap(MODES[e.mode].word)), h('td', {}, num(e.from_sp, 0)), h('td', {}, num(e.to_sp, 0)), h('td', { class: 'l' }, label(e.preset)),
-          h('td', {}, e.recovery_min == null ? 'not seen' : Math.round(e.recovery_min) + ' min'),
+          h('td', {}, e.recovery_min == null ? 'not seen' : Math.round(e.recovery_min) + '\u00A0min'),
           h('td', {}, num(e.recovery_rate_f_per_h, 1))))))));
     }
   }

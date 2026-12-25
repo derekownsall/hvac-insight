@@ -48,8 +48,35 @@ class BillError(Exception):
 
 
 # ---- the PDF's text --------------------------------------------------------------------------------------------------
+def _guard_run_length(data: bytes, budget: int) -> bytes:
+    out = bytearray()
+    i, n = 0, len(data)
+    while i < n:
+        length = data[i]
+        i += 1
+        if length == 128:
+            break
+        if length < 128:
+            count = length + 1
+            if len(out) + count >= budget:
+                raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+            out.extend(data[i:i + count])
+            i += count
+        else:
+            count = 257 - length
+            if i >= n:
+                break
+            if len(out) + count >= budget:
+                raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+            out.extend(bytes([data[i]]) * count)
+            i += 1
+    return bytes(out)
+
+
 def _guard_page_streams(page) -> None:
-    """Reject oversized or decompression-bomb PDF content streams before ``get_data()`` allocates full buffers."""
+    """Reject oversized or decompression-bomb PDF content streams across all filters before ``get_data()`` allocates full buffers."""
+    from pypdf import filters as pdf_filters
+
     raw_contents = page.get("/Contents") if hasattr(page, "get") else None
     if hasattr(raw_contents, "get_object"):
         raw_contents = raw_contents.get_object()
@@ -79,17 +106,61 @@ def _guard_page_streams(page) -> None:
         flt = st.get("/Filter") if hasattr(st, "get") else None
         if hasattr(flt, "get_object"):
             flt = flt.get_object()
-        filters = [str(f) for f in flt] if isinstance(flt, list) else ([str(flt)] if flt is not None else [])
-        if filters and filters[0] in ("/FlateDecode", "/Fl"):
-            try:
-                dec = zlib.decompressobj()
-                budget = MAX_PAGE_CONTENT + 1 - total_unpacked
-                out = dec.decompress(bytes(raw_data), max(1, budget))
-            except zlib.error:
-                raise BillError(f"This PDF could not be read; it may be damaged. {TYPE_THEM}") from None
-            if len(out) >= budget or dec.unconsumed_tail:
+        if isinstance(flt, list):
+            filters = [str(f.get_object() if hasattr(f, "get_object") else f) for f in flt]
+        elif flt is not None:
+            filters = [str(flt)]
+        else:
+            filters = []
+        if len(filters) > 4:
+            raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+        if not filters:
+            continue
+        cur = bytes(raw_data)
+        for fname in filters:
+            budget = max(1, MAX_PAGE_CONTENT + 1 - total_unpacked)
+            if fname in ("/FlateDecode", "/Fl"):
+                try:
+                    dec = zlib.decompressobj()
+                    out = dec.decompress(cur, budget)
+                except zlib.error:
+                    raise BillError(f"This PDF could not be read; it may be damaged. {TYPE_THEM}") from None
+                if len(out) >= budget or dec.unconsumed_tail:
+                    raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+                cur = out
+            elif fname in ("/LZWDecode", "/LZW"):
+                codec = getattr(pdf_filters, "_LzwCodec", None)
+                if codec is None:
+                    raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+                try:
+                    out = codec(max_output_length=budget).decode(cur)
+                except Exception as exc:
+                    name = type(exc).__name__.lower()
+                    if "limit" in name or "max" in str(exc).lower() or "size" in str(exc).lower():
+                        raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}") from None
+                    raise BillError(f"This PDF could not be read; it may be damaged. {TYPE_THEM}") from None
+                if len(out) >= budget:
+                    raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+                cur = out
+            elif fname in ("/ASCIIHexDecode", "/AHx"):
+                try:
+                    cur = pdf_filters.ASCIIHexDecode.decode(cur)
+                except Exception:
+                    raise BillError(f"This PDF could not be read; it may be damaged. {TYPE_THEM}") from None
+            elif fname in ("/ASCII85Decode", "/A85"):
+                try:
+                    cur = pdf_filters.ASCII85Decode.decode(cur)
+                except Exception:
+                    raise BillError(f"This PDF could not be read; it may be damaged. {TYPE_THEM}") from None
+            elif fname in ("/RunLengthDecode", "/RL"):
+                cur = _guard_run_length(cur, budget)
+            else:
                 raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
-            total_unpacked += len(out)
+            if len(cur) >= budget:
+                raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
+        total_unpacked += len(cur)
+        if total_unpacked > MAX_PAGE_CONTENT:
+            raise BillError(f"A page of this PDF is too complex to read. {TYPE_THEM}")
 
 
 def _page_text(page) -> str:

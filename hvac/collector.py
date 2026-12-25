@@ -219,14 +219,18 @@ def ingest(conn: sqlite3.Connection, raw_id: int, source: str, payload, received
             conn.execute("DELETE FROM gap WHERE end_ts IS NULL AND cause = ? AND start_ts > ?",
                          (OFFLINE_CAUSE, received_at))  # clock stepped back past the open gap's start
     if sample is not None:
+        if sample.status_changed_ts is not None and sample.status_changed_ts <= 0:
+            sample = replace(sample, status_changed_ts=None)
         prev = _latest_sample(conn, received_at)
         if not csv:
             sample = _carry_auto_direction(sample, prev)
+        prev_sc = prev.status_changed_ts if (prev is not None and prev.status_changed_ts is not None and prev.status_changed_ts > 0) else None
+        cur_sc = sample.status_changed_ts
         stale = (
             prev is not None
-            and prev.status_changed_ts is not None
-            and sample.status_changed_ts is not None
-            and sample.status_changed_ts < prev.status_changed_ts
+            and prev_sc is not None
+            and cur_sc is not None
+            and cur_sc < prev_sc
             and received_at - prev.ts < STALE_WINDOW_S
         )
         if not stale and (prev is None or not same_state(sample, prev)):
@@ -234,6 +238,67 @@ def ingest(conn: sqlite3.Connection, raw_id: int, source: str, payload, received
                 _insert_sample(conn, sample, raw_id)
     if dev is not None:
         _check_config(conn, dev, received_at)
+
+
+def _is_keepalive_pong(payload: Any) -> bool:
+    """True for exact keep-alive pong replies from the Cielo WebSocket."""
+    if isinstance(payload, str):
+        return payload.strip().lower() == "pong"
+    if isinstance(payload, dict) and len(payload) == 1:
+        t = payload.get("type")
+        return isinstance(t, str) and t.strip().lower() == "pong"
+    return False
+
+
+def _ack_matches(payload: dict, expected: dict | None, default_mac: str) -> bool:
+    """True when an incoming WebSocket dict confirms a thermostat command."""
+    mac = (expected.get("mac_address") if expected else None) or default_mac
+    if mac and payload.get("mac_address") is not None and not mac_matches(payload.get("mac_address"), mac):
+        return False
+    status = payload.get("status")
+    if isinstance(status, str) and status.lower() in ("error", "fail", "failed"):
+        return False
+    msg_type = payload.get("message_type")
+    if status == "success" or msg_type in ("ActionAck", "Ack"):
+        return True
+    if msg_type == "StateUpdate":
+        if not expected:
+            return True
+        act = payload.get("action")
+        if not isinstance(act, dict):
+            return False
+        exp_mode = expected.get("mode_code")
+        if exp_mode is not None:
+            try:
+                got_mode = int(float(act.get("mode")))
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if got_mode != int(exp_mode):
+                return False
+        ms = act.get("manual_settings") if isinstance(act.get("manual_settings"), dict) else {}
+
+        def _f(v):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+
+        if exp_mode == 3:
+            gh, gc = _f(ms.get("auto_heat_set_point")), _f(ms.get("auto_cool_set_point"))
+            if "heat_sp" in expected and gh is not None and abs(gh - float(expected["heat_sp"])) > 0.5:
+                return False
+            if "cool_sp" in expected and gc is not None and abs(gc - float(expected["cool_sp"])) > 0.5:
+                return False
+        elif exp_mode == 1:
+            gh = _f(ms.get("heat_set_point"))
+            if "heat_sp" in expected and gh is not None and abs(gh - float(expected["heat_sp"])) > 0.5:
+                return False
+        elif exp_mode == 2:
+            gc = _f(ms.get("cool_set_point"))
+            if "cool_sp" in expected and gc is not None and abs(gc - float(expected["cool_sp"])) > 0.5:
+                return False
+        return True
+    return False
 
 
 # ---- the running collector ---------------------------------------------------
@@ -264,27 +329,40 @@ class Collector:
         self._last_config: dict[str, str] | None = None
         self._last_full_record_ts: int | None = None
         self._ws: Any = None
-        self._ack_waiters: list[asyncio.Event] = []
+        self._ack_waiters: list[dict[str, Any]] = []
         self._send_lock = asyncio.Lock()
 
-    async def send_frame(self, payload: dict, ack_timeout: float = 6.0) -> bool:
-        """Send a JSON command frame over the active collector WebSocket and wait for a StateUpdate/Ack."""
+    def _mono(self) -> float:
+        """Monotonic clock for interval timing in production while preserving injectable ``self.now`` in tests."""
+        return time.monotonic() if self.now is time.time else self.now()
+
+    async def send_frame(self, payload: dict, ack_timeout: float = 6.0, expected: dict | None = None) -> bool:
+        """Send a JSON command frame over the active collector WebSocket and wait for a matching StateUpdate/Ack."""
         async with self._send_lock:
             ws = self._ws
             if ws is None or getattr(ws, "closed", False):
                 raise ConnectionError("collector websocket is not connected")
-            ev = asyncio.Event()
-            self._ack_waiters.append(ev)
+            waiter: dict[str, Any] = {
+                "event": asyncio.Event(),
+                "expected": expected,
+                "acked": False,
+                "disconnected": False,
+            }
+            self._ack_waiters.append(waiter)
             try:
                 await ws.send_json(payload)
                 try:
-                    await asyncio.wait_for(ev.wait(), timeout=ack_timeout)
-                    return True
+                    await asyncio.wait_for(waiter["event"].wait(), timeout=ack_timeout)
                 except asyncio.TimeoutError:
                     return False
+                if waiter["acked"]:
+                    return True
+                if waiter["disconnected"]:
+                    raise ConnectionError("collector websocket disconnected before ACK")
+                return False
             finally:
-                if ev in self._ack_waiters:
-                    self._ack_waiters.remove(ev)
+                if waiter in self._ack_waiters:
+                    self._ack_waiters.remove(waiter)
 
     # -- bookkeeping --
     def _note_error(self, exc: BaseException) -> None:
@@ -330,7 +408,13 @@ class Collector:
                     )
             return None
         raw_id = store_raw(self.conn, source, payload, ts)
-        self._note_event(ts, raw_id)
+        matches_this_device = True
+        if self.mac and isinstance(payload, dict):
+            msg_mac = payload.get("mac_address") if source == "live" else payload.get("macAddress")
+            if msg_mac is not None and not mac_matches(msg_mac, self.mac):
+                matches_this_device = False
+        if matches_this_device:
+            self._note_event(ts, raw_id)
         try:
             ingest(self.conn, raw_id, source, payload, ts, self.mac)
         except Exception as exc:  # parser/db trouble: the raw row is already safe
@@ -352,41 +436,40 @@ class Collector:
     # -- websocket --
     async def _ws_session(self, ws, stop: asyncio.Event) -> bool:
         """Read until closed, stopped, or a token refresh is due. True = planned reconnect."""
-        last_ping = last_frame = self.now()
+        last_ping = last_frame = self._mono()
         while not stop.is_set():
             if self.client.needs_refresh():
                 return True
-            if self.now() - last_ping >= 240:
-                await ping(ws)
-                last_ping = self.now()
+            if self._mono() - last_ping >= 240:
+                await asyncio.wait_for(ping(ws), timeout=10.0)
+                last_ping = self._mono()
             try:
                 msg = await ws.receive(timeout=5)
             except asyncio.TimeoutError:
-                if self.now() - last_frame >= WS_SILENT_S:
+                if self._mono() - last_frame >= WS_SILENT_S:
                     # after a NAT timeout or a sleep/resume the socket can look open for ever; a fresh one is cheap
                     log.info("no websocket frame for %d s; reconnecting", WS_SILENT_S)
                     return True
                 continue
-            last_frame = self.now()
             if msg.type == aiohttp.WSMsgType.TEXT:
+                last_frame = self._mono()
                 try:
                     payload = json.loads(msg.data)
                 except ValueError:
                     payload = msg.data
-                if (
-                    self._ack_waiters
-                    and isinstance(payload, dict)
-                    and (
-                        payload.get("message_type") in ("StateUpdate", "ActionAck", "Ack")
-                        or payload.get("status") == "success"
-                    )
-                    and (not payload.get("mac_address") or not self.mac or mac_matches(payload.get("mac_address"), self.mac))
-                ):
-                    for ev in list(self._ack_waiters):
-                        ev.set()
+                if _is_keepalive_pong(payload):
+                    continue
+                if self._ack_waiters and isinstance(payload, dict):
+                    for waiter in list(self._ack_waiters):
+                        if _ack_matches(payload, waiter["expected"], self.mac):
+                            waiter["acked"] = True
+                            waiter["event"].set()
                 self.handle("live", payload)
             elif msg.type == aiohttp.WSMsgType.PING:
+                last_frame = self._mono()
                 await pong(ws, msg.data)
+            elif msg.type in (aiohttp.WSMsgType.PONG, aiohttp.WSMsgType.BINARY):
+                last_frame = self._mono()
             elif msg.type in (
                 aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED,
                 aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR,
@@ -395,7 +478,7 @@ class Collector:
                 code = f" {msg.data}" if msg.type == aiohttp.WSMsgType.CLOSE and msg.data is not None else ""
                 if msg.type == aiohttp.WSMsgType.CLOSE:
                     extra = f" {redact(str(msg.extra))}" if getattr(msg, "extra", None) else ""
-                    rapid = (self.now() - last_frame < STABLE_S) and (self.now() - getattr(self, "_ws_connected_at", 0) < STABLE_S)
+                    rapid = (self._mono() - getattr(self, "_ws_connected_at", 0.0)) < STABLE_S
                     if rapid:
                         self._rapid_closes = getattr(self, "_rapid_closes", 0) + 1
                     else:
@@ -424,7 +507,7 @@ class Collector:
                 ws = await self.client.ws_connect()
                 self._ws = ws
                 self.status["connected"] = True
-                connected_at = self.now()
+                connected_at = self._mono()
                 self._ws_connected_at = connected_at
                 planned = await self._ws_session(ws, stop)
             except Exception as exc:
@@ -432,6 +515,10 @@ class Collector:
             finally:
                 self._ws = None
                 self.status["connected"] = False
+                for waiter in list(self._ack_waiters):
+                    if not waiter["acked"]:
+                        waiter["disconnected"] = True
+                        waiter["event"].set()
                 if ws is not None:
                     try:
                         await ws.close()
@@ -439,7 +526,7 @@ class Collector:
                         pass
             if stop.is_set():
                 return
-            if connected_at is not None and self.now() - connected_at >= STABLE_S:
+            if connected_at is not None and self._mono() - connected_at >= STABLE_S:
                 backoff = 10   # not on connect: a server that accepts and drops would be retried every 10 s for ever
             await self._wait(stop, 2 if planned else backoff)
             if not planned:
@@ -659,11 +746,6 @@ def _replay(conn: sqlite3.Connection, held: _Held, mac: str, limit: int) -> int:
     conn.execute("DELETE FROM config_change")
     conn.execute("DELETE FROM setting WHERE key = 'last_config_json'")
     conn.execute("DELETE FROM gap WHERE cause = ?", (OFFLINE_CAUSE,))
-    # Messages stamped in the future and followed by ones that are not were stamped by a clock that ran ahead.
-    set_back_at = conn.execute(
-        "SELECT MAX(id) FROM raw_event WHERE source IN ('live', 'record') AND received_at <= ? AND payload_json NOT LIKE ?",
-        (limit, _CSV_ROW),
-    ).fetchone()[0] or 0
     heard: list[tuple[int, bool]] = []   # (received_at, from a CSV file) of the live readings kept
     count = 0
     last_id = 0
@@ -680,15 +762,24 @@ def _replay(conn: sqlite3.Connection, held: _Held, mac: str, limit: int) -> int:
             count += 1
             live = row["source"] != "import"
             if live and not row["csv"]:
-                if row["received_at"] > limit and row["id"] < set_back_at:
+                if row["received_at"] > limit:
                     continue
                 if row["received_at"] < MIN_PLAUSIBLE_TS:
+                    continue
+            try:
+                payload = json.loads(row["payload_json"])
+            except Exception:
+                log.exception("could not replay raw event %s", row["id"])
+                continue
+            if live and not row["csv"] and mac and isinstance(payload, dict) and "provider" not in payload:
+                row_mac = payload.get("macAddress") if row["source"] == "record" else payload.get("mac_address")
+                if row_mac is not None and not mac_matches(row_mac, mac):
                     continue
             if live:
                 heard.append((row["received_at"], bool(row["csv"])))
             conn.execute("SAVEPOINT one_event")
             try:
-                ingest(held, row["id"], row["source"], json.loads(row["payload_json"]), row["received_at"], mac)
+                ingest(held, row["id"], row["source"], payload, row["received_at"], mac)
             except Exception:
                 conn.execute("ROLLBACK TO one_event")
                 log.exception("could not replay raw event %s", row["id"])

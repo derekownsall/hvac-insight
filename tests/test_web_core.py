@@ -724,9 +724,11 @@ def test_no_inline_scripts_no_innerhtml_no_bom_no_pii_and_aria_charts():
         js = raw.decode("utf-8")
         assert "innerHTML" not in js, f"innerHTML found in {js_path.name}"
 
+    from test_repo_hygiene import find_pii_hits
+
     for p in [*root.glob("*.py"), *(root / "templates").glob("*.html"), *(root / "static").glob("*.js"), *(root / "static").glob("*.css")]:
         if p.name == "echarts.min.js":
             continue
         txt = p.read_text(encoding="utf-8")
-        for pii in ("KIOB", "Mount Sterling", "Clark Energy"):
-            assert pii not in txt, f"PII {pii!r} found in {p.name}"
+        hits = find_pii_hits(txt)
+        assert not hits, f"PII {hits!r} found in {p.name}"

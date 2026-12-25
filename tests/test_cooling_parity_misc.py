@@ -185,7 +185,8 @@ def test_the_cooling_bill_uses_the_measured_draw(conn):
     assert out["ok"] and out["rough"] and out["kw"] == pytest.approx(2.0) and "SEER2" in out["source"]
     measured(conn, "cool", 90, 900.0, 1_802_000_000)
     out = cooling_year(conn)
-    assert not out["rough"] and out["kw"] == pytest.approx(0.9) and out["dollars"] == pytest.approx(500 * 0.9 * 0.10)
+    # 2h of cooling readings without outdoor temperature span wins over ratings but stays rough until >=3h & >=10 F span.
+    assert out["rough"] and out["kw"] == pytest.approx(0.9) and out["dollars"] == pytest.approx(500 * 0.9 * 0.10)
     assert "hours of cooling" in out["source"]
     assert cost.power_draw(conn)["kw"] == pytest.approx(4.0)     # heating is still its own minutes
 

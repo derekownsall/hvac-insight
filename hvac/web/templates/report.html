@@ -5,11 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#F2F5F9" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#06090F" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="HVAC Insight">
   <meta name="color-scheme" content="light dark">
   <title>House &amp; Heat-Pump Report · HVAC Insight</title>
   <script src="/static/report.js"></script>
   <style>
-    :root {
+    :root,
+    html[data-theme="light"] {
       --ink: #0f172a; --ink-2: #475569; --border: #cbd5e1; --bg: #f2f5f9; --card: #ffffff; --kpi-bg: #f8fafc;
       --ok: #166534; --ok-bg: #f0fdf4; --ok-border: #bbf7d0;
       --caution: #92400e; --caution-bg: #fffbeb; --caution-border: #fde68a;
@@ -18,7 +23,7 @@
       color-scheme: light;
     }
     @media screen and (prefers-color-scheme: dark) {
-      :root {
+      :root:not([data-theme="light"]) {
         --ink: #f1f5f9; --ink-2: #94a3b8; --border: rgba(255, 255, 255, .14); --bg: #06090f; --card: #0f1622; --kpi-bg: #141d2c;
         --ok: #34d399; --ok-bg: rgba(52, 211, 153, .13); --ok-border: rgba(52, 211, 153, .35);
         --caution: #fbbf24; --caution-bg: rgba(251, 191, 36, .13); --caution-border: rgba(251, 191, 36, .35);
@@ -27,7 +32,16 @@
         color-scheme: dark;
       }
     }
+    html[data-theme="dark"] {
+      --ink: #f1f5f9; --ink-2: #94a3b8; --border: rgba(255, 255, 255, .14); --bg: #06090f; --card: #0f1622; --kpi-bg: #141d2c;
+      --ok: #34d399; --ok-bg: rgba(52, 211, 153, .13); --ok-border: rgba(52, 211, 153, .35);
+      --caution: #fbbf24; --caution-bg: rgba(251, 191, 36, .13); --caution-border: rgba(251, 191, 36, .35);
+      --problem: #f87171; --problem-bg: rgba(248, 113, 113, .13); --problem-border: rgba(248, 113, 113, .35);
+      --action: #60a5fa; --action-fill: #2563eb;
+      color-scheme: dark;
+    }
     * { box-sizing: border-box; }
+    :focus-visible { outline: 2px solid var(--action); outline-offset: 2px; }
     body {
       margin: 0; padding: 20px; background: var(--bg); color: var(--ink);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -101,7 +115,7 @@
       .kpis { grid-template-columns: 1fr; }
     }
     @media print {
-      :root {
+      :root, html[data-theme="dark"], html[data-theme="light"] {
         --ink: #0f172a; --ink-2: #475569; --border: #cbd5e1; --bg: #ffffff; --card: #ffffff; --kpi-bg: #f8fafc;
         --ok: #166534; --ok-bg: #f0fdf4; --ok-border: #bbf7d0;
         --caution: #92400e; --caution-bg: #fffbeb; --caution-border: #fde68a;

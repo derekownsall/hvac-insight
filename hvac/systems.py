@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -26,9 +27,18 @@ HOME_DAYS = 365
 _OWN_FILE = re.compile(r"^system-(\d+)\.sqlite3$")
 # Only these settings belong to the home. Everything else (ratings, model numbers, connection, cached results,
 # analysis bookkeeping) is each heat pump's own, so one can never show another's.
-_SHARED = ("tz", "lat", "lon", "location_name", "electricity_price", "ha_url", "unseen_heat", "normals_json",
-           "ntfy_server", "ntfy_topic", "dashboard_url")
+_SHARED = (
+    "tz", "lat", "lon", "elevation_m", "location_name", "nws_station", "nws_station_name",
+    "floor_area_sqft", "housing_type", "duct_efficiency", "electricity_price", "ha_url",
+    "unseen_heat", "normals_json", "ntfy_server", "ntfy_topic", "dashboard_url",
+    "alerts_muted", "indoor_freeze_f", "indoor_overheat_f",
+    "filter_interval_run_hours", "filter_interval_days",
+)
 _SHARED_PREFIXES = ("house_", "tariff")
+
+
+def _is_shared_key(key: str) -> bool:
+    return key in _SHARED or key.startswith(_SHARED_PREFIXES)
 
 
 # ---- the list ---------------------------------------------------------------------------------------------------------
@@ -146,6 +156,7 @@ def set_unseen(conn: sqlite3.Connection, text: str) -> None:
 
 
 # ---- one heat pump's database -------------------------------------------------------------------------------------------
+_SYNC_CACHE_LOCK = threading.Lock()
 _SYNC_CACHE: dict[tuple[str, str], tuple] = {}
 
 
@@ -232,11 +243,12 @@ def sync(main: sqlite3.Connection, other: sqlite3.Connection, system: dict) -> N
     sys_file = main_path(other)
     cache_key = (str(home_file.resolve()), str(sys_file.resolve()))
     sig = _home_sync_signature(main, system, sys_file)
-    if str(home_file) and str(sys_file) and _SYNC_CACHE.get(cache_key) == sig:
-        return
+    if str(home_file) and str(sys_file):
+        with _SYNC_CACHE_LOCK:
+            if _SYNC_CACHE.get(cache_key) == sig:
+                return
 
-    wanted = {r[0]: r[1] for r in main.execute("SELECT key, value FROM setting")
-              if r[0] in _SHARED or r[0].startswith(_SHARED_PREFIXES)}
+    wanted = {r[0]: r[1] for r in main.execute("SELECT key, value FROM setting") if _is_shared_key(r[0])}
     raw_mac = system["device_mac"] or ""
     wanted.update(thermostat_source=system["source"], ha_climate_entity=system["entities"],
                   device_mac="" if raw_mac.lower() == "removed" else raw_mac,
@@ -244,6 +256,9 @@ def sync(main: sqlite3.Connection, other: sqlite3.Connection, system: dict) -> N
                   power_source="home_assistant" if system["power_entity"] else "none",
                   units=str(system["units"]), backup_heat=system["backup"])
     have = {r[0]: r[1] for r in other.execute("SELECT key, value FROM setting")}
+    for key in list(have):
+        if _is_shared_key(key) and key not in wanted:
+            other.execute("DELETE FROM setting WHERE key = ?", (key,))
     for key, value in wanted.items():
         if key != "device_mac" or value:          # a thermostat found by polling stays
             if have.get(key) != value:
@@ -251,14 +266,29 @@ def sync(main: sqlite3.Connection, other: sqlite3.Connection, system: dict) -> N
     other.commit()
     other.execute("ATTACH DATABASE ? AS home", (str(home_file),))
     try:
-        with other:
-            _copy_weather(other)
-            _copy_bills(other)
-            _copy_rooms(other, system["id"])
-            _copy_log(other)
-            changed = _copy_tags(other)
+        # PRAGMA foreign_keys is ignored inside an active transaction in SQLite; toggle outside BEGIN IMMEDIATE
+        other.execute("PRAGMA foreign_keys=OFF")
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            try:
+                _copy_weather(other)
+                _copy_bills(other)
+                _copy_rooms(other, system["id"])
+                _copy_log(other)
+                changed = _copy_tags(other)
+                other.commit()
+            except BaseException:
+                other.rollback()
+                raise
+        finally:
+            other.execute("PRAGMA foreign_keys=ON")
     finally:
-        other.execute("DETACH DATABASE home")
+        try:
+            if other.in_transaction:
+                other.rollback()
+            other.execute("DETACH DATABASE home")
+        except sqlite3.Error:
+            log.debug("could not detach home database cleanly", exc_info=True)
     if changed:
         from hvac.analysis import engine
 
@@ -266,7 +296,9 @@ def sync(main: sqlite3.Connection, other: sqlite3.Connection, system: dict) -> N
             with other:
                 engine.day_changed(other, day)
     if str(home_file) and str(sys_file):
-        _SYNC_CACHE[cache_key] = _home_sync_signature(main, system, sys_file)
+        new_sig = _home_sync_signature(main, system, sys_file)
+        with _SYNC_CACHE_LOCK:
+            _SYNC_CACHE[cache_key] = new_sig
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
@@ -330,20 +362,24 @@ def _copy_log(other: sqlite3.Connection) -> None:
     """The house log is the home's. Its entries keep their numbers, so a comparison started from one finds it here."""
     other.execute("DELETE FROM main.log_entry WHERE auto = 0 AND id NOT IN (SELECT id FROM home.log_entry WHERE auto = 0)")
     colliding = [r[0] for r in other.execute(
-        "SELECT id FROM main.log_entry WHERE auto = 1 AND id IN (SELECT id FROM home.log_entry WHERE auto = 0)"
+        "SELECT id FROM main.log_entry WHERE auto = 1 AND id IN (SELECT id FROM home.log_entry WHERE auto = 0) ORDER BY id"
     ).fetchall()]
     if colliding:
-        # Disable FK checks briefly so attachment.log_entry_id moves in lockstep with log_entry.id
-        other.execute("PRAGMA foreign_keys=OFF")
-        try:
-            for old_id in colliding:
-                new_id = old_id + 1000000
-                other.execute("UPDATE main.log_entry SET id = ? WHERE id = ? AND auto = 1", (new_id, old_id))
-                other.execute("UPDATE main.attachment SET log_entry_id = ? WHERE log_entry_id = ?", (new_id, old_id))
-        finally:
-            other.execute("PRAGMA foreign_keys=ON")
-    other.execute("INSERT OR REPLACE INTO main.log_entry(id, date, category, title, details, auto) "
-                  "SELECT id, date, category, title, details, auto FROM home.log_entry WHERE auto = 0")
+        max_main = other.execute("SELECT COALESCE(MAX(id), 0) FROM main.log_entry").fetchone()[0]
+        max_home = other.execute("SELECT COALESCE(MAX(id), 0) FROM home.log_entry").fetchone()[0]
+        next_id = max(int(max_main), int(max_home)) + 1
+        for old_id in colliding:
+            new_id = next_id
+            next_id += 1
+            other.execute("UPDATE main.log_entry SET id = ? WHERE id = ? AND auto = 1", (new_id, old_id))
+            other.execute("UPDATE main.attachment SET log_entry_id = ? WHERE log_entry_id = ?", (new_id, old_id))
+    other.execute(
+        "INSERT INTO main.log_entry(id, date, category, title, details, auto) "
+        "SELECT id, date, category, title, details, auto FROM home.log_entry WHERE auto = 0 "
+        "ON CONFLICT(id) DO UPDATE SET date = excluded.date, category = excluded.category, "
+        "title = excluded.title, details = excluded.details, auto = excluded.auto"
+    )
+    other.execute("DELETE FROM main.attachment WHERE log_entry_id NOT IN (SELECT id FROM main.log_entry)")
 
 
 def _copy_tags(other: sqlite3.Connection) -> set[str]:

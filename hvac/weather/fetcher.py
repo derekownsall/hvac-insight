@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -100,16 +101,56 @@ def weather_point(lat: float, lon: float) -> tuple[float, float]:
     return round(lat, 2), round(lon, 2)
 
 
+class _Stopped(Exception):
+    """Internal sentinel raised when ``stop`` is set while awaiting an in-flight weather fetch."""
+
+
 class WeatherJobs:
-    def __init__(self, conn: sqlite3.Connection, http, now_fn: Callable[[], float] = time.time):
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        http,
+        now_fn: Callable[[], float] = time.time,
+        on_tick: Callable[[], None] | None = None,
+    ):
         self.conn = conn
         self.http = http
         self.now_fn = now_fn
+        self.on_tick = on_tick
         self._hold: dict[str, float] = {}   # service ("forecast" or "archive") -> do not ask again before this time
+        self._stop: asyncio.Event | None = None
 
     # -- helpers --
     def _tz(self) -> ZoneInfo:
-        return ZoneInfo(config.get_setting(self.conn, "tz") or "America/New_York")
+        try:
+            return ZoneInfo(config.get_setting(self.conn, "tz") or "America/New_York")
+        except Exception:
+            return ZoneInfo("America/New_York")
+
+    async def _run_cancelable(self, coro):
+        """Await ``coro``, aborting promptly if ``self._stop`` becomes set."""
+        stop = self._stop
+        if stop is None:
+            return await coro
+        if stop.is_set():
+            coro.close()
+            raise _Stopped()
+        job_task = asyncio.create_task(coro)
+        stop_task = asyncio.create_task(stop.wait())
+        try:
+            done, _ = await asyncio.wait({job_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+            if job_task in done:
+                stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
+                return job_task.result()
+            job_task.cancel()
+            await asyncio.gather(job_task, return_exceptions=True)
+            raise _Stopped()
+        except asyncio.CancelledError:
+            job_task.cancel()
+            stop_task.cancel()
+            await asyncio.gather(job_task, stop_task, return_exceptions=True)
+            raise
 
     def _today(self) -> date:
         return datetime.fromtimestamp(self.now_fn(), self._tz()).date()
@@ -233,15 +274,31 @@ class WeatherJobs:
         sid = await self._ensure_station()
         if not sid:
             return None
-        df_15m, df_1h = await station.fetch_history(self.http, sid, start, end)
-        counts = await self._store_station(df_15m, df_1h)
+        totals = {"15m": 0, "1h": 0}
+        flushed = False
+
+        async def _flush(df_15m: pd.DataFrame, df_1h: pd.DataFrame) -> None:
+            nonlocal flushed
+            flushed = True
+            c = await self._store_station(df_15m, df_1h)
+            totals["15m"] += c["15m"]
+            totals["1h"] += c["1h"]
+
+        if "on_chunk" in inspect.signature(station.fetch_history).parameters:
+            df_15m, df_1h = await station.fetch_history(self.http, sid, start, end, on_chunk=_flush)
+        else:
+            df_15m, df_1h = await station.fetch_history(self.http, sid, start, end)
+        if not flushed:
+            totals = await self._store_station(df_15m, df_1h)
         config.set_setting(self.conn, STATION_OK_KEY, str(int(self.now_fn())))
         config.set_setting(self.conn, STATION_ERROR_KEY, "")
-        return counts
+        return totals
 
     async def _guarded_station(self, job) -> bool:
         try:
-            await job()
+            await self._run_cancelable(job())
+        except _Stopped:
+            return False
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -275,7 +332,9 @@ class WeatherJobs:
         if self._held(service):
             return False
         try:
-            await job()
+            await self._run_cancelable(job())
+        except _Stopped:
+            return False
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # network and parse problems must not stop the loop
@@ -313,42 +372,66 @@ class WeatherJobs:
             next_archive = self.now_fn()   # behind: do not wait for the night (the app may be restarted before it)
         backfilled = False
         station_backfilled = False
-        while not stop.is_set():
-            if not backfilled:
-                window = self._backfill_range()
-                if window is None:
-                    backfilled = True
-                else:
-                    await self._guarded("backfill", lambda: self.refresh_archive(*window))
-                    backfilled = self._backfill_range() is None
-            await self._guarded("recent", self.refresh_recent)
-            if config.get_setting(self.conn, "nws_station").lower() != "off":
-                last_st = self.conn.execute("SELECT MAX(ts) FROM weather WHERE source = 'station'").fetchone()[0]
-                if not station_backfilled:
+        self._stop = stop
+        try:
+            while not stop.is_set():
+                if not backfilled:
+                    window = self._backfill_range()
+                    if window is None:
+                        backfilled = True
+                    else:
+                        await self._guarded("backfill", lambda: self.refresh_archive(*window))
+                        backfilled = self._backfill_range() is None
+                if stop.is_set():
+                    break
+                await self._guarded("recent", self.refresh_recent)
+                if stop.is_set():
+                    break
+                if config.get_setting(self.conn, "nws_station").lower() != "off":
+                    last_st = self.conn.execute("SELECT MAX(ts) FROM weather WHERE source = 'station'").fetchone()[0]
                     if last_st is None:
-                        first = self.conn.execute("SELECT MIN(ts) FROM sample").fetchone()[0]
-                        if first is not None:
-                            s_start = datetime.fromtimestamp(first, self._tz()).date()
-                            station_backfilled = await self._guarded_station(
-                                lambda: self.backfill_station(s_start, self._today())
+                        if not station_backfilled:
+                            first = self.conn.execute("SELECT MIN(ts) FROM sample").fetchone()[0]
+                            if first is not None:
+                                s_start = datetime.fromtimestamp(first, self._tz()).date()
+                                backfill_res: dict[str, int] | None = None
+
+                                async def _initial_backfill():
+                                    nonlocal backfill_res
+                                    backfill_res = await self.backfill_station(s_start, self._today())
+
+                                if await self._guarded_station(_initial_backfill) and backfill_res is not None:
+                                    station_backfilled = True
+                    else:
+                        if (self.now_fn() - int(last_st)) > 36 * 3600:
+                            # Catch up missed NWS station days after a multi-day outage BEFORE refresh_station() advances MAX(ts)
+                            gap_start = max(
+                                datetime.fromtimestamp(int(last_st), self._tz()).date(),
+                                self._today() - timedelta(days=30),
                             )
+                            catchup_res: dict[str, int] | None = None
+
+                            async def _catchup_backfill():
+                                nonlocal catchup_res
+                                catchup_res = await self.backfill_station(gap_start, self._today())
+
+                            if await self._guarded_station(_catchup_backfill) and catchup_res is not None:
+                                station_backfilled = True
                         else:
                             station_backfilled = True
-                    else:
-                        station_backfilled = True
-                elif last_st is not None and (self.now_fn() - int(last_st)) > 36 * 3600:
-                    # Catch up missed NWS station days after a multi-day outage (bounded to last 30 days)
-                    gap_start = max(
-                        datetime.fromtimestamp(int(last_st), self._tz()).date(),
-                        self._today() - timedelta(days=30),
-                    )
-                    await self._guarded_station(lambda: self.backfill_station(gap_start, self._today()))
-                await self._guarded_station(self.refresh_station)
-            if self.now_fn() >= next_archive and not self._held("archive"):
-                window = self._archive_window()
-                ok = await self._guarded("archive", lambda: self.refresh_archive(*window))
-                next_archive = self.next_archive_run() if ok else self.now_fn() + 3600
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=RECENT_EVERY_S)
-            except asyncio.TimeoutError:
-                pass
+                    if not stop.is_set():
+                        await self._guarded_station(self.refresh_station)
+                if not stop.is_set() and self.now_fn() >= next_archive and not self._held("archive"):
+                    window = self._archive_window()
+                    ok = await self._guarded("archive", lambda: self.refresh_archive(*window))
+                    next_archive = self.next_archive_run() if ok else self.now_fn() + 3600
+                if self.on_tick is not None:
+                    self.on_tick()
+                if stop.is_set():
+                    break
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=RECENT_EVERY_S)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self._stop = None

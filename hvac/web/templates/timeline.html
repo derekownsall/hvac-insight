@@ -15,10 +15,14 @@
       </div>
     </details>
   </div>
+  <div id="tl-layers" class="seg tl-layers" role="group" aria-label="Chart layers"></div>
   <div id="tl-chart" class="figure tall" role="img" aria-label="Hourly indoor and outdoor temperature, humidity, solar radiation, and heat pump run bands"></div>
   <div class="details">
     <p id="tl-note"></p>
-    <p>Orange bands: heat running. Blue bands: cooling. Shaded: night. Grey: no data. Green: tagged days; paler green: suggested tags (windows open, fireplace or heater, power outage, unusual runtime) that wait for you to accept or dismiss on the <a href="/days">Days</a> page. Dashed lines: house-log entries. The outside line is coloured on the same scale as the rail. The model line, when shown, is what the thermal model expected indoors five minutes ahead.</p>
+    <div class="explain-pair">
+      <p class="explain-plain">Toggle tracks above to focus on temperatures, runtime, humidity, or sunshine. Orange bands show heating, blue bands show cooling, shaded regions are night, and gray marks missing data. Green highlights tagged days; paler green marks suggested tags waiting on the <a href="/days">Days</a> page. Dashed vertical lines are house-log entries. The outside line is colored on the same scale as the rail, and the optional model line shows what your house model predicted 5&nbsp;minutes ahead.</p>
+      <p class="explain-tech explain-note">Series downsample automatically to ≤ 5,000 points over multi-week windows (60&nbsp;s native cadence on 1–2&nbsp;day windows). Tracks plot indoor/setpoint/outdoor temperature (°F, thermal ironbow scale), HVAC runtime bands, indoor vs. outdoor relative humidity (%), and horizontal solar irradiance (GHI, W/m²). One-step predictions use the 2R2C Kalman filter (windows up to 45&nbsp;days).</p>
+    </div>
   </div>
 </section>
 {% endblock %}

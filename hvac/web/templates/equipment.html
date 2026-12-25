@@ -20,12 +20,18 @@
 <section aria-labelledby="eq-recovery-ask">
   <h2 class="ask" id="eq-recovery-ask">Does the house warm back up as fast after a setback?</h2>
   <div id="eq-recovery"></div>
-  <p class="details">Weekly mean °F per hour the house gains between the setpoint rising and the reading reaching it, adjusted to 30 °F outdoors and no sun. A sustained fall is worth a look at the filter and the outdoor coil.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Shows how fast your house warms back up after raising the thermostat. A steady downward slide over weeks is a good cue to check the air filter and outdoor coil.</p>
+    <p class="explain-tech explain-note">Weekly mean indoor recovery rate (°F/h) from setpoint rise until reaching target, covariate-adjusted to 30&nbsp;°F outdoors and zero solar irradiance. Filter changes and maintenance log entries appear as dashed markers.</p>
+  </div>
 </section>
 <section aria-labelledby="eq-capacity-ask">
   <h2 class="ask" id="eq-capacity-ask">Is it putting out as much heat?</h2>
   <div id="eq-capacity"></div>
-  <p class="details">From the thermal model, in °F per hour of the house's air heat capacity (a relative measure), at 17 °F and 47 °F outdoors with 90% ranges. One point per model window, roughly one a month.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Tracks whether your heat pump delivers the same heating strength over time in cold (17&nbsp;°F) and mild (47&nbsp;°F) weather. Steady points month to month mean consistent output.</p>
+    <p class="explain-tech explain-note">Rolling 2R2C state-space thermal-model delivered capacity q(17&nbsp;°F) and q(47&nbsp;°F) in °F/h of house air heat capacity (relative capacity q = Q/C<sub>a</sub>), with 90% uncertainty intervals per monthly window.</p>
+  </div>
 </section>
 <section aria-labelledby="eq-cycles-ask">
   <h2 class="ask" id="eq-cycles-ask">Is it cycling normally?</h2>
@@ -48,16 +54,26 @@
 <section aria-labelledby="eq-cool-recovery-ask">
   <h2 class="ask" id="eq-cool-recovery-ask">Does the house cool back down as fast after the setting was raised?</h2>
   <div id="eq-cool-recovery"></div>
-  <p class="details">Weekly mean °F per hour the house drops between the cool setting coming back down and the reading reaching it, adjusted to 85 °F outdoors and no sun. A sustained fall is worth a look at the filter and both coils. Humid weather also slows it.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Shows how quickly the house cools down after lowering the thermostat. A lasting drop points to a dirty filter or coils, though very muggy weather also slows pull-down.</p>
+    <p class="explain-tech explain-note">Weekly mean pull-down rate (°F/h) from setpoint drop until reaching target, covariate-adjusted to 85&nbsp;°F outdoors and zero solar gain. Latent dehumidification load is unmodeled so high-dew-point weeks read slightly lower.</p>
+  </div>
 </section>
 <section aria-labelledby="eq-cool-capacity-ask">
   <h2 class="ask" id="eq-cool-capacity-ask">Is it removing as much heat?</h2>
   <div id="eq-cool-capacity"></div>
-  <p class="details">From the thermal model, in °F per hour of the house's air heat capacity (a relative measure), at 82 °F and 95 °F outdoors with 90% ranges. One point per model window in the cooling months. It does not count the water taken out of the air, so muggy spells read a little low.</p>
+  <div class="explain-pair">
+    <p class="explain-plain">Tracks cooling strength across summer months at 82&nbsp;°F and 95&nbsp;°F outdoors. Because removing indoor humidity takes extra work, muggy spells can read slightly lower.</p>
+    <p class="explain-tech explain-note">Rolling cooling 2R2C capacity estimates q<sub>cool</sub>(82&nbsp;°F) and q<sub>cool</sub>(95&nbsp;°F) in °F/h of sensible air heat capacity with 90% ranges; latent moisture removal is excluded.</p>
+  </div>
 </section>
 <section aria-labelledby="eq-cool-cycles-ask">
   <h2 class="ask" id="eq-cool-cycles-ask">Is it cycling normally when cooling?</h2>
   <div id="eq-cool-cycles"></div>
+  <div class="explain-pair">
+    <p class="explain-plain">Checks how often cooling switches on and off. Frequent runs under 10&nbsp;minutes waste energy and fail to dehumidify the air well.</p>
+    <p class="explain-tech explain-note">Cooling cycles per run-hour, share of complete cycles &lt; 10&nbsp;min (or <code>compressorMinimumOnTime + 1</code> when configured), off-times &lt; 5&nbsp;min, and run-length percentiles (p10/p50/p90).</p>
+  </div>
 </section>
 </div>
 <p class="details" id="eq-no-cooling" hidden>Cooling checks appear here once the heat pump has been cooling.</p>

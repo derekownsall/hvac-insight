@@ -180,9 +180,8 @@ def build_days(
         if len(bp) > 1:
             mid = (bp[:-1] + bp[1:]) / 2
             p_eq = np.searchsorted(tau, mid, side="right") - 1
-            p_aux = np.searchsorted(st_t, mid, side="right") - 1
             seg_eq = np.where(p_eq >= 0, st_eq[np.clip(p_eq, 0, None)], np.nan)
-            seg_aux = np.where(p_aux >= 0, st_aux[np.clip(p_aux, 0, None)], False)
+            seg_aux = np.where(p_eq >= 0, st_aux[np.clip(p_eq, 0, None)], False)
             seg_known = (mid >= first) & (mid < ku) & (p_eq >= 0) & ~np.isnan(seg_eq)
             if len(gs):
                 j_gap = np.searchsorted(gs, mid, side="left") - 1
@@ -218,10 +217,11 @@ def build_days(
     fallback_heat = (out["runtime_heat_min"] > out["runtime_cool_min"]) | (
         no_heat & no_cool & (out["out_mean"] < HEATING_OUTDOOR_MAX_F)
     )
+    is_unknown = (~is_off) & (~heating_mode) & (~cooling_mode) & no_heat & no_cool & out["out_mean"].isna()
     heating = np.where(heating_mode, True, np.where(cooling_mode, False, fallback_heat))
-    out["season"] = np.where(is_off, "off", np.where(heating, "heating", "cooling"))
-    out["setpoint_mean"] = np.where(heating, heat_sp, cool_sp)
-    out["dT"] = np.where(heating, out["indoor_mean"] - out["out_mean"], out["out_mean"] - out["indoor_mean"])
+    out["season"] = np.where(is_off, "off", np.where(is_unknown, "unknown", np.where(heating, "heating", "cooling")))
+    out["setpoint_mean"] = np.where(is_unknown, np.nan, np.where(heating, heat_sp, cool_sp))
+    out["dT"] = np.where(is_unknown, np.nan, np.where(heating, out["indoor_mean"] - out["out_mean"], out["out_mean"] - out["indoor_mean"]))
 
     # exclusions (see ``exclusion_reason``): coverage, then an accepted tag, then a configuration change that day,
     # then a mode-off day (kept out of baseline fits)
@@ -253,9 +253,15 @@ def refresh_exclusion(conn: sqlite3.Connection, date: str) -> bool:
     """Recompute ``excluded_reason`` of one stored day from its accepted tags and configuration changes, with the
     same rule as ``build_days``. Used when a tag is added, accepted, dismissed or deleted, so the change counts
     at once (``build_days`` only rebuilds recent days). False if there is no such day yet."""
-    row = conn.execute("SELECT coverage_pct FROM day WHERE date = ?", (date,)).fetchone()
+    row = conn.execute("SELECT coverage_pct, data_json FROM day WHERE date = ?", (date,)).fetchone()
     if row is None:
         return False
+    is_off = False
+    if row["data_json"]:
+        try:
+            is_off = json.loads(row["data_json"]).get("season") == "off"
+        except ValueError:
+            pass
     tag = conn.execute("SELECT tag FROM day_tag WHERE date = ? AND accepted = 1 ORDER BY tag LIMIT 1", (date,)).fetchone()
     a, b = local_day_bounds(pd.Timestamp(date).date(), _local_tz(conn))
     marks = ",".join("?" * len(BASELINE_FIELDS))
@@ -263,7 +269,9 @@ def refresh_exclusion(conn: sqlite3.Connection, date: str) -> bool:
         f"SELECT 1 FROM config_change WHERE ts >= ? AND ts < ? AND field IN ({marks}) LIMIT 1",
         (int(a.timestamp()), int(b.timestamp()), *BASELINE_FIELDS),
     ).fetchone()
-    reason = exclusion_reason(row["coverage_pct"], tag["tag"] if tag else None, changed is not None)
+    reason = exclusion_reason(row["coverage_pct"], tag["tag"] if tag else None, changed is not None) or (
+        "mode_off" if is_off else None
+    )
     with conn:
         conn.execute("UPDATE day SET excluded_reason = ? WHERE date = ?", (reason, date))
     return True
