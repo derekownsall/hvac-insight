@@ -72,17 +72,40 @@ def _seed_device(
         )
 
 
-def _seed_weather(conn, now_ts: int, temp: float = 46.0, ghi: float = 320.0, age_s: int = 300, forecast=None):
+def _seed_weather(
+    conn,
+    now_ts: int,
+    temp: float = 46.0,
+    ghi: float = 320.0,
+    wind: float = 6.0,
+    rh: float = 50.0,
+    age_s: int = 300,
+    forecast=None,
+):
     with conn:
         conn.execute(
             "INSERT INTO weather(ts, source, resolution, temp, ghi, wind, rh) VALUES (?,?,?,?,?,?,?)",
-            (now_ts - age_s, "station", "15m", temp, ghi, 6.0, 50.0),
+            (now_ts - age_s, "station", "15m", temp, ghi, wind, rh),
         )
-        for h_off, f_temp, f_ghi in (forecast or ()):
+        for row in (forecast or ()):
+            h_off, f_temp, f_ghi = row[0], row[1], row[2]
+            f_wind = row[3] if len(row) > 3 else 5.0
+            f_rh = row[4] if len(row) > 4 else 60.0
             conn.execute(
                 "INSERT INTO weather(ts, source, resolution, temp, ghi, wind, rh) VALUES (?,?,?,?,?,?,?)",
-                (now_ts + h_off * 3600, "forecast", "1h", f_temp, f_ghi, 5.0, 60.0),
+                (now_ts + int(h_off * 3600), "forecast", "1h", f_temp, f_ghi, f_wind, f_rh),
             )
+
+
+def _seed_cp_heat(conn, now_ts: int, *, tb: float = 58.5, hli: float = 31.6, wind_coef: float = 21.4, wind_ref: float = 8.0, sun_coef: float = -33.0):
+    params = {"balance_point": tb, "heat_loss_index": hli, "wind_coef": wind_coef, "sun_coef": sun_coef}
+    metrics = {"ok": True, "n": 30, "refusal": None, "details": {"wind_ref": wind_ref}}
+    with conn:
+        conn.execute(
+            "INSERT INTO model_fit(kind, window_start, window_end, params_json, cov_json, metrics_json, grade, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            ("cp_heat", now_ts - 30 * 86400, now_ts, json.dumps(params), "{}", json.dumps(metrics), "B", now_ts - 60),
+        )
 
 
 def test_clamp_and_validate_safety_bounds():
@@ -119,24 +142,23 @@ def test_build_mst04_thermostat_frame_ts_mid_and_auto_preservation(tmp_path):
     conn.close()
 
 
-def test_autopilot_preserves_auto_mode_and_smooth_ramps_1f(tmp_path):
+def test_autopilot_capacity_preheat_preserves_auto_and_smooth_ramps_1f(tmp_path):
     conn = db.connect(tmp_path / "hvac.sqlite3")
     config.set_setting(conn, "tz", "America/New_York")
-    # 2:30 PM EST (19:30 UTC) warm afternoon (46 F, sunny) before 24 F freeze tonight
-    now_dt = datetime(2026, 12, 24, 19, 30, tzinfo=timezone.utc)
+    # 5:00 PM EST (22:00 UTC): 36 F outside, crossing below 29 F cold_limit in 1.5h down to 22 F -> capacity-protection pre-heat!
+    now_dt = datetime(2026, 12, 24, 22, 0, tzinfo=timezone.utc)
     now_ts = int(now_dt.timestamp())
-    # mode=3 (Auto) with direction:heat in action_source must stay "auto", never collapse to "heat"!
     _seed_device(conn, now_ts=now_ts, mode=3, heat_sp=68.0, cool_sp=73.0, action_source="direction:heat")
-    _seed_weather(conn, now_ts, temp=46.0, ghi=320.0, forecast=((1, 45.0, 260.0), (6, 31.0, 0.0), (12, 24.0, 0.0), (15, 25.0, 0.0)))
+    _seed_weather(conn, now_ts, temp=36.0, ghi=40.0, wind=6.0, rh=55.0, forecast=((1.5, 27.0, 0.0), (4, 23.0, 0.0), (8, 22.0, 0.0)))
 
     d = autopilot.decide(conn, now_dt)
     assert d.current_mode == "auto"
     assert d.target_mode == "auto"
     assert d.strategy == "preheat_freeze"
     assert d.action == "adjust"
-    # Desired +2 F (70 F) is smoothly ramped to +1 F (69 F) on the first step!
+    # Desired +2 F (70 F) is smoothly ramped to +1 F (69 F) on the first load-increasing step!
     assert d.target_heat_sp == 69.0
-    assert "Smooth" in d.tech
+    assert "inverter ramp" in d.tech.lower()
 
     # Applying now via autopilot_apply enforces the 45-min anti-short-cycling cooldown
     control.record_control_log(
@@ -149,12 +171,147 @@ def test_autopilot_preserves_auto_mode_and_smooth_ramps_1f(tmp_path):
     conn.close()
 
 
+def test_flat_rate_skips_wasteful_early_preheat_and_cold_sunny_preheat(tmp_path):
+    conn = db.connect(tmp_path / "flat.sqlite3")
+    config.set_setting(conn, "tz", "America/New_York")
+    config.set_setting(conn, "housing_type", "manufactured_hud")
+    # 2:00 PM EST: 40 F outside, freeze doesn't cross T_limit for 10h -> banking heat now leaks out before dawn!
+    now_dt = datetime(2026, 12, 24, 19, 0, tzinfo=timezone.utc)
+    now_ts = int(now_dt.timestamp())
+    _seed_device(conn, now_ts=now_ts, mode=3, heat_sp=68.0, cool_sp=73.0)
+    _seed_weather(conn, now_ts, temp=40.0, ghi=350.0, wind=5.0, rh=50.0, forecast=((2, 38.0, 200.0), (6, 33.0, 0.0), (10, 26.0, 0.0)))
+    d_early = autopilot.decide(conn, now_dt)
+    assert d_early.strategy != "preheat_freeze"
+    assert d_early.target_heat_sp == 68.0
+    conn.close()
+
+    # Frigid sunny afternoon (22 F, GHI=350, low=20 F): never falsely triggers pre-heat!
+    conn2 = db.connect(tmp_path / "frigid.sqlite3")
+    config.set_setting(conn2, "tz", "America/New_York")
+    _seed_device(conn2, now_ts=now_ts, mode=3, heat_sp=68.0, cool_sp=73.0)
+    _seed_weather(conn2, now_ts, temp=22.0, ghi=350.0, wind=5.0, rh=45.0, forecast=((2, 21.0, 100.0), (8, 20.0, 0.0)))
+    d_frigid = autopilot.decide(conn2, now_dt)
+    assert d_frigid.strategy != "preheat_freeze"
+    assert d_frigid.target_heat_sp == 68.0
+    conn2.close()
+
+
+def test_inactive_rail_pinning_kills_winter_cool_and_summer_heat_churn(tmp_path):
+    # Dead winter (10:05 PM, 30 F outside, tonight 28 F, high 36 F): freeze_hold keeps 68 F AND pins cool_sp at 73 F!
+    conn = db.connect(tmp_path / "winter_pin.sqlite3")
+    config.set_setting(conn, "tz", "America/New_York")
+    now_dt = datetime(2026, 12, 25, 3, 5, tzinfo=timezone.utc)  # 10:05 PM EST
+    now_ts = int(now_dt.timestamp())
+    _seed_device(conn, now_ts=now_ts, mode=3, heat_sp=68.0, cool_sp=73.0, action_source="direction:heat")
+    _seed_weather(conn, now_ts, temp=30.0, ghi=0.0, wind=10.0, rh=55.0, forecast=((4, 28.0, 0.0), (14, 36.0, 150.0)))
+
+    d_win = autopilot.decide(conn, now_dt)
+    assert d_win.strategy == "freeze_hold"
+    assert d_win.target_heat_sp == 68.0
+    assert d_win.target_cool_sp == 73.0  # pinned! Not nudged to 72 F!
+    assert d_win.action == "hold" and d_win.changed is False
+    conn.close()
+
+    # Dead summer (10:05 PM, 82 F outside, low 74 F, high 92 F): pins unused heat_sp at 68 F while setting cool_sp to 72 F!
+    conn2 = db.connect(tmp_path / "summer_pin.sqlite3")
+    config.set_setting(conn2, "tz", "America/New_York")
+    sum_dt = datetime(2026, 7, 15, 2, 5, tzinfo=timezone.utc)  # 10:05 PM EDT
+    sum_ts = int(sum_dt.timestamp())
+    _seed_device(conn2, now_ts=sum_ts, mode=3, heat_sp=68.0, cool_sp=72.0, indoor=72.0, rh=48.0, action_source="direction:cool")
+    _seed_weather(conn2, sum_ts, temp=82.0, ghi=0.0, wind=5.0, rh=60.0, forecast=((6, 74.0, 0.0), (16, 92.0, 700.0)))
+
+    d_sum = autopilot.decide(conn2, sum_dt)
+    assert d_sum.target_heat_sp == 68.0  # pinned! Not nudged to 66 F!
+    assert d_sum.target_cool_sp == 72.0
+    assert d_sum.action == "hold" and d_sum.changed is False
+    conn2.close()
+
+
+def test_direction_aware_ramp_drops_into_sleep_in_one_step(tmp_path):
+    # Mild night (48 F outside, 46 F low): entering sleep at 10:05 PM drops 68 -> 66 F directly in ONE step (no pointless 67 F step)
+    conn = db.connect(tmp_path / "sleep_drop.sqlite3")
+    config.set_setting(conn, "tz", "America/New_York")
+    now_dt = datetime(2026, 11, 10, 3, 5, tzinfo=timezone.utc)  # 10:05 PM EST
+    now_ts = int(now_dt.timestamp())
+    _seed_device(conn, now_ts=now_ts, mode=3, heat_sp=68.0, cool_sp=73.0)
+    _seed_weather(conn, now_ts, temp=48.0, ghi=0.0, wind=4.0, rh=50.0, forecast=((4, 46.0, 0.0), (8, 45.0, 0.0)))
+
+    d = autopilot.decide(conn, now_dt)
+    assert d.action == "adjust"
+    assert d.target_heat_sp == 66.0  # load-decreasing move steps straight from 68 -> 66 F!
+    assert d.target_cool_sp == 73.0  # pinned in heating-only weather!
+    conn.close()
+
+
+def test_wind_adjusted_effective_temp_triggers_freeze_hold_on_windy_33f_night(tmp_path):
+    conn = db.connect(tmp_path / "wind.sqlite3")
+    config.set_setting(conn, "tz", "America/New_York")
+    now_dt = datetime(2026, 12, 25, 4, 0, tzinfo=timezone.utc)  # 11:00 PM EST
+    now_ts = int(now_dt.timestamp())
+    _seed_cp_heat(conn, now_ts, tb=58.5, hli=31.6, wind_coef=21.4, wind_ref=8.0)
+    _seed_device(conn, now_ts=now_ts, mode=3, heat_sp=68.0, cool_sp=73.0)
+    # Dry-bulb 33 F is above 29 F T_limit, but 18 mph wind drops T_eff to ~25.8 F -> triggers freeze_hold!
+    _seed_weather(conn, now_ts, temp=34.0, ghi=0.0, wind=18.0, rh=55.0, forecast=((3, 33.0, 0.0, 18.0), (6, 33.0, 0.0, 18.0)))
+
+    d = autopilot.decide(conn, now_dt)
+    assert d.strategy == "freeze_hold"
+    assert d.target_heat_sp == 68.0
+    assert d.signals["low_18_eff_f"] < 29.0
+    conn.close()
+
+
+def test_defrost_zone_suppresses_boost_and_extends_cooldown_to_60m(tmp_path):
+    conn = db.connect(tmp_path / "defrost.sqlite3")
+    config.set_setting(conn, "tz", "America/New_York")
+    now_dt = datetime(2026, 12, 24, 22, 0, tzinfo=timezone.utc)  # 5:00 PM EST
+    now_ts = int(now_dt.timestamp())
+    # 35 F + 85% RH outside = peak frost/defrost zone
+    _seed_device(conn, now_ts=now_ts, mode=3, heat_sp=67.0, cool_sp=73.0)
+    _seed_weather(conn, now_ts, temp=35.0, ghi=10.0, wind=6.0, rh=85.0, forecast=((1.5, 27.0, 0.0, 6.0, 82.0), (6, 25.0, 0.0, 6.0, 80.0)))
+
+    d = autopilot.decide(conn, now_dt)
+    assert d.signals["defrost_zone"] is True
+    assert d.strategy != "preheat_freeze"  # boost suppressed in defrost zone!
+    assert d.target_heat_sp == 68.0
+
+    # Last command 50 min ago: normally allowed (>45m), but defrost zone requires 60m on heating increases!
+    control.record_control_log(
+        conn, ts=now_ts - 50 * 60, source="autopilot", mode="auto", heat_sp=67.0, cool_sp=73.0,
+        preset_id=0, reason="prior step", dry_run=False, status="sent_ack",
+    )
+    d_wait = autopilot.decide(conn, now_dt)
+    assert d_wait.action == "hold"
+    assert "60m" in d_wait.tech
+    conn.close()
+
+
+def test_adaptive_prewake_staged_recovery(tmp_path):
+    conn = db.connect(tmp_path / "prewake.sqlite3")
+    config.set_setting(conn, "tz", "America/New_York")
+    # Mild 48 F morning: sleep_end = 6:00 AM EST (11:00 UTC)
+    # 1) At 4:45 AM EST (75 min before wake): stage 66 -> 67 F
+    dt_75 = datetime(2026, 11, 10, 9, 45, tzinfo=timezone.utc)
+    ts_75 = int(dt_75.timestamp())
+    _seed_device(conn, now_ts=ts_75, mode=3, heat_sp=66.0, cool_sp=73.0)
+    _seed_weather(conn, ts_75, temp=48.0, ghi=0.0, wind=4.0, rh=50.0, forecast=((1, 47.0, 0.0), (2, 48.0, 20.0)))
+    d1 = autopilot.decide(conn, dt_75)
+    assert d1.strategy == "prewake_recovery" and d1.target_heat_sp == 67.0 and d1.action == "adjust"
+
+    # 2) At 5:30 AM EST (30 min before wake, cur_heat now 67 F applied by Autopilot via WEB@C): step 67 -> 68 F
+    dt_30 = datetime(2026, 11, 10, 10, 30, tzinfo=timezone.utc)
+    ts_30 = int(dt_30.timestamp())
+    _seed_device(conn, now_ts=ts_30, mode=3, heat_sp=67.0, cool_sp=73.0, action_source="WEB@C")
+    _seed_weather(conn, ts_30, temp=47.0, ghi=0.0, wind=4.0, rh=50.0, forecast=((1, 48.0, 20.0),))
+    d2 = autopilot.decide(conn, dt_30)
+    assert d2.strategy == "prewake_recovery" and d2.target_heat_sp == 68.0 and d2.action == "adjust"
+    conn.close()
+
+
 def test_autopilot_detects_external_ios_override_and_clears_cleanly(tmp_path):
     conn = db.connect(tmp_path / "hvac.sqlite3")
     config.set_setting(conn, "tz", "America/New_York")
     now_dt = datetime(2026, 12, 24, 19, 30, tzinfo=timezone.utc)
     now_ts = int(now_dt.timestamp())
-    # Initial state at 67/69, then user changes to 69/71 via MRCOOL iOS app 20 min ago
     _seed_device(conn, now_ts=now_ts - 1800, mode=3, heat_sp=67.0, cool_sp=69.0, action_source="iOS")
     _seed_device(conn, now_ts=now_ts, mode=3, heat_sp=69.0, cool_sp=71.0, action_source="iOS", sample_age_s=60)
     _seed_weather(conn, now_ts, temp=46.0, ghi=200.0)
@@ -224,27 +381,29 @@ def test_autopilot_safety_guards_off_away_vacation_and_stale(tmp_path):
     c5.close()
 
 
-def test_autopilot_humidity_hysteresis_and_regime_guard(tmp_path):
+def test_autopilot_dewpoint_humidity_hysteresis_works_on_hot_summer_afternoon(tmp_path):
     conn = db.connect(tmp_path / "hum.sqlite3")
     config.set_setting(conn, "tz", "America/New_York")
-    now_dt = datetime(2026, 7, 15, 18, 0, tzinfo=timezone.utc)  # 2:00 PM EDT summer
+    # 3:30 PM EDT (19:30 UTC) on a 90 F hot summer afternoon (outside 12-15 precool window -> humidity_guard MUST still run!)
+    now_dt = datetime(2026, 7, 15, 19, 30, tzinfo=timezone.utc)
     now_ts = int(now_dt.timestamp())
-    _seed_weather(conn, now_ts, temp=78.0, ghi=400.0, forecast=((2, 82.0, 500.0),))
+    _seed_weather(conn, now_ts, temp=88.0, ghi=500.0, forecast=((1, 90.0, 450.0), (12, 74.0, 0.0)))
 
-    # Damp 64% RH in COOL mode latches humidity_guard when persisted by step()
-    _seed_device(conn, now_ts=now_ts, mode=2, heat_sp=68.0, cool_sp=73.0, indoor=73.0, rh=64.0)
+    # 73 F / 65% RH -> ~60.5 F dew point (>= 60 F) latches humidity_guard even when high_18 >= 86 F!
+    _seed_device(conn, now_ts=now_ts, mode=2, heat_sp=68.0, cool_sp=73.0, indoor=73.0, rh=65.0)
     d_on = autopilot.decide(conn, now_dt, persist=True)
     assert d_on.strategy == "humidity_guard" and d_on.target_cool_sp == 72.0
+    assert d_on.signals["indoor_dp_f"] >= 60.0
 
-    # At 59% RH (between 57% and 62%), hysteresis keeps it latched
+    # 73 F / 59% RH -> ~57.9 F dew point (between 56.5 and 60 F): hysteresis keeps it latched
     with conn:
         conn.execute("UPDATE sample SET indoor_rh = 59.0")
     d_hold = autopilot.decide(conn, now_dt, persist=True)
     assert d_hold.strategy == "humidity_guard" and d_hold.target_cool_sp == 72.0
 
-    # At 56% RH (<= 57%), releases cleanly
+    # 73 F / 54% RH -> ~55.5 F dew point (<= 56.5 F): releases cleanly
     with conn:
-        conn.execute("UPDATE sample SET indoor_rh = 56.0")
+        conn.execute("UPDATE sample SET indoor_rh = 54.0")
     d_off = autopilot.decide(conn, now_dt, persist=True)
     assert d_off.strategy != "humidity_guard" and d_off.target_cool_sp == 73.0
     conn.close()
@@ -256,7 +415,6 @@ def test_external_override_survives_350_ws_frames_and_decide_is_readonly(tmp_pat
     now_dt = datetime(2026, 12, 24, 19, 30, tzinfo=timezone.utc)
     now_ts = int(now_dt.timestamp())
     _seed_device(conn, now_ts=now_ts - 7200, mode=3, heat_sp=67.0, cool_sp=69.0, action_source="iOS")
-    # Insert 350 unchanged live frames (exceeding old LIMIT 300), then an iOS setpoint change at the end
     unchanged = json.dumps({
         "message_type": "StateUpdate", "mac_address": "AA11BB22CC33",
         "action": {"mode": 3, "action_source": "iOS", "manual_settings": {
@@ -270,7 +428,6 @@ def test_external_override_survives_350_ws_frames_and_decide_is_readonly(tmp_pat
     _seed_device(conn, now_ts=now_ts, mode=3, heat_sp=69.0, cool_sp=71.0, action_source="iOS", sample_age_s=60)
     _seed_weather(conn, now_ts, temp=46.0, ghi=200.0)
 
-    # Read-only decide() detects the newest iOS override without writing to SQLite setting table
     d = autopilot.decide(conn, now_dt, persist=False)
     assert d.action == "override_yield" and "iOS" in d.headline
     assert (config.get_setting(conn, "autopilot_override_until") or "") == ""
