@@ -506,3 +506,102 @@ def test_control_api_endpoints(tmp_path):
     conn2.close()
     r4 = client.post("/api/control/apply")
     assert r4.status_code == 200 and r4.json()["ok"] is False and "Away" in r4.json()["message"]
+
+
+def _seed_cold_limit(conn, now_ts: int, *, limit_f: float = 29.1, limit_kind: str = "continuous_run"):
+    params = {"limit_f": limit_f}
+    metrics = {"ok": True, "n": 120, "refusal": None, "details": {"limit_kind": limit_kind}}
+    with conn:
+        conn.execute(
+            "INSERT INTO model_fit(kind, window_start, window_end, params_json, cov_json, metrics_json, grade, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            ("cold_limit_emp", now_ts - 30 * 86400, now_ts, json.dumps(params), "{}", json.dumps(metrics), "B", now_ts - 60),
+        )
+
+
+def test_continuous_run_skips_mild_freeze_preheat_but_keeps_cannot_hold_and_deep_freeze(tmp_path):
+    now_dt = datetime(2026, 12, 26, 1, 30, tzinfo=timezone.utc)  # 8:30 PM EST (home, 1.5h before sleep)
+    now_ts = int(now_dt.timestamp())
+
+    # 1) continuous_run at 29.1 F, forecast dips only to 27 F (above droop_limit 24.1 F) -> skip wasteful pre-heat!
+    c1 = db.connect(tmp_path / "mild_freeze.sqlite3")
+    config.set_setting(c1, "tz", "America/New_York")
+    _seed_cold_limit(c1, now_ts, limit_f=29.1, limit_kind="continuous_run")
+    _seed_device(c1, now_ts=now_ts, mode=3, heat_sp=68.0, cool_sp=72.0)
+    _seed_weather(c1, now_ts, temp=31.0, ghi=0.0, wind=6.0, rh=50.0, forecast=((1.5, 28.0, 0.0), (4, 27.0, 0.0), (8, 27.0, 0.0)))
+    d1 = autopilot.decide(c1, now_dt)
+    assert d1.strategy != "preheat_freeze"
+    assert d1.target_heat_sp == 68.0
+    assert d1.signals["droop_limit_f"] == 24.1
+    # At 10:05 PM EST sleep, freeze_hold STILL suppresses the 66 F setback and holds 68 F steady!
+    sleep_dt = datetime(2026, 12, 26, 3, 5, tzinfo=timezone.utc)
+    sleep_ts = int(sleep_dt.timestamp())
+    _seed_device(c1, now_ts=sleep_ts, mode=3, heat_sp=68.0, cool_sp=72.0)
+    _seed_weather(c1, sleep_ts, temp=28.0, ghi=0.0, wind=6.0, rh=50.0, forecast=((3, 27.0, 0.0), (6, 27.0, 0.0)))
+    d_sleep = autopilot.decide(c1, sleep_dt)
+    assert d_sleep.strategy == "freeze_hold" and d_sleep.target_heat_sp == 68.0
+    c1.close()
+
+    # 2) Same 31 -> 27 F forecast when learned limit is a true cannot_hold (29.1 F) -> DOES pre-heat!
+    c2 = db.connect(tmp_path / "cannot_hold.sqlite3")
+    config.set_setting(c2, "tz", "America/New_York")
+    _seed_cold_limit(c2, now_ts, limit_f=29.1, limit_kind="cannot_hold")
+    _seed_device(c2, now_ts=now_ts, mode=3, heat_sp=68.0, cool_sp=72.0)
+    _seed_weather(c2, now_ts, temp=31.0, ghi=0.0, wind=6.0, rh=50.0, forecast=((1.5, 28.0, 0.0), (4, 27.0, 0.0), (8, 27.0, 0.0)))
+    d2 = autopilot.decide(c2, now_dt)
+    assert d2.strategy == "preheat_freeze" and d2.target_heat_sp == 69.0
+    assert d2.signals["droop_limit_f"] == 29.1
+    c2.close()
+
+    # 3) Already between droop_limit (24.1 F) and continuous_run (29.1 F) at 27 F, crossing 24.1 F in 1.5h toward 18 F -> DOES pre-heat!
+    c3 = db.connect(tmp_path / "arctic.sqlite3")
+    config.set_setting(c3, "tz", "America/New_York")
+    _seed_cold_limit(c3, now_ts, limit_f=29.1, limit_kind="continuous_run")
+    _seed_device(c3, now_ts=now_ts, mode=3, heat_sp=68.0, cool_sp=72.0)
+    _seed_weather(c3, now_ts, temp=27.0, ghi=0.0, wind=6.0, rh=50.0, forecast=((1.5, 23.0, 0.0), (4, 19.0, 0.0), (8, 18.0, 0.0)))
+    d3 = autopilot.decide(c3, now_dt)
+    assert d3.strategy == "preheat_freeze" and d3.target_heat_sp == 69.0
+    c3.close()
+
+
+def test_coldlimit_now_summary_cache_hits_isolates_and_invalidates(tmp_path):
+    import pandas as pd
+    from hvac.analysis import coldlimit
+
+    conn = db.connect(tmp_path / "cache.sqlite3")
+    now_dt = datetime(2026, 12, 26, 2, 0, tzinfo=timezone.utc)  # 9:00 PM EST, exact hour boundary for load_forecast_hours
+    now_ts = int(now_dt.timestamp())
+    _seed_cold_limit(conn, now_ts, limit_f=29.1, limit_kind="continuous_run")
+    _seed_device(conn, now_ts=now_ts, mode=3, heat_sp=68.0, cool_sp=72.0)
+    _seed_weather(
+        conn, now_ts, temp=31.0, ghi=0.0, wind=6.0, rh=50.0,
+        forecast=((0, 31.0, 0.0), (1, 29.0, 0.0), (2, 28.0, 0.0), (3, 27.0, 0.0), (4, 28.0, 0.0)),
+    )
+
+    s1 = coldlimit.now_summary(conn, pd.Timestamp(now_dt), "America/New_York")
+    assert s1["tonight"]["ok"] is True and s1["tonight"]["setpoint_f"] == 68.0
+    assert s1["tonight"]["low_f"] == 27.5  # hourly average of (28, 27) and (27, 28)
+    assert s1["limit"]["limit_f"] == 29.1
+
+    # Mutating caller's dict must not corrupt the cached copy
+    s1["tonight"]["setpoint_f"] = 99.0
+    s2 = coldlimit.now_summary(conn, pd.Timestamp(now_dt), "America/New_York")
+    assert s2["tonight"]["setpoint_f"] == 68.0
+
+    # Changing heat_sp invalidates immediately
+    with conn:
+        conn.execute("UPDATE sample SET heat_sp = 70.0")
+    s3 = coldlimit.now_summary(conn, pd.Timestamp(now_dt), "America/New_York")
+    assert s3["tonight"]["setpoint_f"] == 70.0
+
+    # Changing weather forecast invalidates immediately
+    with conn:
+        conn.execute("UPDATE weather SET temp = 22.0 WHERE source = 'forecast'")
+    s3b = coldlimit.now_summary(conn, pd.Timestamp(now_dt), "America/New_York")
+    assert s3b["tonight"]["low_f"] == 22.0
+
+    # Changing model_fit invalidates immediately
+    _seed_cold_limit(conn, now_ts + 10, limit_f=25.5, limit_kind="cannot_hold")
+    s4 = coldlimit.now_summary(conn, pd.Timestamp(now_dt), "America/New_York")
+    assert s4["limit"]["limit_f"] == 25.5 and s4["limit"]["limit_kind"] == "cannot_hold"
+    conn.close()

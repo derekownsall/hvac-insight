@@ -55,6 +55,7 @@ DEFROST_HIGH_F = 42.0
 DEFROST_RH_PCT = 78.0
 DEFAULT_BALANCE_F = 58.0
 DEFAULT_COLD_LIMIT_F = 29.0
+CONTINUOUS_RUN_DROOP_MARGIN_F = 5.0  # continuous_run != droop; require T_eff <= T_limit - 5 °F before capacity pre-heat
 
 
 @dataclass(frozen=True)
@@ -832,6 +833,13 @@ def decide(conn: sqlite3.Connection, now: datetime | None = None, *, persist: bo
     cold_limit_source = lim.get("kind") if lim else None
     # cold_limit_phys is evaluated at 0 mph wind, so calm wind never earns a +6 F bonus above dry-bulb
     allow_calm_bonus = (cold_limit_source != coldlimit.PHYSICAL)
+    # continuous_run only marks where the inverter stops cycling off, not where indoor temp actually droops;
+    # reserve capacity-protection pre-heat for a real cannot_hold/physical limit or >= 5 F below continuous_run.
+    droop_limit_f = (
+        cold_limit_f - CONTINUOUS_RUN_DROOP_MARGIN_F
+        if (cold_limit_kind == "continuous_run" and cold_limit_source != coldlimit.PHYSICAL)
+        else cold_limit_f
+    )
 
     hot_lim = hotlimit.best_limit(conn)
     hot_limit_f = float(hot_lim["limit_f"]) if (hot_lim and hot_lim.get("limit_f") is not None) else 88.0
@@ -922,11 +930,17 @@ def decide(conn: sqlite3.Connection, now: datetime | None = None, *, persist: bo
         if e_val is not None:
             fc18_eff.append((int(row["ts"]), e_val))
     low_18_eff = min((v for _, v in fc18_eff), default=out_eff_now)
-    # Find soonest forecast crossing below cold_limit_f (for targeted 1-2h capacity-protection pre-heat)
+    # Find soonest forecast crossing below cold_limit_f (saturation) and droop_limit_f (real droop risk)
     next_limit_cross_h: float | None = None
+    next_droop_cross_h: float | None = None
     for ts_f, e_val in fc18_eff:
-        if e_val <= cold_limit_f and ts_f >= now_s:
+        if ts_f < now_s:
+            continue
+        if next_limit_cross_h is None and e_val <= cold_limit_f:
             next_limit_cross_h = (ts_f - now_s) / 3600.0
+        if next_droop_cross_h is None and e_val <= droop_limit_f:
+            next_droop_cross_h = (ts_f - now_s) / 3600.0
+        if next_limit_cross_h is not None and next_droop_cross_h is not None:
             break
     # Real forecast lead time (hours) until dry-bulb cold trough and afternoon heat peak
     trough_hold_h = 1.5
@@ -1020,14 +1034,25 @@ def decide(conn: sqlite3.Connection, now: datetime | None = None, *, persist: bo
             )
 
     if not mpc_used and tgt_mode in ("heat", "auto") and cold_eff is not None:
-        # 2A. Targeted Pre-Heating (1-2h before capacity shortfall, OR verified first-law COP-vs-envelope gain)
+        # 2A. Targeted Pre-Heating (1-2h before real capacity droop, OR verified first-law COP-vs-envelope gain)
         if not is_sleep and not defrost_now and max_boost >= 1.0 and eff_tau_h >= 5.0 and out_now is not None and low_18 is not None:
-            capacity_imminent = (
+            # Bank heat right before saturation (while inverter still has headroom) if forecast drops into real droop risk,
+            # or 0.25-2.5 h before crossing droop_limit_f when already between droop_limit_f and continuous_run.
+            deep_freeze_ahead = cold_eff <= droop_limit_f
+            pre_sat_window = (
                 next_limit_cross_h is not None
                 and 0.25 <= next_limit_cross_h <= 2.5
                 and (out_eff_now is None or out_eff_now > cold_limit_f)
             )
-            boost_cand = min(max_boost, 2.0 if cold_eff <= cold_limit_f - 4.0 else 1.0)
+            pre_droop_window = (
+                next_droop_cross_h is not None
+                and 0.25 <= next_droop_cross_h <= 2.5
+                and (out_eff_now is None or out_eff_now > droop_limit_f)
+            )
+            capacity_imminent = deep_freeze_ahead and (pre_sat_window or pre_droop_window)
+            lead_h = next_limit_cross_h if pre_sat_window else next_droop_cross_h
+            boost_2f_thresh = droop_limit_f - 2.0 if droop_limit_f < cold_limit_f else cold_limit_f - 4.0
+            boost_cand = min(max_boost, 2.0 if cold_eff <= boost_2f_thresh else 1.0)
             # Outdoor evaporator coil sees dry-bulb temperature (low_18), never wind-adjusted cold_eff!
             cop_saves, cop_ratio, req_ratio = _preheat_saves_energy(
                 conn, out_now, low_18, boost_cand,
@@ -1038,12 +1063,12 @@ def decide(conn: sqlite3.Connection, now: datetime | None = None, *, persist: bo
                 tgt_heat = home_heat + boost_cand
                 strategy = "preheat_freeze"
                 reasons_plain.append(
-                    f"Banking +{boost_cand:.0f} °F now ({out_now:.0f} °F outside) about {next_limit_cross_h:.1f} h before "
-                    f"wind-adjusted lows drop to {cold_eff:.0f} °F (below your {cold_limit_f:.0f} °F steady-run limit)."
+                    f"Banking +{boost_cand:.0f} °F now ({out_now:.0f} °F outside) about {lead_h:.1f} h before "
+                    f"wind-adjusted lows drop to {cold_eff:.0f} °F (deep enough to challenge heating capacity)."
                 )
                 reasons_tech.append(
-                    f"Capacity-protection pre-heat +{boost_cand:.0f}°F: T_eff crosses T_limit ({cold_limit_f:.1f}°F) in {next_limit_cross_h:.1f}h "
-                    f"(min T_eff={cold_eff:.1f}°F, dry={low_18:.1f}°F, COP ratio={cop_ratio:.2f})."
+                    f"Capacity-protection pre-heat +{boost_cand:.0f}°F: lead={lead_h:.1f}h, min T_eff={cold_eff:.1f}°F "
+                    f"<= droop_limit {droop_limit_f:.1f}°F (T_limit={cold_limit_f:.1f}°F {cold_limit_kind}, dry={low_18:.1f}°F, COP ratio={cop_ratio:.2f})."
                 )
             elif cop_saves and cold_eff <= cold_limit_f + 2.0:
                 tgt_heat = home_heat + boost_cand
@@ -1371,6 +1396,7 @@ def decide(conn: sqlite3.Connection, now: datetime | None = None, *, persist: bo
             "balance_point_f": round(tb, 1),
             "cool_balance_point_f": round(tc, 1),
             "cold_limit_f": round(cold_limit_f, 1),
+            "droop_limit_f": round(droop_limit_f, 1),
             "hot_limit_f": round(hot_limit_f, 1),
             "hli": round(hli, 1) if hli is not None else None,
             "tau_h": round(tau_h, 1) if tau_h is not None else None,

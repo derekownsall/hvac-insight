@@ -25,10 +25,14 @@ once ``RECOVERY_GRACE_H`` hours have passed since the setpoint was raised.
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
+import threading
+import time
 import warnings
+from collections import OrderedDict
 from datetime import datetime
 
 import numpy as np
@@ -815,12 +819,64 @@ def tonight(conn, now, tz: str, fit: rc_model.RCFit | None, frame: pd.DataFrame 
     return out
 
 
+_NOW_SUMMARY_LOCK = threading.Lock()
+_NOW_SUMMARY_CACHE: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
+_NOW_SUMMARY_TTL_S = 30.0
+_MAX_NOW_SUMMARY_CACHE = 32
+
+
+def _now_summary_cache_key(conn, now_ts: pd.Timestamp, tz: str) -> tuple | None:
+    try:
+        db_row = conn.execute("PRAGMA database_list").fetchone()
+        db_path = str(db_row[2]) if db_row and db_row[2] else ""
+    except Exception:
+        return None
+    if not db_path:
+        return None  # never cache in-memory SQLite databases
+    now_s = int(now_ts.timestamp())
+    bucket = now_s // int(_NOW_SUMMARY_TTL_S)
+    _a, b = tonight_window(now_ts, tz)
+    sp_row = conn.execute(
+        "SELECT heat_sp FROM sample WHERE ts <= ? ORDER BY ts DESC, rowid DESC LIMIT 1",
+        (now_s,),
+    ).fetchone()
+    mf_row = conn.execute(
+        "SELECT COUNT(*), MAX(id), MAX(created_at) FROM model_fit WHERE kind IN ('rc_heat', ?, ?)",
+        (PHYSICAL, EMPIRICAL),
+    ).fetchone()
+    w_start = int(now_ts.floor("1h").timestamp()) - 3600
+    w_end = int(b.ceil("1h").timestamp()) + 7200
+    wx_row = conn.execute(
+        "SELECT COUNT(*), MAX(fetched_at), ROUND(SUM(COALESCE(temp, 0)), 2) "
+        "FROM weather WHERE resolution = '1h' AND ts BETWEEN ? AND ?",
+        (w_start, w_end),
+    ).fetchone()
+    return (
+        db_path,
+        bucket,
+        tz,
+        sp_row[0] if sp_row else None,
+        (mf_row[0], mf_row[1], mf_row[2]) if mf_row else None,
+        (wx_row[0], wx_row[1], wx_row[2]) if wx_row else None,
+    )
+
+
 def now_summary(conn, now, tz: str = DEFAULT_TZ) -> dict:
     """The line on the Now page: tonight's low, the cold limit (physical, else empirical) and the hold time."""
     from hvac.analysis import engine
 
+    now_ts = as_utc_ts(now)
+    ck = _now_summary_cache_key(conn, now_ts, tz)
+    if ck is not None:
+        now_m = time.monotonic()
+        with _NOW_SUMMARY_LOCK:
+            hit = _NOW_SUMMARY_CACHE.get(ck)
+            if hit is not None and (now_m - hit[0]) < _NOW_SUMMARY_TTL_S:
+                _NOW_SUMMARY_CACHE.move_to_end(ck)
+                return copy.deepcopy(hit[1])
+
     fit = rc_model.usable_fit(engine.latest(conn, "rc_heat"), "heat")
-    night = tonight(conn, now, tz, fit)
+    night = tonight(conn, now_ts, tz, fit)
     limit = None
     for kind in (PHYSICAL, EMPIRICAL):
         r = engine.latest(conn, kind)
@@ -834,7 +890,14 @@ def now_summary(conn, now, tz: str = DEFAULT_TZ) -> dict:
                 "limit_kind": (r.details or {}).get("limit_kind"),
             }
             break
-    return {"tonight": night, "limit": limit}
+    out = {"tonight": night, "limit": limit}
+    if ck is not None:
+        with _NOW_SUMMARY_LOCK:
+            _NOW_SUMMARY_CACHE[ck] = (time.monotonic(), copy.deepcopy(out))
+            _NOW_SUMMARY_CACHE.move_to_end(ck)
+            while len(_NOW_SUMMARY_CACHE) > _MAX_NOW_SUMMARY_CACHE:
+                _NOW_SUMMARY_CACHE.popitem(last=False)
+    return out
 
 
 def _scatter(hours: pd.DataFrame, balance_point: float, max_points: int = 1500) -> list[list[float]]:
