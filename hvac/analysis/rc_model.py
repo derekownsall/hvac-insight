@@ -979,7 +979,7 @@ def _bootstrap_cov(x: RCInputs, structure: str, theta: np.ndarray, sp: _Space, a
     for _ in range(n_boot):
         pick = rng.integers(0, len(blocks), len(blocks))
         xb = _concat_blocks(x, [blocks[i] for i in pick])
-        fb = fit(xb, structure, n_starts=1, start=theta, compute_cov=False, max_iter=40, fit_offset=bool(active[P["c_off"]]))
+        fb = fit(xb, structure, n_starts=1, start=theta, compute_cov=False, max_iter=80, fit_offset=bool(active[P["c_off"]]))
         if fb.converged:
             draws.append(fb.theta()[idx])
     if len(draws) < max(3, n_boot // 2):
